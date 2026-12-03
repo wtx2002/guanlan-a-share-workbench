@@ -20,7 +20,6 @@ import hashlib
 import json
 import re
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -61,13 +60,14 @@ RATING_RE = re.compile(
 
 
 def _fetch(url, timeout=10, headers=None, data=None, retries=0):
+    from .. import http_client
     last = None
     for _ in range(retries + 1):
         try:
-            req = urllib.request.Request(
-                url, data=data, headers={**HEADERS, **(headers or {})})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
+            return http_client.request_text(
+                "POST" if data is not None else "GET", url,
+                timeout=timeout,
+                headers={**HEADERS, **(headers or {})}, data=data)
         except Exception as e:  # cninfo IRM truncates ~half of responses
             last = e
     raise last

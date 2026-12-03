@@ -87,7 +87,8 @@
 
 - Windows 10/11
 - Python 3.11+（安装时勾选 Add to PATH）
-- Node.js 20+（含 npm）
+- Node.js 20.19+ 或 22+（含 npm；jsdom/eslint 当前版本要求
+  `^20.19.0 || ^22.13.0 || >=24`，脚本对低于 20.19 的 20.x 会提示）
 
 ## 启动
 
@@ -98,8 +99,19 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 ```
 
 脚本会先自检 Python 3.11+/Node 20+/8000 端口占用，再建虚拟环境、
-装依赖、构建前端并启动后端；任一步失败会明确报错并停止。
+按锁文件装依赖、构建前端并启动后端；任一步失败会明确报错并停止。
+安装进度直通终端显示（不再静默）。依赖与前端源码未变时，按锁文件/
+源码哈希跳过 `pip install`、npm 安装与前端 build，秒级启动；
+强制重装/重建加 `-ForceInstall` / `-ForceBuild`。
 然后浏览器打开 <http://127.0.0.1:8000>。
+
+官方 PyPI 慢或超时时走国内镜像（清华源）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1 -UseChinaMirror
+# 或指定其它镜像：-PipIndexUrl <url>（也可设环境变量 GUANLAN_PIP_INDEX_URL）
+# npm 慢时：-NpmRegistryUrl <url>（也可设 GUANLAN_NPM_REGISTRY）
+```
 
 非交易时段页面会显示“未采集”，这是门控的正常行为。
 如需在非交易时段调试采集，启动前设置环境变量：
@@ -108,18 +120,41 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 $env:GUANLAN_FORCE_COLLECT = "1"
 ```
 
-## 检查（测试 + 构建）
+## 检查（lint + 测试 + 构建）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+# 官方源慢时同样可加 -UseChinaMirror / -PipIndexUrl / -NpmRegistryUrl
 ```
+
+依次跑：ruff（后端）→ pytest（后端）→ eslint（前端）→ tsc 类型检查
+→ vitest（jsdom + Testing Library）→ 前端构建（源码未变时跳过
+vite build，但 tsc 每次都跑；`-ForceBuild` 强制重建）。
+
+## 依赖锁文件与 CI
+
+- 依赖声明三处一致：`backend/pyproject.toml`、`backend/requirements.txt`、
+  `backend/requirements-dev.txt`（同一组 specifier）；实际安装走锁文件
+  `backend/requirements.lock` / `backend/requirements-dev.lock`
+  （`uv pip compile --universal --python-version 3.11` 生成的跨平台锁，
+  含 Windows 必需的 `tzdata`；dev 锁在运行时锁约束下生成，版本一致）。
+  改依赖时三处一起改并重新生成两份锁，勿只改一处。
+- `.github/workflows/ci.yml`：push/PR 时在 Ubuntu/Windows 上跑
+  ruff + pytest（Python 3.11/3.12）与 eslint + tsc + vitest + build
+  （Node 20）。**注意：当前 GitHub App 集成无 workflows 权限，
+  该文件只能本地留存，需仓库所有者用带 workflow 权限的凭据手动
+  推送后才会在 GitHub 上运行。**
+- ruff/eslint 为增量门禁：存量问题（ruff 未用 import/变量 6 处、
+  eslint 未用 import 1 处、any/exhaustive-deps 等）暂以 ignore/warn
+  豁免并在配置文件注释中注明，清理后应逐项收紧。
 
 ## 手动启动（不用脚本）
 
 ```powershell
 cd backend
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install -r requirements.lock
+# 官方源慢时加镜像：-i https://pypi.tuna.tsinghua.edu.cn/simple
 cd ..\frontend
 npm install
 npm run build
@@ -149,7 +184,8 @@ a-share-workbench/
 ├── frontend/                # React + TypeScript + Vite
 ├── scripts/
 │   ├── dev.ps1              # 一键安装并启动
-│   └── check.ps1            # 测试 + 构建检查
+│   ├── check.ps1            # lint + 测试 + 构建检查
+│   └── Guanlan.Common.psm1  # 两脚本共用：自检/进度/哈希跳过/镜像参数
 └── README.md
 ```
 
@@ -233,9 +269,13 @@ $env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必
 
 `frontend/src/`：`App.tsx` 页面组装，`lib/`（format/labels/watchlist
 纯函数）、`hooks/usePoll.ts`、`components/`（板块表/成分股下钻/自选表）。
-前端测试 vitest（格式化/标签/自选/组件与页面冒烟）：
-`cd frontend; npm test`。后端契约测试（固定样本、不访问网络）在
-`backend/tests/test_contracts.py`。`scripts/check.ps1` 一并跑三者。
+前端测试 vitest + jsdom + @testing-library/react（格式化/标签/自选/
+组件与页面冒烟，交互测试可直接用 Testing Library `render`；
+`frontend/test-setup.ts` 注册 jest-dom 断言与自动 cleanup）：
+`cd frontend; npm test`。前端 lint/类型检查：`npm run lint`（eslint
+flat config）、`npm run typecheck`（tsc）。后端契约测试（固定样本、
+不访问网络）在 `backend/tests/test_contracts.py`。
+`scripts/check.ps1` 一并跑全部检查。
 
 ## 已知限制
 

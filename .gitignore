@@ -3,6 +3,7 @@ node_modules/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 *.db
 *.db-wal
 *.db-shm
@@ -10,8 +11,12 @@ __pycache__/
 *.init.lock
 backend/data/
 frontend/dist/
+frontend/coverage/
 *.tsbuildinfo
 .env
 .env.*
 *.collector.lock
 *.rollback
+# scripts/ 哈希戳记（跳过重复安装/构建用，勿提交）
+.guanlan-*.sha256
+frontend/.guanlan-build.sha256

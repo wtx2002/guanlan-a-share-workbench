@@ -1,7 +1,13 @@
+# 运行时依赖声明，与 pyproject.toml [project].dependencies 一致。
+# 实际安装走 requirements.lock（uv pip compile --universal 生成，
+# 含 Windows tzdata marker）；改这里后须同步 pyproject 并重生成锁文件。
 fastapi>=0.110
 uvicorn>=0.29
 alembic>=1.13
 sqlalchemy>=2.0
+pypdf>=5.0
+# 池化 HTTP 出口（app/http_client.py）；TestClient 亦依赖它。
+httpx>=0.27
 # Windows has no system tz database; zoneinfo needs tzdata there.
 tzdata>=2024.1; sys_platform == "win32"
 # Trading calendar (XSHG sessions). Heavy (pandas); the code falls

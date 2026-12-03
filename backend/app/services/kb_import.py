@@ -7,10 +7,21 @@ and the inverted index are versioned and rebuildable.
 """
 import base64
 import hashlib
+import logging
 import re
 import zlib
 
+logger = logging.getLogger(__name__)
+
 CHUNK_CHARS = 800
+# Phase 3 decompression-bomb / memory caps. A book PDF is far below
+# these; anything past them is rejected or skipped, never inflated
+# unbounded into memory.
+MAX_PDF_BYTES = 64 * 1024 * 1024        # decoded upload
+MAX_TEXT_CHARS = 32 * 1024 * 1024       # md/txt upload
+MAX_STREAM_BYTES = 16 * 1024 * 1024     # one FlateDecode stream
+MAX_EXTRACTED_CHARS = 32 * 1024 * 1024  # total extracted text
+MAX_PDF_PAGES = 5000
 
 
 def _chunk_text(text, page, chapter, out):
@@ -63,30 +74,59 @@ def _pdf_unescape(s):
              .replace(r"\\", "\\"))
 
 
-def parse_pdf(data):
-    """Best-effort PDF text-layer extraction (stdlib only).
+def _inflate_capped(raw, max_bytes=MAX_STREAM_BYTES):
+    """zlib inflate with a hard output cap (max_length): a crafted
+    stream expanding past the cap raises instead of OOMing."""
+    obj = zlib.decompressobj()
+    out = obj.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or obj.unconsumed_tail:
+        raise ValueError("pdf stream exceeds decompression cap")
+    return out
 
-    Uses pypdf when installed; otherwise inflates FlateDecode
-    streams and pulls Tj/TJ strings page by page. Scanned/image
-    PDFs yield no chunks and the caller reports that honestly."""
+
+def parse_pdf(data):
+    """Best-effort PDF text-layer extraction.
+
+    Uses pypdf (formal dependency, Phase 3) for correct CJK text;
+    if pypdf is missing or fails on the file, falls back to
+    inflating FlateDecode streams (capped) and pulling Tj/TJ
+    strings page by page. Scanned/image PDFs yield no chunks and
+    the caller reports that honestly."""
+    if len(data) > MAX_PDF_BYTES:
+        raise ValueError(
+            f"pdf too large: {len(data)} bytes > cap {MAX_PDF_BYTES}")
     try:
         import io
         from pypdf import PdfReader
         reader = PdfReader(io.BytesIO(data))
-        chunks = []
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise ValueError(
+                f"pdf has {len(reader.pages)} pages"
+                f" > cap {MAX_PDF_PAGES}")
+        chunks, total = [], 0
         for i, page in enumerate(reader.pages, start=1):
-            _chunk_text(page.extract_text() or "", i, "", chunks)
+            text = page.extract_text() or ""
+            total += len(text)
+            if total > MAX_EXTRACTED_CHARS:
+                raise ValueError("pdf extracted text exceeds cap")
+            _chunk_text(text, i, "", chunks)
         return chunks
     except ImportError:
-        pass
+        pass  # stdlib fallback below
+    except ValueError:
+        raise
+    except Exception:
+        logger.warning("pypdf extraction failed; stdlib fallback",
+                       exc_info=True)
     chunks = []
     page = 0
+    total = 0
     for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
         raw = m.group(1).strip(b"\r\n")
         try:
-            content = zlib.decompress(raw)
-        except zlib.error:
-            continue
+            content = _inflate_capped(raw)
+        except (zlib.error, ValueError):
+            continue  # corrupt or bomb stream: skip, never inflate
         if b"Tj" not in content and b"TJ" not in content:
             continue
         page += 1
@@ -99,7 +139,11 @@ def parse_pdf(data):
             for sm in re.finditer(rb"\((?:[^()\\]|\\.)*\)", tm.group(1)):
                 parts.append(_pdf_unescape(
                     sm.group(0)[1:-1].decode("latin-1", "replace")))
-        _chunk_text(" ".join(parts), page, "", chunks)
+        text = " ".join(parts)
+        total += len(text)
+        if total > MAX_EXTRACTED_CHARS:
+            raise ValueError("pdf extracted text exceeds cap")
+        _chunk_text(text, page, "", chunks)
     return chunks
 
 
@@ -110,15 +154,23 @@ def parse_document(filename, content_text=None, content_base64=None):
     if name.endswith(".pdf"):
         if not content_base64:
             raise ValueError("pdf import needs content_base64")
+        # Reject before decoding when the encoded size already
+        # proves the payload is over cap (base64 inflates ~4/3).
+        if len(content_base64) > MAX_PDF_BYTES * 4 // 3 + 1024:
+            raise ValueError("pdf import exceeds size cap")
         data = base64.b64decode(content_base64)
         chunks, fmt = parse_pdf(data), "pdf"
         digest = hashlib.sha256(data).hexdigest()
     elif name.endswith((".md", ".markdown")):
         text = content_text or ""
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError("document text exceeds size cap")
         chunks, fmt = parse_markdown(text), "md"
         digest = hashlib.sha256(text.encode()).hexdigest()
     elif name.endswith(".txt"):
         text = content_text or ""
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError("document text exceeds size cap")
         chunks, fmt = parse_text(text), "txt"
         digest = hashlib.sha256(text.encode()).hexdigest()
     else:

@@ -47,7 +47,7 @@ def test_migration_0006_upgrades_legacy_picks_snapshot(tmp_path):
     assert "research_hypotheses" in tables
     version = database._db().execute(
         "SELECT version_num FROM alembic_version").fetchone()[0]
-    assert version == "0010_collector_rounds"
+    assert version == "0011_indexes_ttl_dedupe"
 
 
 def test_hypothesis_crud_database(tmp_path):

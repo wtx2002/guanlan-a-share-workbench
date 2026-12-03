@@ -1,6 +1,8 @@
 import type { Pick, Picks } from "../api";
 import { cls, pct, yi } from "../lib/format";
 import { CREDIBILITY_LABEL } from "../lib/labels";
+import { StockLink } from "../components/StockLink";
+import { PicksHistoryPanels } from "../components/PicksHistoryPanels";
 
 export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
   picks: Picks | null; error: string; bulletin: string;
@@ -67,7 +69,8 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                       <h3>{title}</h3>
                       {items.map((p, i) => (
                         <div className="news-item" key={p.symbol}>
-                          <b>{i + 1}. {p.name}</b>
+                          <b>{i + 1}. <StockLink symbol={p.symbol}>
+                            {p.name}</StockLink></b>
                           <span className="muted"> {p.code}</span>
                           <span className={cls(p.pct)}> {pct(p.pct)}</span>
                           <span className="muted"> 价{p.price.toFixed(2)} ·
@@ -119,6 +122,7 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                     </div>
                   ))}
                 </section>
+                <PicksHistoryPanels />
                 {picks && <div className="muted">{picks.disclaimer}</div>}
               </>
   );

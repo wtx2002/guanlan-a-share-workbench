@@ -1,5 +1,6 @@
 import type { Board } from "../api";
 import { cls, pct, yi } from "../lib/format";
+import { StockLink } from "./StockLink";
 
 export function BoardTable({ title, items, selected, onSelect }: {
   title: string; items: Board[]; selected?: string;
@@ -19,7 +20,9 @@ export function BoardTable({ title, items, selected, onSelect }: {
               <td>{b.name}</td>
               <td className={cls(b.pct)}>{pct(b.pct)}</td>
               <td>{yi(b.amount)}</td>
-              <td>{b.leader} <span className={cls(b.leader_pct)}>
+              <td onClick={(e) => e.stopPropagation()}>
+                <StockLink symbol={b.leader_symbol}>{b.leader}</StockLink>
+                {" "}<span className={cls(b.leader_pct)}>
                 {pct(b.leader_pct)}</span></td></tr>
           ))}
         </tbody></table>

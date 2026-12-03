@@ -54,8 +54,13 @@ export const api = {
       `/api/v1/stocks/${symbol}`),
 };
 
+export interface SourceHealth {
+  source: string; ok: boolean; last_success: string | null;
+  last_error: string | null; latency_ms: number | null;
+}
 export interface Sources {
-  items: unknown[]; collecting: boolean;
+  items: SourceHealth[]; collecting: boolean;
+  collector_role?: string;
   market_updated_at: string | null; news_updated_at: string | null;
 }
 export interface KbEntry {
@@ -68,6 +73,7 @@ export interface KbEntry {
 }
 export interface Note {
   id: number; ts: number; title: string; body: string; tags: string[];
+  symbol?: string;
 }
 export interface BacktestResult {
   symbol: string; source: string; strategy: string; strategy_label: string;
@@ -77,6 +83,14 @@ export interface BacktestResult {
   equity_curve: { date: string; equity: number }[];
   trade_list: { date: string; price: number; exit_date: string;
     exit_price: number; return_pct: number }[];
+  // Backend has no benchmark curve field; the lab fetches the index
+  // kline separately and states it missing when that fails.
+  signals?: { date: string; side: string }[];
+  orders?: { side: string; signal_date: string; status: string;
+    reason?: string }[];
+  open_position?: { mark_date: string; unrealized_pct: number;
+    note: string } | null;
+  data_limitations?: string;
   disclaimer: string;
 }
 export interface ScoreEvidence {
@@ -124,7 +138,8 @@ async function send<T>(path: string, method: string, body?: unknown): Promise<T>
 export const api2 = {
   knowledge: (category = "", q = "") =>
     get<{ categories: Record<string, string>; items: KbEntry[];
-      kb_version?: string; index_version?: number }>(
+      kb_version?: string; index_version?: number;
+      documents?: KbDocument[] }>(
       `/api/v1/knowledge?category=${category}&q=${encodeURIComponent(q)}`),
   importKnowledge: (filename: string, contentText?: string,
     contentBase64?: string) =>
@@ -132,16 +147,24 @@ export const api2 = {
       index_version: number }>("/api/v1/knowledge/import", "POST",
       { filename, content_text: contentText,
         content_base64: contentBase64 }),
-  picks: (force = false) =>
-    get<Picks>(`/api/v1/analysis/picks${force ? "?force=true" : ""}`),
+  picks: (force = false, asOf = "") =>
+    get<Picks>("/api/v1/analysis/picks?" +
+      [force ? "force=true" : "",
+       asOf ? `as_of=${encodeURIComponent(asOf)}` : ""]
+        .filter(Boolean).join("&")),
   capital: (force = false) =>
     get<CapitalSignals>(`/api/v1/capital/signals${force ? "?force=true" : ""}`),
   analysis: () =>
     get<{ news: AnalyzedNews[]; anomalies: (Anomaly & AnalyzedNews)[] }>(
       "/api/v1/events/analysis?limit=50"),
-  notes: () => get<{ items: Note[] }>("/api/v1/notes"),
-  addNote: (title: string, body: string, tags: string[]) =>
-    send<{ id: number }>("/api/v1/notes", "POST", { title, body, tags }),
+  notes: (symbol = "") =>
+    get<{ items: Note[] }>(`/api/v1/notes?symbol=${encodeURIComponent(symbol)}`),
+  addNote: (title: string, body: string, tags: string[], symbol = "") =>
+    send<{ id: number }>("/api/v1/notes", "POST",
+      { title, body, tags, symbol }),
+  patchNote: (id: number, patch: { title?: string; body?: string;
+      tags?: string[]; symbol?: string }) =>
+    send<{ ok: boolean }>(`/api/v1/notes/${id}`, "PATCH", patch),
   deleteNote: (id: number) => send(`/api/v1/notes/${id}`, "DELETE"),
   strategies: () =>
     get<{ items: { id: string; label: string }[] }>(
@@ -214,6 +237,8 @@ export interface MinutePoint {
 export interface KBar {
   date: string; open: number; close: number; high: number; low: number;
   volume: number;
+  adjusted?: boolean; raw_open?: number; raw_close?: number;
+  raw_high?: number; raw_low?: number; raw_source?: string;
 }
 
 export const api3 = {
@@ -225,9 +250,9 @@ export const api3 = {
   removeWatch: (symbol: string) =>
     send(`/api/v1/watchlist/${symbol}`, "DELETE"),
   history: () => get<{ items: MinutePoint[] }>("/api/v1/market/history"),
-  kline: (code: string) =>
+  kline: (code: string, count = 120) =>
     get<{ symbol: string; source: string; bars: KBar[] }>(
-      `/api/v1/stock/${code}/kline?count=120`),
+      `/api/v1/stock/${code}/kline?count=${count}`),
   restore: async (file: File) => {
     const r = await fetch("/api/v1/system/restore", {
       method: "POST", body: await file.arrayBuffer(),
@@ -246,12 +271,22 @@ export interface AnomalyStats {
   top_sectors: { code: string; name: string; count: number;
     max_pct: number | null }[];
 }
+export interface EvidenceItem {
+  id: string; kind: string; text: string;
+  citation?: { document?: string; chapter?: string;
+    page?: number | null; chunk_id?: string | number;
+    doc_version?: string | number; index_version?: number };
+  facts?: { metric: string; value: number; unit?: string }[];
+}
 export interface AnalysisCard {
   symbol: string; code: string; name: string; score: number;
   verdict: string; risks: string[];
   // 大白话操作总结（规则版）；旧后端可能缺失，故可选。
   plain_summary?: string;
-  evidence: { id: string; kind: string; text: string }[];
+  evidence: EvidenceItem[];
+  research_as_of?: string; as_of?: string | null;
+  snapshot_id?: string | null; insufficient_data?: boolean;
+  as_of_note?: string; message?: string;
   knowledge: { tags: string[];
     related: { id: string; title: string; category: string;
       core: string }[] };
@@ -262,7 +297,13 @@ export interface AnalysisCard {
       summary?: Record<string, number | null> | null };
     news: (NewsItem & { label: string })[];
     capital: { status: string; institution_net_yi?: number };
-    trend?: { label?: string; source_records?: {
+    trend?: { label?: string; status?: string; text?: string;
+      judgment?: string; missing?: string[];
+      intraday?: { points: { time: string; price: number;
+          volume?: number | null; amount?: number | null }[];
+        source?: string; interval_minutes?: number | null;
+        status?: string };
+      source_records?: {
       segment: string; source: string; granularity?: string;
       status: string; fallback_reason?: string | null }[] } };
   archive?: { archive_id: number; evidence_hash: string;
@@ -273,7 +314,9 @@ export interface ResearchReport {
   // 大白话操作总结（规则版，与研报「大白话总结」段同文）；可选兼容旧后端。
   plain_summary?: string;
   sections: { title: string; body: string }[];
-  evidence: { id: string; kind: string; text: string }[];
+  evidence: EvidenceItem[];
+  research_as_of?: string; as_of?: string | null;
+  insufficient_data?: boolean; as_of_note?: string;
   disclaimer: string;
   archive?: { archive_id: number; evidence_hash: string;
     score_version: string; config_version: string };
@@ -293,10 +336,12 @@ export const api4 = {
       "POST"),
   picksBulletin: () =>
     get<{ date: string; text: string }>("/api/v1/analysis/picks/bulletin"),
-  analysisCard: (symbol: string) =>
-    get<AnalysisCard>(`/api/v1/stocks/${symbol}/analysis-card`),
-  researchReport: (symbol: string) =>
-    get<ResearchReport>(`/api/v1/stocks/${symbol}/research-report`),
+  analysisCard: (symbol: string, asOf = "") =>
+    get<AnalysisCard>(`/api/v1/stocks/${symbol}/analysis-card` +
+      (asOf ? `?as_of=${encodeURIComponent(asOf)}` : "")),
+  researchReport: (symbol: string, asOf = "") =>
+    get<ResearchReport>(`/api/v1/stocks/${symbol}/research-report` +
+      (asOf ? `?as_of=${encodeURIComponent(asOf)}` : "")),
 };
 
 // Turn32 merge: price alerts (remind only, never place orders).
@@ -315,4 +360,148 @@ export const api5 = {
     send<PriceAlert>("/api/v1/alerts", "POST",
       { symbol, name, direction, price, note }),
   deleteAlert: (id: number) => send(`/api/v1/alerts/${id}`, "DELETE"),
+};
+
+// Phase2: wire the previously orphaned backend endpoints into UI.
+export interface KbDocument {
+  id: number; title: string; filename: string; format: string;
+  version: number; index_version: number; chunk_count: number;
+  imported_at: number | string;
+}
+export interface Hypothesis {
+  id: number; symbol: string; code: string; hypothesis: string;
+  confirm_conditions: string; refute_conditions: string;
+  outcome: string; status: string; evidence_refs: unknown[];
+  created_at: number; updated_at: number;
+}
+export interface PicksVersionMeta {
+  version: number; version_id?: number; count?: number;
+  created_at?: number | string; research_as_of?: string;
+  snapshot_id?: string; score_version?: string;
+}
+export interface PicksHistory {
+  date: string; board: string; items: Pick[];
+  version: number; version_id: number; versions: PicksVersionMeta[];
+}
+export interface PicksCompareRow {
+  code: string; name?: string; rank?: number; score?: number;
+  from_rank?: number; to_rank?: number; score_delta?: number;
+}
+export interface PicksCompare {
+  board: string; from: string; to: string;
+  version_from: number; version_to: number;
+  new: PicksCompareRow[]; dropped: PicksCompareRow[];
+  moved: PicksCompareRow[];
+}
+export interface HorizonPerf {
+  status: string; return_pct: number | null;
+  benchmark_return_pct: number | null;
+  relative_return_pct: number | null;
+  target_date?: string | null; reason?: string | null;
+  price_basis?: string | null;
+}
+export interface PicksPerformance {
+  date: string; board: string; version?: number;
+  price_source: string; benchmark_source: string;
+  benchmark_symbol?: string | null; benchmark_available?: boolean;
+  calendar?: { status?: string; coverage_end?: string;
+    limitation?: string; target_dates?: Record<string, string> };
+  method?: string;
+  items: { rank: number; code: string; symbol: string; name: string;
+    score?: number; entry_price: number | null;
+    price_source?: string; fallback_reason?: string | null;
+    horizons: Record<string, HorizonPerf> }[];
+  summary: Record<string, { horizon_days: number; status: string;
+    count_ok: number; count_total: number;
+    avg_return_pct: number | null;
+    avg_relative_return_pct: number | null }>;
+}
+export interface ScoreValidationSide {
+  cohorts: number; coverage: number | null;
+  count_ok: number; count_total: number;
+  avg_return_pct: number | null; avg_net_return_pct: number | null;
+  avg_relative_return_pct: number | null;
+  avg_net_relative_return_pct: number | null;
+  benchmark_return_pct: number | null;
+}
+export interface ScoreValidation {
+  board: string; date_from: string | null; date_to: string | null;
+  board_dates: string[]; cohorts_total: number; top_n: number;
+  cost_bps_per_side: number; round_trip_cost_pp: number;
+  min_cohorts: number; benchmark_symbol: string;
+  status: string; conclusion: string | null; method: string;
+  limitations: string[];
+  horizons: Record<string, { horizon_days: number; status: string;
+    score: ScoreValidationSide; pct_only: ScoreValidationSide;
+    score_minus_pct_net_relative_pp: number | null }>;
+}
+export interface Selftest {
+  ok: boolean; checked_at: string;
+  checks: { name: string; ok: boolean; detail: string }[];
+}
+export interface Acceptance {
+  date: string; is_trading_day: boolean; status: string;
+  interval_secs: number; expected_rounds: number;
+  rounds_attempted: number; rounds_ok: number; rounds_failed: number;
+  success_rate: number | null; completeness_rate: number | null;
+  paginated_fallback_count: number; fallback_reasons: string[];
+  quote_lag_secs: { p50: number | null; p95: number | null;
+    max: number | null; samples: number };
+  duration_ms: { p50: number | null; p95: number | null;
+    max: number | null };
+  max_gap_secs_same_session: number | null; gaps_over_60s: number;
+  lunch_resume: { first_ok_at: string | null;
+    delay_secs_after_1300: number | null };
+  errors: string[]; method: string;
+}
+export interface ArchiveRow {
+  archive_id: number; kind: string; symbol: string;
+  research_as_of: string; snapshot_id: string;
+  score_version: string; config_version: string;
+  evidence_hash: string; created_at: number | string;
+  hash_verified?: boolean; payload?: unknown;
+}
+
+export const api6 = {
+  stockDetail: (symbol: string) => api.stock(symbol),
+  hypotheses: (symbol: string) =>
+    get<{ items: Hypothesis[]; statuses: string[] }>(
+      `/api/v1/research/hypotheses?symbol=${encodeURIComponent(symbol)}`),
+  createHypothesis: (body: Record<string, unknown>) =>
+    send<Hypothesis>("/api/v1/research/hypotheses", "POST", body),
+  patchHypothesis: (id: number, body: Record<string, unknown>) =>
+    send<Hypothesis>(`/api/v1/research/hypotheses/${id}`, "PATCH", body),
+  deleteHypothesis: (id: number) =>
+    send<{ ok: boolean }>(`/api/v1/research/hypotheses/${id}`, "DELETE"),
+  picksDates: () => api4.picksDates(),
+  picksHistory: (date: string, board: string, version?: number) =>
+    get<PicksHistory>("/api/v1/analysis/picks/history?" +
+      `date=${date}&board=${board}` +
+      (version != null ? `&version=${version}` : "")),
+  picksCompare: (board: string, dateFrom: string, dateTo: string,
+                 versionFrom?: number, versionTo?: number) =>
+    get<PicksCompare>("/api/v1/analysis/picks/compare?" +
+      `board=${board}&date_from=${dateFrom}&date_to=${dateTo}` +
+      (versionFrom != null ? `&version_from=${versionFrom}` : "") +
+      (versionTo != null ? `&version_to=${versionTo}` : "")),
+  picksPerformance: (board: string, date: string, version?: number) =>
+    get<PicksPerformance>("/api/v1/research/picks/performance?" +
+      `board=${board}&date=${date}` +
+      (version != null ? `&version=${version}` : "")),
+  scoreValidation: (board: string) =>
+    get<ScoreValidation>(
+      `/api/v1/research/picks/score-validation?board=${board}`),
+  kbDocuments: () =>
+    get<{ items: KbDocument[]; index_version: number }>(
+      "/api/v1/knowledge/documents"),
+  kbReindex: () =>
+    send<{ index_version: number; chunks: number }>("/api/v1/knowledge/reindex", "POST"),
+  selftest: () => get<Selftest>("/api/v1/system/selftest"),
+  acceptance: (date = "") =>
+    get<Acceptance>(`/api/v1/system/acceptance?date=${date}`),
+  archiveList: (symbol = "", kind = "") =>
+    get<{ items: ArchiveRow[] }>("/api/v1/research/archive?" +
+      `symbol=${encodeURIComponent(symbol)}&kind=${kind}&limit=50`),
+  archiveGet: (id: number) =>
+    get<ArchiveRow>(`/api/v1/research/archive/${id}`),
 };

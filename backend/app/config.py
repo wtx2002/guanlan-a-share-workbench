@@ -17,6 +17,29 @@ LLM_BASE_URL = os.environ.get(
 LLM_MODEL = os.environ.get("GUANLAN_LLM_MODEL", "")
 LLM_TIMEOUT = float(os.environ.get("GUANLAN_LLM_TIMEOUT", "30"))
 
+def _int_env(name, default):
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Storage governance (diagnosis Phase 3). Retention days for the
+# high-volume event tables; <=0 disables pruning for that table
+# (keep forever). Pruning runs at collector start and once per
+# calendar day in the market loop (database.prune_expired).
+ANOMALY_RETENTION_DAYS = _int_env("GUANLAN_ANOMALY_RETENTION_DAYS", 90)
+NEWS_RETENTION_DAYS = _int_env("GUANLAN_NEWS_RETENTION_DAYS", 90)
+COLLECTOR_ROUNDS_RETENTION_DAYS = _int_env(
+    "GUANLAN_COLLECTOR_ROUNDS_RETENTION_DAYS", 90)
+
+# Restore upload cap (bytes). The API streams the body and aborts
+# past the cap instead of buffering an unbounded upload in memory.
+# Default 1 GiB: 7 days of per-minute market snapshots make legit
+# backups large; raise via env if a real backup exceeds it.
+RESTORE_MAX_BYTES = _int_env("GUANLAN_RESTORE_MAX_BYTES",
+                             1024 * 1024 * 1024)
+
 # Collector file lock (single-collector guard for multi-worker runs).
 # Defaults to a file next to the SQLite DB so all workers sharing one DB
 # contend for the same lock.

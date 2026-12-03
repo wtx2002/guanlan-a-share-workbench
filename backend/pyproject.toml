@@ -1,8 +1,50 @@
+# 依赖声明与 requirements.txt / requirements-dev.txt 保持一致（同一组
+# specifier）；requirements.lock / requirements-dev.lock 是用
+# `uv pip compile --universal --python-version 3.11` 生成的跨平台锁文件
+# （含 Windows 专属 tzdata 的 marker），脚本与 CI 按锁文件安装。
+# 改依赖时三处一起改并重新生成锁文件，勿只改一处。
 [project]
 name = "guanlan-backend"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.110", "uvicorn>=0.29"]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "alembic>=1.13",
+    "sqlalchemy>=2.0",
+    "pypdf>=5.0",
+    # 池化 HTTP 出口（app/http_client.py）；TestClient 亦依赖它
+    "httpx>=0.27",
+    # Windows has no system tz database; zoneinfo needs tzdata there.
+    "tzdata>=2024.1; sys_platform == \"win32\"",
+    # Trading calendar (XSHG sessions). Heavy (pandas); the code falls
+    # back to a builtin holiday table generated from it when absent.
+    "exchange-calendars>=4.13,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-timeout>=2.3",
+    "ruff>=0.8,<1.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 单个测试超时上限（秒），与 CI 的 --timeout=120 一致；需 pytest-timeout。
+timeout = 120
+
+# Ruff 门禁（增量启用）：先卡语法错误（E9）与 pyflakes（F，未定义名、
+# 重复定义等）。存量问题暂豁免并注明，清理后应逐项收紧：
+# - F401/F841：存量未用 import/变量共 6 处（2026-12-03 盘点），
+#   清理后删除下面两行 ignore；
+# - I（import 排序）存量 26 处、E402 6 处、E731 3 处、B904 24 处，
+#   尚未纳入 select，待后端代码整理时一并开启（B008 是 FastAPI
+#   Query/Body 默认值惯用法，开启 B 时需单独豁免）。
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+ignore = ["F401", "F841"]

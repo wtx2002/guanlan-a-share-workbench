@@ -19,7 +19,6 @@ import json
 import logging
 import math
 import statistics
-import urllib.request
 logger = logging.getLogger(__name__)
 
 HEADERS = {"User-Agent": "Mozilla/5.0 Chrome/126",
@@ -88,9 +87,8 @@ def _adj_price(bar, raw_price, entry_factor):
 
 
 def _fetch(url, timeout=15):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+    from .. import http_client
+    return http_client.get_text(url, timeout=timeout, headers=HEADERS)
 
 
 def parse_tencent(text, symbol, adjusted=True):

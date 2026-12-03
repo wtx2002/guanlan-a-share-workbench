@@ -1,6 +1,7 @@
 import type { api2 } from "../api";
 import { cls, pct } from "../lib/format";
 import { CREDIBILITY_LABEL, KIND_LABEL, SOURCE_LABEL } from "../lib/labels";
+import { StockLink } from "../components/StockLink";
 
 type Analysis = Awaited<ReturnType<typeof api2.analysis>>;
 
@@ -28,8 +29,9 @@ export function AnalysisPage({ analysis }: { analysis: Analysis | null }) {
                   {(analysis?.anomalies ?? []).map((a, i) => (
                     <div className="news-item" key={i}>
                       <span className="tag">{KIND_LABEL[a.kind] ?? a.kind}</span>
-                      {a.name} <span className="muted">{a.code}</span>
-                      <span className="up"> {pct(a.pct)}</span>
+                      <StockLink symbol={a.code}>{a.name}{" "}
+                        <span className="muted">{a.code}</span></StockLink>
+                      <span className={cls(a.pct)}> {pct(a.pct)}</span>
                       <div>{(a.tags ?? []).map((t) =>
                         <span className="tag" key={t}>{t}</span>)}</div>
                       {(a.related_knowledge ?? []).map((k) => (

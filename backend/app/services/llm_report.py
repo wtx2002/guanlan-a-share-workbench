@@ -41,9 +41,8 @@ import json
 import math
 import re
 import urllib.parse
-import urllib.request
 
-from .. import config
+from .. import config, http_client
 from . import analysis_card as card_svc
 
 SYSTEM_PROMPT = (
@@ -120,12 +119,11 @@ def build_payload(card, cfg=config):
 
 
 def _default_transport(url, payload, api_key, timeout):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"), method="POST",
+    return json.loads(http_client.request_text(
+        "POST", url, timeout=timeout,
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {api_key}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+                 "Authorization": f"Bearer {api_key}"}))
 
 
 # ---- evidence validation (pure; no I/O, no mutation) ----

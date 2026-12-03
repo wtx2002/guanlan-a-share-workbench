@@ -212,6 +212,12 @@ def enrich_missing_fields(stocks, supplement_rows=None,
                     else None,
                     "snapshot_id": supplement_snapshot_id,
                     "status": "filled"}
+                if sup.get("valuation_base_observed_at"):
+                    # Value derived from the intraday valuation
+                    # base + live price, not directly observed.
+                    prov[field]["derived_from_valuation_base"] = True
+                    prov[field]["base_observed_at"] = \
+                        sup["valuation_base_observed_at"]
             elif field not in prov:
                 prov[field] = {
                     "source": primary_source
@@ -919,16 +925,107 @@ def _needs_supplement(stocks):
     return missing > len(stocks) * 0.1
 
 
-def _fetch_supplement(stocks):
+# ---- intraday valuation-base cache (Phase 3) ----
+# The paginated node listing (~56 pages) used to be re-crawled on
+# every 60s board refresh just to fill turnover/PE/PB/mktcap. Those
+# fields are linear in price given static intraday bases (share
+# counts, trailing earnings, book value), so the node rows are
+# fetched once per calendar day as the valuation base and later
+# boards derive: mktcap/nmc/per/pb scale by live_price/base_price;
+# turnover = live volume / float shares (float shares =
+# nmc_wan*1e4/base_price), falling back to amount/(price*float
+# shares) (VWAP approximation) when the batch row has no volume.
+# 口径: derived values assume no intraday share-count/earnings/book
+# change (true barring a same-day corporate action taking effect
+# after the base fetch; the base is refreshed next calendar day).
+# First fetch of the day returns the observed rows as-is; derived
+# fills carry field_provenance.derived_from_valuation_base +
+# base_observed_at so they never pose as direct observations.
+VALUATION_BASE_NOTE = (
+    "估值基数日内缓存：当日首次分页拉取新浪节点为基数"
+    "（总/流通股本、利润与净资产基数日内静态），其后市值/PE/PB"
+    "按实时价/基数价等比推算，换手=实时成交量/流通股本"
+    "（无量时以成交额/(价×流通股本)近似）；推算值在"
+    "field_provenance标注derived_from_valuation_base与基数时点")
+_valuation_base = {"date": None, "rows": None, "observed_at": None}
+_valuation_lock = threading.Lock()
+
+
+def reset_valuation_base_cache():
+    with _valuation_lock:
+        _valuation_base.update(date=None, rows=None, observed_at=None)
+
+
+def derive_valuation_rows(base_rows, live_stocks,
+                          base_observed_at=None):
+    """Supplement-shaped rows derived from the valuation base and
+    live prices (pure; see VALUATION_BASE_NOTE for 口径). Rows whose
+    base or live price is unusable keep the base values as-is."""
+    live = {}
+    for s in live_stocks or []:
+        if s.get("symbol"):
+            live[str(s["symbol"])] = s
+        if s.get("code"):
+            live.setdefault(str(s["code"]), s)
+    out = []
+    for base in base_rows or []:
+        row = dict(base)
+        hit = live.get(str(base.get("symbol") or "")) \
+            or live.get(str(base.get("code") or "")) or {}
+        base_price, live_price = _f(base, "price"), _f(hit, "price")
+        if base_price > 0 and live_price > 0:
+            ratio = live_price / base_price
+            for field in ("per", "pb", "mktcap", "nmc"):
+                if _f(base, field) != 0:
+                    row[field] = _f(base, field) * ratio
+            float_shares = (_f(base, "nmc") * 1e4 / base_price
+                            if _f(base, "nmc") > 0 else 0.0)
+            if float_shares > 0:
+                volume, amount = _f(hit, "volume"), _f(hit, "amount")
+                if volume > 0:
+                    row["turnover"] = volume / float_shares * 100
+                elif amount > 0:
+                    row["turnover"] = \
+                        amount / (live_price * float_shares) * 100
+                else:
+                    row["turnover"] = 0.0
+            row["price"] = live_price
+            if hit.get("quote_time"):
+                row["quote_time"] = hit["quote_time"]
+            if base_observed_at:
+                row["valuation_base_observed_at"] = base_observed_at
+        out.append(row)
+    return out
+
+
+def _fetch_supplement(stocks, now=None):
     """Paginated node rows to fill batch-missing fields, or (None,
-    status). Failure degrades to labelled-missing fields, never to
-    fabricated values and never blocks the board."""
+    status). Once per calendar day this is the observed paginated
+    listing (cached as the valuation base); later boards the same
+    day derive from the base + live prices instead of re-crawling
+    ~56 pages every 60s. Failure degrades to labelled-missing
+    fields, never to fabricated values and never blocks the board;
+    a failed fetch is not cached, so the next board retries."""
     if not _needs_supplement(stocks):
         return None, {"ok": True, "needed": False, "errors": {}}
+    moment = now or datetime.now(TZ)
+    today = moment.date().isoformat()
+    with _valuation_lock:
+        cached = (_valuation_base["rows"]
+                  if _valuation_base["date"] == today else None)
+        observed_at = _valuation_base["observed_at"]
+    if cached:
+        rows = derive_valuation_rows(cached, stocks,
+                                     base_observed_at=observed_at)
+        return rows, {"ok": True, "needed": True, "count": len(rows),
+                      "source": "sina_node_paginated", "errors": {},
+                      "valuation_base": {
+                          "cached": True, "derived": True,
+                          "base_date": today,
+                          "base_observed_at": observed_at,
+                          "note": VALUATION_BASE_NOTE}}
     try:
         rows, _total = sina.fetch_symbol_list_checked("hs_a")
-        return rows, {"ok": True, "needed": True, "count": len(rows),
-                      "source": "sina_node_paginated", "errors": {}}
     except Exception as e:
         logger.warning("supplement fetch failed in picks",
                        exc_info=True)
@@ -936,6 +1033,18 @@ def _fetch_supplement(stocks):
                       "source": "sina_node_paginated",
                       "errors": {"supplement":
                                  f"{type(e).__name__}: {e}"}}
+    observed_at = moment.isoformat(timespec="seconds")
+    with _valuation_lock:
+        _valuation_base.update(date=today,
+                               rows=[dict(r) for r in rows],
+                               observed_at=observed_at)
+    return rows, {"ok": True, "needed": True, "count": len(rows),
+                  "source": "sina_node_paginated", "errors": {},
+                  "valuation_base": {
+                      "cached": False, "derived": False,
+                      "base_date": today,
+                      "base_observed_at": observed_at,
+                      "note": VALUATION_BASE_NOTE}}
 
 
 def _own_validated_snapshot():

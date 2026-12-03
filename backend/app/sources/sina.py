@@ -3,14 +3,16 @@
 Fast path: cached symbol list + hq.sinajs.cn batch quotes (800 symbols per
 request, 16 concurrent batches; 1000/request returns HTTP 431). Paginated
 Market_Center.getHQNodeData is the fallback and the symbol-list source.
-All Sina responses are GBK and need a Referer header.
+All Sina responses are GBK-family (decoded as gb18030, a superset)
+and need a Referer header.
 """
 import json
 import logging
 import re
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+from .. import http_client
 logger = logging.getLogger(__name__)
 
 HEADERS = {
@@ -35,13 +37,16 @@ INDEX_SYMBOLS = ["sh000001", "sz399001", "sz399006", "sh000688",
 # need them must fill them from there and label each field's source
 # and observation time instead of presenting a mixed row as one tick.
 HQ_BATCH_FIELDS = ("symbol", "code", "name", "price", "pct", "amount",
-                   "high", "low", "open", "prev_close", "quote_time")
+                   "volume", "high", "low", "open", "prev_close",
+                   "quote_time")
 NODE_ONLY_FIELDS = ("turnover", "per", "pb", "mktcap", "nmc")
 FIELD_SOURCES = {
     "price": {"hq_batch": "parts[3]", "node_paginated": "trade"},
     "pct": {"hq_batch": "derived:price/prev_close-1",
             "node_paginated": "changepercent"},
     "amount": {"hq_batch": "parts[9]", "node_paginated": "amount"},
+    "volume": {"hq_batch": "parts[8] (shares)",
+               "node_paginated": None},
     "high": {"hq_batch": "parts[4]", "node_paginated": "high"},
     "low": {"hq_batch": "parts[5]", "node_paginated": "low"},
     "open": {"hq_batch": "parts[1]", "node_paginated": "open"},
@@ -57,10 +62,13 @@ FIELD_SOURCES = {
 }
 
 
-def fetch_text(url, timeout=12, encoding="gbk"):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode(encoding, "replace")
+def fetch_text(url, timeout=12, encoding="gb18030"):
+    # gb18030 is a superset of GBK: rare CJK chars in stock names
+    # (e.g. 燊) survive instead of degrading to replacement chars.
+    # Pooled keep-alive via http_client; timeout/status semantics
+    # unchanged from the urllib era.
+    return http_client.get_text(url, timeout=timeout, headers=HEADERS,
+                                encoding=encoding)
 
 
 def num(v, default=0.0):
@@ -109,7 +117,8 @@ def parse_hq_batch(text, meta_by_symbol=None):
             "symbol": symbol, "code": meta.get("code") or symbol[2:],
             "name": parts[0] or meta.get("name") or "", "price": price,
             "pct": (price / prev - 1) * 100 if prev > 0 and price > 0 else 0.0,
-            "amount": num(parts[9]), "high": num(parts[4]),
+            "amount": num(parts[9]), "volume": num(parts[8]),
+            "high": num(parts[4]),
             "low": num(parts[5]), "open": num(parts[1]), "prev_close": prev,
             # 行情时间 (source tick time), distinct from collection time.
             "quote_time": (f"{parts[30]} {parts[31]}"

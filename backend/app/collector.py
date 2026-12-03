@@ -61,8 +61,22 @@ class Collector:
         self._last_snapshot_minute = None
         self._last_snapshot_id = None
         self._round = None  # acceptance metrics of current round
+        self._last_prune_date = None
+
+    def _prune_expired_daily(self):
+        """TTL cleanup (Phase 3): once per calendar day; failure
+        never blocks collection."""
+        today = datetime.now(TZ).date().isoformat()
+        if self._last_prune_date == today:
+            return
+        self._last_prune_date = today
+        try:
+            database.prune_expired()
+        except Exception:
+            logger.warning("retention prune failed", exc_info=True)
 
     def start(self):
+        self._prune_expired_daily()
         try:
             self.alerts = database.load_cooldowns()
         except Exception:
@@ -117,6 +131,7 @@ class Collector:
                 self.state.collecting = False
                 self._stop.wait(20)
                 continue
+            self._prune_expired_daily()
             started = time.time()
             self._round = {
                 "date": datetime.now(TZ).date().isoformat(),

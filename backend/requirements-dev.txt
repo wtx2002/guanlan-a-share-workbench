@@ -1,3 +1,7 @@
+# 开发/检查依赖声明，与 pyproject.toml [project.optional-dependencies].dev
+# 一致。实际安装走 requirements-dev.lock（在 requirements.lock 约束下
+# 生成，运行时版本与生产锁一致）；改这里后须同步 pyproject 并重生成锁文件。
 -r requirements.txt
 pytest>=8.0
-httpx>=0.27
+pytest-timeout>=2.3
+ruff>=0.8,<1.0

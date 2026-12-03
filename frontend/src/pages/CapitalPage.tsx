@@ -1,5 +1,6 @@
 import type { CapitalSignals } from "../api";
 import { cls, pct } from "../lib/format";
+import { StockLink } from "../components/StockLink";
 
 export function CapitalPage({ capital, error, onRefresh }: {
   capital: CapitalSignals | null; error: string;
@@ -42,7 +43,7 @@ export function CapitalPage({ capital, error, onRefresh }: {
                         <tbody>
                           {items.map((r) => (
                             <tr key={r.code}>
-                              <td>{r.name || "-"} <span className="muted">{r.code}</span></td>
+                              <td><StockLink symbol={r.code}>{r.name || "-"}{" "}<span className="muted">{r.code}</span></StockLink></td>
                               <td className={cls(r.net_yi)}>{r.net_yi}亿</td>
                               <td className="muted">{r.buy_yi}/{r.sell_yi}亿</td>
                               <td>{r.seats}</td>
@@ -60,7 +61,7 @@ export function CapitalPage({ capital, error, onRefresh }: {
                     <tbody>
                       {(capital?.block_trade_discounts ?? []).map((r, i) => (
                         <tr key={i}>
-                          <td>{r.name} <span className="muted">{r.code}</span></td>
+                          <td><StockLink symbol={r.code}>{r.name}{" "}<span className="muted">{r.code}</span></StockLink></td>
                           <td>{r.deal_price}/{r.close_price}</td>
                           <td className={cls(-r.discount_pct)}>-{r.discount_pct}%</td>
                           <td>{r.amount_yi}亿</td>
@@ -80,7 +81,7 @@ export function CapitalPage({ capital, error, onRefresh }: {
                       <h3>{title}</h3>
                       {items.map((r) => (
                         <div className="news-item" key={r.code}>
-                          <b>{r.name}</b>
+                          <b><StockLink symbol={r.code}>{r.name}</StockLink></b>
                           <span className="muted"> {r.code}</span>
                           <span className={cls(r.pct)}> {pct(r.pct)}</span>
                           <span className="muted"> 价{r.price.toFixed(2)} ·

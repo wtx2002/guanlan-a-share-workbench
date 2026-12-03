@@ -32,7 +32,6 @@ import json
 import threading
 import time
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -56,9 +55,9 @@ def _fetch(report, code, columns, page_size=9):
         "pageNumber": 1, "pageSize": page_size,
         "sortColumns": "REPORT_DATE", "sortTypes": -1,
         "source": "WEB", "client": "WEB"})
-    req = urllib.request.Request(f"{URL}?{q}", headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8", "replace"))
+    from .. import http_client
+    data = json.loads(http_client.get_text(
+        f"{URL}?{q}", timeout=20, headers=HEADERS))
     return (data.get("result") or {}).get("data") or []
 
 

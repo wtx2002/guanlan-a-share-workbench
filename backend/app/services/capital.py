@@ -24,10 +24,10 @@ import logging
 import threading
 import time
 import urllib.parse
-import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .. import http_client
 from ..sources import sina
 logger = logging.getLogger(__name__)
 
@@ -58,9 +58,8 @@ def _f(v):
 
 
 def fetch_json(url, timeout=15):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    return json.loads(http_client.get_text(
+        url, timeout=timeout, headers=HEADERS))
 
 
 def fetch_report(report_name, date_str, page_size=1000):

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, Board, BoardConstituents, Quote } from "../api";
 import { cls, pct, price, yi } from "../lib/format";
+import { StockLink } from "./StockLink";
 
 /** Constituent drill-down. Failure is shown explicitly; stale cache
  *  is labelled with its fetch time and error, never passed as live. */
@@ -46,7 +47,10 @@ export function BoardConstituentsPanel({ board, onOpenStock, fetcher }: {
               {data.items.map((q) => (
                 <tr key={q.symbol} onClick={() => onOpenStock?.(q)}
                   style={{ cursor: onOpenStock ? "pointer" : undefined }}>
-                  <td>{q.name} <span className="muted">{q.code}</span></td>
+                  <td><StockLink symbol={q.symbol}
+                      onOpen={onOpenStock ? () => onOpenStock(q) : undefined}>
+                    {q.name} <span className="muted">{q.code}</span>
+                  </StockLink></td>
                   <td>{price(q.price)}</td>
                   <td className={cls(q.pct)}>{pct(q.pct)}</td>
                   <td>{yi(q.amount)}</td></tr>

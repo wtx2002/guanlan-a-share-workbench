@@ -194,7 +194,18 @@ def backup():
 
 @router.post("/api/v1/system/restore")
 async def restore(request: Request):
-    data = await request.body()
+    # Stream with a hard cap: never buffer an unbounded upload
+    # (Phase 3; GUANLAN_RESTORE_MAX_BYTES, default 1 GiB).
+    from .. import config as app_config
+    cap = int(app_config.RESTORE_MAX_BYTES)
+    chunks, total = [], 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if cap > 0 and total > cap:
+            raise HTTPException(
+                413, f"backup too large: exceeds cap {cap} bytes")
+        chunks.append(chunk)
+    data = b"".join(chunks)
     if not data:
         raise HTTPException(400, "empty upload")
     try:

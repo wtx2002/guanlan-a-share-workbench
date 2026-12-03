@@ -8,6 +8,7 @@ zlib-compressed bundle, 7-day retention) so as_of replay reads the
 nearest snapshot at/before the cutoff instead of current quotes;
 the 15-second live snapshot itself stays in memory.
 """
+import contextlib
 import json
 import logging
 import os
@@ -15,11 +16,19 @@ import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _conn = None
 _db_path = None
+_read_local = threading.local()
+
+# Phase 3 storage governance: writers wait instead of failing with
+# "database is locked" when a backup/baseline scan holds the DB, and
+# WAL + synchronous=NORMAL is the standard durability/speed point
+# (a power loss can lose the last transactions, never corrupt).
+BUSY_TIMEOUT_MS = 10000
 
 
 
@@ -46,12 +55,34 @@ def run_migrations(path):
         app_config.DB_PATH = old
 
 
+def _apply_pragmas(conn, readonly=False):
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    if readonly:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+    else:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+
+
 def init_db(path):
     global _conn, _db_path
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     run_migrations(path)
-    _conn = sqlite3.connect(path, check_same_thread=False)
-    _conn.execute("PRAGMA journal_mode=WAL")
+    # Close the previous handle/readers (this thread) before swapping
+    # so re-init (tests, restore tooling) does not leak file handles
+    # that would block unlink/replace on Windows.
+    _close_read_conn()
+    old, _conn = _conn, None
+    if old is not None:
+        try:
+            old.close()
+        except sqlite3.Error:
+            logger.warning("closing previous DB handle failed",
+                           exc_info=True)
+    _conn = sqlite3.connect(path, check_same_thread=False,
+                            timeout=BUSY_TIMEOUT_MS / 1000)
+    _apply_pragmas(_conn)
     _conn.commit()
     _db_path = path
     return _conn
@@ -61,6 +92,73 @@ def _db():
     if _conn is None:
         raise RuntimeError("database not initialised")
     return _conn
+
+
+# ---- read-only connections (Phase 3 read/write split) ----
+# Pure SELECTs run on a per-thread mode=ro connection (WAL allows
+# concurrent readers) instead of serialising behind the writer lock,
+# so a backup or baseline scan cannot stall API reads. Falls back
+# to the main connection under _lock when a read-only handle cannot
+# be opened (e.g. :memory: or a vanished file).
+
+def _close_read_conn():
+    conn = getattr(_read_local, "ro_conn", None)
+    _read_local.ro_conn = None
+    _read_local.ro_key = None
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _read_conn():
+    if not _db_path or _db_path == ":memory:":
+        return None
+    try:
+        st = os.stat(_db_path)
+        key = (os.path.abspath(_db_path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+    if getattr(_read_local, "ro_key", None) == key \
+            and getattr(_read_local, "ro_conn", None) is not None:
+        return _read_local.ro_conn
+    _close_read_conn()
+    try:
+        uri = ("file:" + urllib.parse.quote(os.path.abspath(_db_path))
+               + "?mode=ro")
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                               timeout=BUSY_TIMEOUT_MS / 1000)
+        _apply_pragmas(conn, readonly=True)
+    except sqlite3.Error:
+        logger.warning("read-only DB open failed; using main handle",
+                       exc_info=True)
+        return None
+    _read_local.ro_conn, _read_local.ro_key = conn, key
+    return conn
+
+
+@contextlib.contextmanager
+def _read_guard():
+    conn = _read_conn()
+    if conn is None:
+        with _lock:
+            _read_local.conn = _db()
+            try:
+                yield
+            finally:
+                _read_local.conn = None
+    else:
+        _read_local.conn = conn
+        try:
+            yield
+        finally:
+            _read_local.conn = None
+
+
+def _rdb():
+    """Connection for the current _read_guard block."""
+    return getattr(_read_local, "conn", None) or _db()
 
 
 def save_minute_aggregate(minute, summary):
@@ -88,8 +186,8 @@ def news_first_seen(hash_value):
     payload first_seen_at (newer rows) takes precedence."""
     if not hash_value:
         return None
-    with _lock:
-        row = _db().execute(
+    with _read_guard():
+        row = _rdb().execute(
             "SELECT ts,payload FROM news_events WHERE hash=?",
             (hash_value,)).fetchone()
     if not row:
@@ -139,8 +237,8 @@ def save_health(source, ok, ts, error="", latency_ms=0):
 
 def load_symbol_cache():
     """All cached symbols (any size) + newest updated_at; ([], 0) if none."""
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT symbol,code,name,MAX(updated_at) FROM symbol_cache"
             " GROUP BY symbol").fetchall()
     if not rows:
@@ -166,16 +264,16 @@ def save_symbols(rows, ts):
 
 
 def recent(table, limit=50):
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             f"SELECT payload FROM {table} ORDER BY id DESC LIMIT ?",
             (limit,)).fetchall()
     return [json.loads(r[0]) for r in rows]
 
 
 def health_rows():
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT source,ok,last_success,last_error,latency_ms"
             " FROM source_health").fetchall()
     return [{"source": r[0], "ok": bool(r[1]), "last_success": r[2],
@@ -183,14 +281,14 @@ def health_rows():
 
 
 def list_notes(limit=100, symbol=""):
-    with _lock:
+    with _read_guard():
         if symbol:
-            rows = _db().execute(
+            rows = _rdb().execute(
                 "SELECT id,ts,title,body,tags,symbol FROM notes"
                 " WHERE symbol=? ORDER BY id DESC LIMIT ?",
                 (symbol, limit)).fetchall()
         else:
-            rows = _db().execute(
+            rows = _rdb().execute(
                 "SELECT id,ts,title,body,tags,symbol FROM notes"
                 " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [{"id": r[0], "ts": r[1], "title": r[2], "body": r[3],
@@ -237,8 +335,8 @@ def delete_note(note_id):
 # ---- settings / app state / cooldowns / watchlist (persisted) ----
 
 def get_setting(key, default=None):
-    with _lock:
-        row = _db().execute("SELECT value FROM settings WHERE key=?",
+    with _read_guard():
+        row = _rdb().execute("SELECT value FROM settings WHERE key=?",
                             (key,)).fetchone()
     return json.loads(row[0]) if row else default
 
@@ -253,8 +351,8 @@ def set_setting(key, value):
 
 
 def all_settings():
-    with _lock:
-        rows = _db().execute("SELECT key,value FROM settings").fetchall()
+    with _read_guard():
+        rows = _rdb().execute("SELECT key,value FROM settings").fetchall()
     return {k: json.loads(v) for k, v in rows}
 
 
@@ -268,15 +366,15 @@ def save_state(key, value):
 
 
 def load_state(key, default=None):
-    with _lock:
-        row = _db().execute("SELECT value FROM app_state WHERE key=?",
+    with _read_guard():
+        row = _rdb().execute("SELECT value FROM app_state WHERE key=?",
                             (key,)).fetchone()
     return json.loads(row[0]) if row else default
 
 
 def load_cooldowns():
-    with _lock:
-        rows = _db().execute("SELECT key,ts FROM alert_cooldowns").fetchall()
+    with _read_guard():
+        rows = _rdb().execute("SELECT key,ts FROM alert_cooldowns").fetchall()
     return {k: ts for k, ts in rows}
 
 
@@ -290,8 +388,8 @@ def save_cooldowns(alerts):
 
 
 def list_watchlist():
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT symbol,code,name,added_at FROM watchlist"
             " ORDER BY added_at").fetchall()
     return [{"symbol": r[0], "code": r[1], "name": r[2], "added_at": r[3]}
@@ -313,8 +411,8 @@ def remove_watch(symbol):
 
 
 def minute_history(limit=240):
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT minute,up,down,flat,total_amount,median_pct,stock_count"
             " FROM minute_aggregates ORDER BY minute DESC LIMIT ?",
             (limit,)).fetchall()
@@ -348,8 +446,8 @@ def anomaly_history(date="", kind="", code="", limit=200):
         args.append(code)
     sql += " ORDER BY ts DESC, id DESC LIMIT ?"
     args.append(limit)
-    with _lock:
-        rows = _db().execute(sql, args).fetchall()
+    with _read_guard():
+        rows = _rdb().execute(sql, args).fetchall()
     out = []
     for rid, ts, payload in rows:
         item = json.loads(payload)
@@ -360,17 +458,17 @@ def anomaly_history(date="", kind="", code="", limit=200):
 
 
 def anomaly_days(limit=30):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    with _lock:
-        rows = _db().execute("SELECT ts FROM anomaly_events").fetchall()
-    counts = {}
-    for (ts,) in rows:
-        day = datetime.fromtimestamp(
-            ts, ZoneInfo("Asia/Shanghai")).date().isoformat()
-        counts[day] = counts.get(day, 0) + 1
-    return [{"date": d, "count": counts[d]}
-            for d in sorted(counts, reverse=True)[:limit]]
+    """Per-day anomaly counts, newest first (Asia/Shanghai days).
+
+    Aggregated in SQL over idx_anomaly_events_ts; the old version
+    pulled every ts into Python, and /api/v1/ready calls this."""
+    with _read_guard():
+        rows = _rdb().execute(
+            "SELECT date(ts,'unixepoch','+8 hours') AS day, COUNT(*)"
+            " FROM anomaly_events WHERE ts IS NOT NULL"
+            " GROUP BY day ORDER BY day DESC LIMIT ?",
+            (int(limit),)).fetchall()
+    return [{"date": d, "count": c} for d, c in rows if d]
 
 
 def anomaly_stats(date="", kind=""):
@@ -425,8 +523,8 @@ def save_picks_snapshot(date, board, items, score_version="unknown",
 
 
 def picks_dates(limit=60):
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT DISTINCT date FROM picks_snapshots"
             " ORDER BY date DESC LIMIT ?", (limit,)).fetchall()
     return [r[0] for r in rows]
@@ -462,8 +560,8 @@ def get_picks_snapshot_meta(date, board, version=None):
         sql += " AND version=?"
         args.append(int(version))
     sql += " ORDER BY version DESC, id DESC LIMIT 1"
-    with _lock:
-        row = _db().execute(sql, args).fetchone()
+    with _read_guard():
+        row = _rdb().execute(sql, args).fetchone()
     return _picks_snapshot_row(row) if row else None
 
 
@@ -475,8 +573,8 @@ def get_picks_snapshot(date, board, version=None):
 def list_picks_versions(date, board):
     """All saved versions of one date+board, oldest first (metadata
     only, no items) for intraday before/after comparison."""
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             f"SELECT {_PICKS_COLS} FROM picks_snapshots"
             " WHERE date=? AND board=?"
             " ORDER BY version ASC, id ASC", (date, board)).fetchall()
@@ -502,8 +600,8 @@ def list_picks_snapshots(board, date_from="", date_to=""):
         sql += " AND date<=?"
         args.append(date_to)
     sql += " ORDER BY date ASC, version ASC, id ASC"
-    with _lock:
-        rows = _db().execute(sql, args).fetchall()
+    with _read_guard():
+        rows = _rdb().execute(sql, args).fetchall()
     return [_picks_snapshot_row(r) for r in rows]
 
 
@@ -516,6 +614,20 @@ def list_picks_snapshots(board, date_from="", date_to=""):
 # remain the long-term board record; this table is for intraday
 # as_of replay of board / card / report quotes.
 MARKET_SNAPSHOT_RETENTION_DAYS = 7
+
+
+# A full-market bundle is a few MB of JSON; 64 MiB is generous
+# headroom while still bounding a planted decompression bomb.
+MAX_SNAPSHOT_PAYLOAD_BYTES = 64 * 1024 * 1024
+
+
+def _zlib_decompress_capped(raw, max_bytes=MAX_SNAPSHOT_PAYLOAD_BYTES):
+    import zlib
+    obj = zlib.decompressobj()
+    out = obj.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or obj.unconsumed_tail:
+        raise ValueError("compressed payload exceeds size cap")
+    return out
 
 
 def _snapshot_time_str(value):
@@ -605,8 +717,8 @@ def get_market_snapshot_as_of(as_of):
     cutoff = _snapshot_time_str(as_of)
     if cutoff is None:
         return None
-    with _lock:
-        row = _db().execute(
+    with _read_guard():
+        row = _rdb().execute(
             "SELECT snapshot_id,as_of,quote_time,collected_at,"
             "trading_phase,payload FROM market_snapshots"
             " WHERE as_of<=? ORDER BY as_of DESC, id DESC LIMIT 1",
@@ -616,7 +728,7 @@ def get_market_snapshot_as_of(as_of):
     import zlib
     raw = row[5]
     try:
-        text = zlib.decompress(raw).decode("utf-8") \
+        text = _zlib_decompress_capped(raw).decode("utf-8") \
             if isinstance(raw, (bytes, bytearray)) else raw
         bundle = json.loads(text)
     except (ValueError, zlib.error):
@@ -659,8 +771,8 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
     from datetime import datetime, timedelta
     moment_dt = datetime.strptime(moment_str, "%Y-%m-%d %H:%M:%S")
     day_start = moment_dt.replace(hour=0, minute=0, second=0)
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT snapshot_id,as_of FROM market_snapshots"
             " WHERE as_of<? ORDER BY as_of DESC",
             (day_start.strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
@@ -685,10 +797,10 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
         return {}, meta
     totals, counts = {}, {}
     import zlib
-    with _lock:
+    with _read_guard():
         payloads = []
         for _delta, snapshot_id, as_of in chosen:
-            row = _db().execute(
+            row = _rdb().execute(
                 "SELECT payload FROM market_snapshots"
                 " WHERE snapshot_id=?", (snapshot_id,)).fetchone()
             if row:
@@ -696,7 +808,7 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
     used_times = []
     for as_of, raw in payloads:
         try:
-            text = zlib.decompress(raw).decode("utf-8") \
+            text = _zlib_decompress_capped(raw).decode("utf-8") \
                 if isinstance(raw, (bytes, bytearray)) else raw
             stocks = json.loads(text).get("stocks") or []
         except (ValueError, zlib.error):
@@ -730,8 +842,8 @@ def intraday_stock_series(code, moment, max_points=24):
     if moment_str is None or not code:
         return []
     day = moment_str[:10]
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT snapshot_id,as_of FROM market_snapshots"
             " WHERE as_of>=? AND as_of<=? ORDER BY as_of",
             (day + " 00:00:00", moment_str)).fetchall()
@@ -742,17 +854,17 @@ def intraday_stock_series(code, moment, max_points=24):
         rows = [rows[round(i * step)] for i in range(max_points)]
     import zlib
     points = []
-    with _lock:
+    with _read_guard():
         payloads = []
         for snapshot_id, as_of in rows:
-            row = _db().execute(
+            row = _rdb().execute(
                 "SELECT payload FROM market_snapshots"
                 " WHERE snapshot_id=?", (snapshot_id,)).fetchone()
             if row:
                 payloads.append((as_of, row[0]))
     for as_of, raw in payloads:
         try:
-            text = zlib.decompress(raw).decode("utf-8") \
+            text = _zlib_decompress_capped(raw).decode("utf-8") \
                 if isinstance(raw, (bytes, bytearray)) else raw
             stocks = json.loads(text).get("stocks") or []
         except (ValueError, zlib.error):
@@ -843,8 +955,8 @@ def create_hypothesis(symbol="", code="", hypothesis="",
 
 
 def get_hypothesis(hypothesis_id):
-    with _lock:
-        row = _db().execute(
+    with _read_guard():
+        row = _rdb().execute(
             f"SELECT {_HYPOTHESIS_COLS} FROM research_hypotheses"
             " WHERE id=?", (hypothesis_id,)).fetchone()
     return _hypothesis_row(row) if row else None
@@ -864,8 +976,8 @@ def list_hypotheses(symbol="", code="", status="", limit=100):
         args.append(_check_hypothesis_status(status))
     sql += " ORDER BY id DESC LIMIT ?"
     args.append(limit)
-    with _lock:
-        rows = _db().execute(sql, args).fetchall()
+    with _read_guard():
+        rows = _rdb().execute(sql, args).fetchall()
     return [_hypothesis_row(r) for r in rows]
 
 
@@ -957,8 +1069,8 @@ def list_price_alerts(include_triggered=True, symbol=""):
         sql += " AND symbol=?"
         args.append(symbol)
     sql += " ORDER BY id DESC"
-    with _lock:
-        rows = _db().execute(sql, args).fetchall()
+    with _read_guard():
+        rows = _rdb().execute(sql, args).fetchall()
     return [_alert_row(r) for r in rows]
 
 
@@ -984,8 +1096,8 @@ def mark_alert_triggered(alert_id, ts, price, snapshot_id=None,
 
 
 def triggered_alerts_since(since_ts):
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             f"SELECT {_ALERT_COLS} FROM price_alerts"
             " WHERE triggered_at IS NOT NULL AND triggered_at>=?"
             " ORDER BY triggered_at DESC", (int(since_ts),)).fetchall()
@@ -998,8 +1110,8 @@ def recent_events_since(table, since_ts, limit=500):
     table is an internal constant (anomaly_events|news_events), never
     user input. Each item gains its row ts (news payloads lack one)."""
     assert table in ("anomaly_events", "news_events")
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             f"SELECT ts,payload FROM {table} WHERE ts>=?"
             " ORDER BY ts DESC, id DESC LIMIT ?",
             (int(since_ts), limit)).fetchall()
@@ -1018,10 +1130,10 @@ def table_counts():
              "price_alerts", "picks_snapshots", "research_hypotheses",
              "evidence_archive", "collector_rounds")
     out = {}
-    with _lock:
+    with _read_guard():
         for name in names:
             try:
-                out[name] = _db().execute(
+                out[name] = _rdb().execute(
                     f"SELECT COUNT(*) FROM {name}").fetchone()[0]
             except sqlite3.Error:
                 logger.exception("table_counts failed for %s", name)
@@ -1029,10 +1141,70 @@ def table_counts():
     return out
 
 
+# ---- retention pruning (Phase 3 TTL governance) ----
+
+def prune_expired(now_ts=None, anomaly_days=None, news_days=None,
+                  collector_rounds_days=None):
+    """Delete event rows past their retention window.
+
+    Defaults come from config (GUANLAN_ANOMALY_RETENTION_DAYS /
+    GUANLAN_NEWS_RETENTION_DAYS /
+    GUANLAN_COLLECTOR_ROUNDS_RETENTION_DAYS, 90 each); a value <= 0
+    disables pruning for that table. Returns {table: deleted}.
+    Only the three high-volume append-only tables are pruned;
+    picks/evidence/notes/watchlist are research records and are
+    never auto-deleted."""
+    from . import config as app_config
+    now = int(now_ts if now_ts is not None else time.time())
+    windows = (
+        ("anomaly_events", "ts",
+         app_config.ANOMALY_RETENTION_DAYS
+         if anomaly_days is None else anomaly_days),
+        ("news_events", "ts",
+         app_config.NEWS_RETENTION_DAYS
+         if news_days is None else news_days),
+    )
+    deleted = {}
+    with _lock:
+        for table, col, days in windows:
+            if days and int(days) > 0:
+                cur = _db().execute(
+                    f"DELETE FROM {table} WHERE {col}<?",
+                    (now - int(days) * 86400,))
+                deleted[table] = cur.rowcount
+            else:
+                deleted[table] = 0
+        days = (app_config.COLLECTOR_ROUNDS_RETENTION_DAYS
+                if collector_rounds_days is None
+                else collector_rounds_days)
+        if days and int(days) > 0:
+            from datetime import datetime, timedelta
+            from zoneinfo import ZoneInfo
+            cutoff = (datetime.fromtimestamp(
+                now, ZoneInfo("Asia/Shanghai"))
+                - timedelta(days=int(days))).date().isoformat()
+            cur = _db().execute(
+                "DELETE FROM collector_rounds WHERE date<?", (cutoff,))
+            deleted["collector_rounds"] = cur.rowcount
+        else:
+            deleted["collector_rounds"] = 0
+        _db().commit()
+    if any(deleted.values()):
+        logger.info("retention prune deleted %s", deleted)
+    return deleted
+
+
 # ---- online backup / restore (SQLite backup API) ----
 
 REQUIRED_TABLES = {"minute_aggregates", "anomaly_events", "news_events",
                    "source_health", "notes", "symbol_cache"}
+
+
+def _restore_max_bytes(max_bytes=None):
+    if max_bytes is not None:
+        return int(max_bytes)
+    from . import config as app_config
+    return int(app_config.RESTORE_MAX_BYTES)
 
 
 def export_backup_bytes():
@@ -1052,16 +1224,40 @@ def export_backup_bytes():
         os.unlink(tmp)
 
 
-def validate_backup_bytes(data):
-    """Return table set if data is a healthy guanlan DB, else raise."""
+def validate_backup_bytes(data, max_bytes=None):
+    """Return table set if data is a healthy guanlan DB, else raise.
+
+    Phase 3 hardening: size cap before touching disk, the untrusted
+    file is opened read-only with trusted_schema=OFF (so crafted
+    schema SQL cannot run functions during inspection), and any
+    trigger/view/virtual-table in the file is rejected outright --
+    a genuine guanlan backup contains none, and a trigger would
+    otherwise execute inside the live DB after restore."""
+    cap = _restore_max_bytes(max_bytes)
+    if cap > 0 and len(data) > cap:
+        raise ValueError(
+            f"backup too large: {len(data)} bytes > cap {cap}")
     if not data.startswith(b"SQLite format 3\x00"):
         raise ValueError("not a SQLite database file")
     fd, tmp = tempfile.mkstemp(suffix=".db")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        conn = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        uri = ("file:" + urllib.parse.quote(os.path.abspath(tmp))
+               + "?mode=ro")
+        conn = sqlite3.connect(uri, uri=True)
         try:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("PRAGMA query_only=ON")
+            bad = conn.execute(
+                "SELECT type,name FROM sqlite_master"
+                " WHERE type IN ('trigger','view')"
+                " OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
+            ).fetchall()
+            if bad:
+                raise ValueError(
+                    "backup contains forbidden schema objects: "
+                    + ", ".join(f"{k}:{n}" for k, n in bad))
             ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
             if ok != "ok":
                 raise ValueError(f"integrity_check failed: {ok}")
@@ -1077,18 +1273,22 @@ def validate_backup_bytes(data):
     return tables
 
 
-def restore_backup_bytes(data):
+def restore_backup_bytes(data, max_bytes=None):
     """PR4 restore: validate + migrate a temp copy first, snapshot a
     rollback copy of the live DB, then swap under lock. Any failure
-    before the swap leaves the current DB untouched."""
-    validate_backup_bytes(data)
+    before the swap leaves the current DB untouched. Oversize
+    uploads are rejected before any disk write (Phase 3)."""
+    validate_backup_bytes(data, max_bytes=max_bytes)
     fd, tmp = tempfile.mkstemp(suffix=".db")
     rollback_path = None
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         run_migrations(tmp)  # migrate temp copy, not the live DB
-        validate_backup_bytes(open(tmp, "rb").read())
+        with open(tmp, "rb") as f:  # closed handle: Windows unlink
+            # Internal migrated copy: already size-capped on entry;
+            # migrations may add index pages past the upload cap.
+            validate_backup_bytes(f.read(), max_bytes=0)
         with _lock:
             # Rollback snapshot of current DB before swapping.
             if _db_path:
@@ -1098,12 +1298,15 @@ def restore_backup_bytes(data):
                     _db().backup(dest)
                 finally:
                     dest.close()
-            src = sqlite3.connect(tmp)
+            src = sqlite3.connect(
+                "file:" + urllib.parse.quote(os.path.abspath(tmp))
+                + "?mode=ro", uri=True)
             try:
+                src.execute("PRAGMA trusted_schema=OFF")
                 src.backup(_db())
             finally:
                 src.close()
-            _db().execute("PRAGMA journal_mode=WAL")
+            _apply_pragmas(_db())
             _db().commit()
     except Exception:
         logger.warning("restore failed, live DB preserved", exc_info=True)
@@ -1172,8 +1375,8 @@ def kb_import_document(title, filename, fmt, content_hash, chunks):
 
 
 def kb_documents():
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT id,title,filename,format,version,index_version,"
             "chunk_count,imported_at FROM kb_documents ORDER BY id"
         ).fetchall()
@@ -1186,8 +1389,8 @@ def kb_search_imported(q, limit=20):
     """Imported-chunk search with page/chapter citations."""
     if not q:
         return []
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT c.id,c.page,c.chapter,c.text,c.doc_version,"
             "c.index_version,d.title FROM kb_chunks c"
             " JOIN kb_documents d ON d.id=c.document_id"
@@ -1219,8 +1422,8 @@ def kb_match_imported(text, limit=3, min_overlap=3):
     if not terms:
         return []
     placeholders = ",".join("?" * len(terms))
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             "SELECT c.id,c.page,c.chapter,c.text,c.doc_version,"
             "c.index_version,d.title,COUNT(DISTINCT t.term) AS overlap"
             " FROM kb_index_terms t"
@@ -1270,17 +1473,36 @@ def kb_rebuild_index():
 def save_evidence_archive(kind, symbol, research_as_of, snapshot_id,
                           score_version, config_version, evidence_hash,
                           payload):
+    """Archive one evidence record, deduped by (symbol,
+    evidence_hash): re-viewing the same report returns the existing
+    archive_id instead of inserting another copy (unique index from
+    migration 0011; the SELECT fallback also covers pre-0011 DBs
+    where INSERT OR IGNORE has no unique index to bite on)."""
+    symbol = symbol or ""
     with _lock:
+        row = _db().execute(
+            "SELECT id FROM evidence_archive"
+            " WHERE symbol=? AND evidence_hash=? ORDER BY id LIMIT 1",
+            (symbol, evidence_hash)).fetchone()
+        if row:
+            return row[0]
         cur = _db().execute(
-            "INSERT INTO evidence_archive(kind,symbol,research_as_of,"
-            "snapshot_id,score_version,config_version,evidence_hash,"
-            "payload,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO evidence_archive(kind,symbol,"
+            "research_as_of,snapshot_id,score_version,config_version,"
+            "evidence_hash,payload,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
             (kind, symbol, research_as_of, snapshot_id, score_version,
              config_version, evidence_hash,
              json.dumps(payload, ensure_ascii=False, default=str),
              int(time.time())))
         _db().commit()
-        return cur.lastrowid
+        if cur.lastrowid:
+            return cur.lastrowid
+        row = _db().execute(
+            "SELECT id FROM evidence_archive"
+            " WHERE symbol=? AND evidence_hash=? ORDER BY id LIMIT 1",
+            (symbol, evidence_hash)).fetchone()
+        return row[0] if row else None
 
 
 def _archive_row(r, with_payload=True):
@@ -1299,8 +1521,8 @@ _ARCHIVE_COLS = ("id,kind,symbol,research_as_of,snapshot_id,"
 
 
 def get_evidence_archive(archive_id):
-    with _lock:
-        row = _db().execute(
+    with _read_guard():
+        row = _rdb().execute(
             f"SELECT {_ARCHIVE_COLS} FROM evidence_archive WHERE id=?",
             (archive_id,)).fetchone()
     return _archive_row(row) if row else None
@@ -1317,8 +1539,8 @@ def list_evidence_archive(symbol="", kind="", limit=50):
         args.append(kind)
     sql += " ORDER BY id DESC LIMIT ?"
     args.append(max(1, min(int(limit), 200)))
-    with _lock:
-        rows = _db().execute(sql, args).fetchall()
+    with _read_guard():
+        rows = _rdb().execute(sql, args).fetchall()
     return [_archive_row(r, with_payload=False) for r in rows]
 
 
@@ -1348,8 +1570,8 @@ def save_collector_round(record):
 
 
 def list_collector_rounds(date):
-    with _lock:
-        rows = _db().execute(
+    with _read_guard():
+        rows = _rdb().execute(
             f"SELECT id,{','.join(_ROUND_COLS)} FROM collector_rounds"
             " WHERE date=? ORDER BY started_at, id",
             (str(date)[:10],)).fetchall()

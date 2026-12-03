@@ -20,7 +20,6 @@ Research aid only: not investment advice, never auto-trades.
 import json
 import logging
 import threading
-import urllib.request
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
@@ -492,11 +491,10 @@ def fetch_sina_minute_bars(symbol, scale=15, datalen=128):
     url = ("https://money.finance.sina.com.cn/quotes_service/api/"
            "json_v2.php/CN_MarketData.getKLineData"
            f"?symbol={symbol}&scale={scale}&ma=no&datalen={datalen}")
-    req = urllib.request.Request(url, headers={
+    from .. import http_client
+    text = http_client.get_text(url, timeout=15, headers={
         "User-Agent": "Mozilla/5.0",
         "Referer": "https://finance.sina.com.cn"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        text = resp.read().decode("utf-8", "replace")
     return parse_sina_minute_bars(text)
 
 
@@ -551,11 +549,10 @@ def fetch_ths_time(symbol):
     2026-12-03). Latest session only."""
     code = str(symbol or "")[-6:]
     url = f"https://d.10jqka.com.cn/v6/time/hs_{code}/last.js"
-    req = urllib.request.Request(url, headers={
+    from .. import http_client
+    text = http_client.get_text(url, timeout=15, headers={
         "User-Agent": "Mozilla/5.0",
         "Referer": "https://stockpage.10jqka.com.cn/"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        text = resp.read().decode("utf-8", "replace")
     return parse_ths_time(text)
 
 
