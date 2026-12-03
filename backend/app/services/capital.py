@@ -170,8 +170,12 @@ def parse_northbound(data):
     return out
 
 
-def volume_signals(stocks, top=15):
-    """量价推断三榜 from one full-market snapshot (not account data)."""
+def volume_signals(stocks, top=15, baseline=None):
+    """量价推断三榜 from one full-market snapshot (not account data).
+
+    baseline: optional {code: same-time-of-day average amount}; when
+    present reasons cite the 放量倍数 vs baseline, otherwise they are
+    explicitly labelled 绝对成交额口径 (not a same-time comparison)."""
     entry, dip, exit_ = [], [], []
     for s in stocks:
         name = str(s.get("name") or "")
@@ -182,13 +186,17 @@ def volume_signals(stocks, top=15):
         prev = _f(s.get("prev_close"))
         if price <= 0 or amt < 1e8 or high <= 0:
             continue
+        base = (baseline or {}).get(str(s.get("code") or ""))
+        vol_note = (f"同时间基线{amt / base:.1f}倍" if base
+                    else "绝对成交额口径，未做同时间基线对照")
         row = {"code": str(s.get("code") or ""), "name": name,
                "price": price, "pct": round(pct, 2),
-               "amount_yi": round(amt / 1e8, 1)}
+               "amount_yi": round(amt / 1e8, 1),
+               "volume_basis": vol_note}
         high_pct = (high / prev - 1) * 100 if prev > 0 else pct
         if 2 <= pct <= 7 and amt >= 2e8 and price >= high * 0.99:
             entry.append({**row, "signal": "主力进场（推断）",
-                          "reason": f"涨{pct:.1f}%放量{amt/1e8:.0f}亿贴近日高"})
+                          "reason": f"涨{pct:.1f}%成交{amt/1e8:.0f}亿贴近日高（{vol_note}）"})
         elif pct >= 3 and price <= high * 0.97 and amt >= 2e8:
             exit_.append({**row, "signal": "主力撤离（推断）",
                           "reason": f"长上影放量滞涨，收盘低于日高"

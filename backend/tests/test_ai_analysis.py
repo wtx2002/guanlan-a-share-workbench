@@ -87,7 +87,7 @@ def test_build_picks_ranking_and_knowledge():
     assert top["breakdown"]["institution"]["missing"] is True
     assert top["breakdown"]["volume"]["score"] == 5.0  # 进场推断
     assert top["score"] == 39.0
-    assert data["weights"]["news"]["rumor_total_cap"] == 2.0
+    assert data["weights"]["news"]["rumor_total_cap"] == 0.0  # PR3 传闻不加分
     assert data["source_status"]["news"]["ok"] is False
 
 
@@ -117,8 +117,8 @@ def test_news_fusion_credibility_rumor_clarification():
     ]
     out = ai.news_scores(items, stocks, now=now)
     slot = out["000001"]
-    # 边际递减: 4 + 3.6*0.6 + rumor封顶2 - 澄清6 = 2.16
-    assert slot["score"] == 2.2
+    # 边际递减: 4 + 3.6*0.6 + 传闻0 - 澄清6 = 0.16
+    assert slot["score"] == 0.2
     # 已带关联代码的公告不按名称误配给文中提及的其他公司
     sponsor = _news("甲公司:测试股股份有限公司出具核查意见", code="688432")
     assert "000001" not in ai.news_scores([sponsor], stocks, now=now)

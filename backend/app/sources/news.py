@@ -316,9 +316,10 @@ def fetch_all_news(min_score=4):
                 items.extend(fut.result(timeout=20))
             except Exception as e:  # one source down must not kill others
                 errors[name] = f"{type(e).__name__}: {e}"
+    from ..services.evidence import story_key
     seen, out = set(), []
     for it in items:
-        key = re.sub(r"\W+", "", it["text"])[:60]
+        key = story_key(it)
         if key in seen:
             continue
         seen.add(key)

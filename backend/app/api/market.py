@@ -21,6 +21,12 @@ def overview():
     with state.lock:
         return {"updated_at": state.updated_at,
                 "collecting": state.collecting,
+                "quote_time": state.quote_time,
+                "collected_at": state.collected_at,
+                "trading_phase": state.trading_phase,
+                "sector_status": state.sector_status,
+                "snapshot": state.snapshot,
+                "last_rejected": state.last_rejected,
                 "indices": state.indices, **state.summary()}
 
 

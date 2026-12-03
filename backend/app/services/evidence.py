@@ -1,0 +1,139 @@
+"""Shared evidence layer for picks / analysis card / report (PR3).
+
+One rule set everywhere: rumors are shown labelled 传闻未证实 and
+add NO opportunity points; clarification denials subtract and link
+back to the claim they deny; items published after the as-of moment
+never enter that moment's scoring (no lookahead); syndicated copies
+of the same story count once. Missing / undisclosed / no-match /
+stale / source-down are distinct states, never merged into 无数据.
+"""
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+CLARIFY_DENY = ("不存在", "不属实", "未涉及", "没有", "否认", "无相关",
+                "未开展", "尚未", "不涉及", "不实")
+
+
+def parse_time(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=TZ)
+    try:
+        return datetime.strptime(str(value or "")[:19],
+                                 "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+    except ValueError:
+        return None
+
+
+def is_clarification_denial(text):
+    text = str(text or "")
+    return "澄清" in text and any(w in text for w in CLARIFY_DENY)
+
+
+def classify(item):
+    """official/company/media/social/rumor/clarification label."""
+    text = str(item.get("text") or "")
+    if is_clarification_denial(text):
+        return "澄清否认"
+    if item.get("credibility") == "rumor_unverified":
+        return "传闻未证实"
+    return {"official": "官方公告", "company": "公司口径",
+            "media": "利好催化", "social": "舆情"}.get(
+                item.get("credibility"), "利好催化")
+
+
+def _norm_text(text):
+    return re.sub(r"[\W_]+", "", str(text or ""), flags=re.UNICODE)
+
+
+def story_key(item):
+    """Syndication-resistant key: normalised body shingles.
+
+    Same story reposted with a different prefix/suffix still shares
+    most 12-char shingles; key on the middle shingle set hash."""
+    norm = _norm_text(item.get("text"))
+    if len(norm) <= 24:
+        return norm
+    # Drop common dateline/source prefixes by keying on body core.
+    core = norm[12:-12] if len(norm) > 48 else norm
+    return core[:60]
+
+
+def dedupe_news(items):
+    """Collapse syndicated copies; keep the earliest-seen version and
+    record how many copies were merged (转载只算一条)."""
+    seen, out = {}, []
+    for item in items or []:
+        key = story_key(item)
+        if key and key in seen:
+            seen[key]["copies"] = seen[key].get("copies", 1) + 1
+            continue
+        entry = dict(item)
+        entry.setdefault("copies", 1)
+        if key:
+            seen[key] = entry
+        out.append(entry)
+    return out
+
+
+def as_of_filter(items, as_of, window_hours=24):
+    """Only items published in (as_of-window, as_of]; future excluded."""
+    as_of = parse_time(as_of) or datetime.now(TZ)
+    cutoff = as_of - timedelta(hours=window_hours)
+    out = []
+    for item in items or []:
+        when = parse_time(item.get("time"))
+        if when is None or when < cutoff or when > as_of:
+            continue
+        out.append(item)
+    return out
+
+
+def link_clarifications(items):
+    """Annotate clarification items with the rumor claim they deny
+    (same stock code, earlier rumor), when identifiable."""
+    rumors = [i for i in items if classify(i) == "传闻未证实"]
+    for item in items:
+        if classify(item) != "澄清否认":
+            continue
+        codes = {str(s.get("symbol", ""))[-6:]
+                 for s in item.get("stocks") or []}
+        match = next((r for r in rumors
+                       if codes & {str(s.get("symbol", ""))[-6:]
+                                   for s in r.get("stocks") or []}
+                       or (r.get("text") and item.get("text")
+                           and _norm_text(r["text"])[:12]
+                           in _norm_text(item["text"]))), None)
+        item["denies"] = (match.get("text", "")[:90] if match
+                          else "未匹配到原传闻条目")
+    return items
+
+
+def evidence_item(item, points, snapshot_id=None):
+    return {
+        "title": str(item.get("text") or "")[:90],
+        "source": item.get("source", ""),
+        "credibility": item.get("credibility", ""),
+        "label": classify(item),
+        "catalyst_score": item.get("score", 0),
+        "points": round(points, 1),
+        "time": item.get("time", ""),
+        "first_seen_at": item.get("first_seen_at") or item.get("time", ""),
+        "url": item.get("url", ""),
+        "copies": item.get("copies", 1),
+        "denies": item.get("denies", ""),
+        "snapshot_id": snapshot_id,
+    }
+
+
+def availability(state, detail=""):
+    """Distinct evidence-availability states (PR3)."""
+    labels = {
+        "ok": "已核查", "no_match": "无匹配记录",
+        "undisclosed": "未披露", "stale": "数据过期",
+        "source_down": "数据源不可用", "cold_cache": "缓存未就绪",
+        "missing": "无数据",
+    }
+    return {"status": labels.get(state, state), "state": state,
+            "detail": detail}

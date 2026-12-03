@@ -100,7 +100,7 @@ def test_migration_0003_fresh_and_preexisting_db(tmp_path):
     version = conn.execute("SELECT version_num FROM alembic_version"
                            ).fetchone()[0]
     conn.close()
-    assert "price_alerts" in tables and version == "0003_price_alerts"
+    assert "price_alerts" in tables and version == "0004_alert_trigger_meta"
     # Pre-Alembic style DB (only an old table) upgrades without data loss.
     old = str(tmp_path / "old.db")
     conn = sqlite3.connect(old)
@@ -122,7 +122,11 @@ def test_alerts_api():
         assert r.status_code == 201, r.text
         alert_id = r.json()["id"]
         try:
-            # 查询时评估：现价10 <= 10.5 已触发
+            # GET 只读不触发；采集器评估（POST evaluate）才触发
+            items = client.get("/api/v1/alerts").json()["items"]
+            assert not [a for a in items if a["id"] == alert_id][0]["triggered"]
+            assert client.post(
+                "/api/v1/alerts/evaluate").json()["count"] == 1
             items = client.get("/api/v1/alerts").json()["items"]
             mine = [a for a in items if a["id"] == alert_id][0]
             assert mine["triggered"] and mine["current_price"] == 10.0

@@ -21,6 +21,13 @@ class MarketState:
         # the collector's persisted summary reloaded from SQLite.
         self.collector_role = "disabled"
         self.summary_override = None
+        # PR1 snapshot contract metadata for the published snapshot.
+        self.snapshot = None        # validation report dict
+        self.quote_time = None      # source tick time (not collect time)
+        self.collected_at = None
+        self.trading_phase = None
+        self.sector_status = "unknown"  # ok | degraded | unknown
+        self.last_rejected = None   # last rejected snapshot report
 
     def summary(self):
         if not self.stocks and self.summary_override:

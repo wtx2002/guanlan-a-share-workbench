@@ -113,7 +113,7 @@ def remove_watch(symbol: str):
 def list_alerts(include_triggered: bool = True, symbol: str = ""):
     with state.lock:
         stocks = dict(state.stocks)
-    alert_svc.evaluate(stocks)  # 查询时评估触发状态
+    # GET 只读：触发评估只由采集器按新行情执行（PR4）
     try:
         items = alert_svc.listing(stocks, include_triggered, symbol)
     except ValueError as e:
@@ -130,7 +130,8 @@ def create_alert(payload: dict = Body(...)):
         return alert_svc.create(
             payload.get("symbol"), payload.get("direction"),
             payload.get("price"), name=str(payload.get("name") or ""),
-            note=str(payload.get("note") or ""), stocks=stocks)
+            note=str(payload.get("note") or ""), stocks=stocks,
+            trigger_mode=str(payload.get("trigger_mode") or "touch"))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -146,7 +147,10 @@ def delete_alert(alert_id: int):
 def evaluate_alerts():
     with state.lock:
         stocks = dict(state.stocks)
-    triggered = alert_svc.evaluate(stocks)
+    triggered = alert_svc.evaluate(
+        stocks,
+        snapshot_id=(state.snapshot or {}).get("snapshot_id"),
+        quote_time=state.quote_time)
     return {"triggered": triggered, "count": len(triggered),
             "disclaimer": alert_svc.DISCLAIMER}
 
@@ -184,6 +188,12 @@ async def restore(request: Request):
         database.restore_backup_bytes(data)
     except ValueError as e:
         raise HTTPException(400, f"invalid backup: {e}")
+    # Reload caches/cooldowns from restored DB.
+    from ..state import collector
+    try:
+        collector.alerts = database.load_cooldowns()
+    except Exception:
+        collector.alerts = {}
     with state.lock:
         state.anomalies = database.recent("anomaly_events", 100)
         state.news = sorted(database.recent("news_events", 100),

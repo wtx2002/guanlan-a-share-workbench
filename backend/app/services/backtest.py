@@ -3,10 +3,14 @@
 Data: Tencent web.ifzq.gtimg.cn qfq daily bars, Sina daily K as fallback
 (both verified reachable 2026-12-03). Signal is evaluated at close t and
 executed at open t+1 to avoid lookahead. Costs: 0.15% per side
-(commission + slippage estimate). T+1 and price-limit non-execution are
-approximated, not perfectly simulated: a buy is skipped if the next open
-is limit-up (>= +9.8% / +19.8% vs prev close), a sell is deferred while
-limit-down. Past performance does not predict future returns.
+(commission + slippage estimate), configurable. Signal, intended
+order and unfilled reason are recorded separately (PR2). A position
+still open on the last bar is marked to market only: it never counts
+as a realised trade, in trade count or in win rate. Adjusted prices
+drive indicators; raw_open/raw_close, when present, drive execution.
+Historical suspension/ST/board status is only as good as the bar
+feed (suspended flag / zero volume, st parameter); where the feed
+lacks it, that limitation is stated in the result.
 """
 import json
 import logging
@@ -145,54 +149,116 @@ def _exit_signal(strategy, bars, i, entry_price, held_days):
     return False
 
 
-def run_backtest(bars, strategy, capital=100000.0, symbol=""):
+def run_backtest(bars, strategy, capital=100000.0, symbol="",
+                 gap_limit=None, cost=COST, slippage=0.0,
+                 lot_size=100, st=False):
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy {strategy}")
     if len(bars) < 60:
         raise ValueError("not enough bars")
     lim = limit_ratio(symbol) if symbol else 0.10
+    if st and lim == 0.10:
+        lim = 0.05
+    # Strategy-specific gap cap: 涨停次日不高开追买 means a real cap
+    # (default +3%), not merely "not quite limit-up".
+    if gap_limit is None:
+        gap_limit = 0.03 if strategy == "limit_up_next" else lim
     cash, shares, entry = capital, 0.0, None
-    pending_buy = pending_sell = False
-    trades, equity = [], []
+    pending = None  # {side, signal_date, order}
+    trades, equity, signals, orders = [], [], [], []
+    realised_cash = capital
+
+    def exec_price(bar, side):
+        raw = bar.get("raw_open") or bar["open"]
+        adj = cost + slippage
+        return raw * (1 + adj) if side == "buy" else raw * (1 - adj)
+
+    def suspended(bar):
+        return bool(bar.get("suspended")) or not bar.get("volume")
+
     for i, bar in enumerate(bars):
         prev_close = bars[i - 1]["close"] if i else bar["open"]
         open_pct = bar["open"] / prev_close - 1 if prev_close else 0
-        if pending_buy and not shares and open_pct < lim - 0.002:
-            price = bar["open"] * (1 + COST)
-            shares = cash / price
-            cash = 0.0
-            entry = {"date": bar["date"], "price": round(price, 3),
-                     "index": i}
-        pending_buy = False
-        if pending_sell and shares and open_pct > -(lim - 0.002):
-            price = bar["open"] * (1 - COST)
-            cash = shares * price
-            trades.append({**entry, "exit_date": bar["date"],
-                           "exit_price": round(price, 3),
-                           "return_pct": round(
-                               (price / entry["price"] - 1) * 100, 2)})
-            shares, entry = 0.0, None
-            pending_sell = False
+        if pending:
+            side, order = pending["side"], pending["order"]
+            reason = None
+            if suspended(bar):
+                reason = "suspended"
+            elif side == "buy" and open_pct >= lim - 0.002:
+                reason = "limit_up_open"
+            elif side == "buy" and open_pct > gap_limit:
+                reason = "gap_limit"
+            elif side == "sell" and open_pct <= -(lim - 0.002):
+                reason = "limit_down_open"
+            if reason:
+                order["attempts"].append(
+                    {"date": bar["date"], "reason": reason})
+                if side == "buy":
+                    order["status"] = "unfilled"
+                    order["reason"] = reason
+                    pending = None
+                # sell stays pending (deferred), reason recorded
+            elif side == "buy" and not shares:
+                price = exec_price(bar, "buy")
+                qty = cash / price
+                if lot_size:
+                    qty = int(qty // lot_size) * lot_size
+                if qty <= 0:
+                    order.update(status="unfilled",
+                                 reason="insufficient_cash_for_lot")
+                else:
+                    shares, cash = float(qty), cash - qty * price
+                    entry = {"date": bar["date"], "price": round(price, 3),
+                             "index": i, "shares": shares}
+                    order.update(status="filled", fill_date=bar["date"],
+                                 fill_price=round(price, 3))
+                pending = None
+            elif side == "sell" and shares:
+                price = exec_price(bar, "sell")
+                proceeds = shares * price
+                cash += proceeds
+                realised_cash = cash
+                trades.append({**entry, "exit_date": bar["date"],
+                               "exit_price": round(price, 3),
+                               "return_pct": round(
+                                   (price / entry["price"] - 1) * 100, 2)})
+                order.update(status="filled", fill_date=bar["date"],
+                             fill_price=round(price, 3))
+                shares, entry, pending = 0.0, None, None
+        mark = bar.get("raw_close") or bar["close"]
         equity.append({"date": bar["date"],
-                       "equity": round(cash + shares * bar["close"], 2)})
+                       "equity": round(cash + shares * mark, 2)})
         if i == len(bars) - 1:
             break
-        if shares:
+        if shares and not pending and entry["index"] < i:  # T+1
             if _exit_signal(strategy, bars, i, entry["price"],
                             i - entry["index"]):
-                pending_sell = True
-        elif _signal(strategy, bars, i, lim):
-            # limit-up-next: skip if tomorrow would need chasing; the
-            # open_pct guard above also blocks limit-up opens.
-            pending_buy = True
-    if shares:  # close out at last close for reporting
-        price = bars[-1]["close"] * (1 - COST)
-        cash = shares * price
-        trades.append({**entry, "exit_date": bars[-1]["date"],
-                       "exit_price": round(price, 3),
-                       "return_pct": round(
-                           (price / entry["price"] - 1) * 100, 2)})
-        equity[-1]["equity"] = round(cash, 2)
+                order = {"side": "sell", "signal_date": bar["date"],
+                         "status": "pending", "attempts": []}
+                orders.append(order)
+                signals.append({"date": bar["date"], "side": "sell"})
+                pending = {"side": "sell", "order": order}
+        elif not shares and not pending and _signal(strategy, bars, i, lim):
+            order = {"side": "buy", "signal_date": bar["date"],
+                     "status": "pending", "attempts": []}
+            orders.append(order)
+            signals.append({"date": bar["date"], "side": "buy"})
+            pending = {"side": "buy", "order": order}
+    if pending and pending["order"]["status"] == "pending":
+        pending["order"]["status"] = "unfilled"
+        pending["order"]["reason"] = (
+            pending["order"]["attempts"][-1]["reason"]
+            if pending["order"]["attempts"] else "end_of_data")
+    open_position = None
+    if shares:
+        mark = bars[-1].get("raw_close") or bars[-1]["close"]
+        open_position = {
+            **entry, "mark_date": bars[-1]["date"],
+            "mark_price": round(mark, 3),
+            "market_value": round(shares * mark, 2),
+            "unrealized_pct": round((mark / entry["price"] - 1) * 100, 2),
+            "note": "末日未平仓，仅按收盘估值，不计已实现收益/成交/胜率",
+        }
     values = [e["equity"] for e in equity]
     peak, max_dd = values[0], 0.0
     for v in values:
@@ -211,11 +277,22 @@ def run_backtest(bars, strategy, capital=100000.0, symbol=""):
         "trades": len(trades),
         "win_rate": round(wins / len(trades) * 100, 1) if trades else 0.0,
         "total_return_pct": round((values[-1] / capital - 1) * 100, 2),
+        "realized_return_pct": round(
+            (realised_cash / capital - 1) * 100, 2) if not shares else None,
         "max_drawdown_pct": round(max_dd * 100, 2),
         "sharpe": round(sharpe, 2),
         "final_equity": values[-1],
+        "open_position": open_position,
+        "signals": signals[-50:],
+        "orders": orders[-50:],
+        "params": {"gap_limit": gap_limit, "cost": cost,
+                   "slippage": slippage, "lot_size": lot_size,
+                   "limit_ratio": lim, "st": st},
+        "data_limitations": ("指标用复权价、成交用未复权价（数据源提供时）；"
+                             "历史停牌/ST/上市阶段以bar标记与参数为准，"
+                             "数据源未提供时无法核实。"),
         "equity_curve": equity,
         "trade_list": trades[-50:],
-        "disclaimer": "回测不代表未来收益；未完全模拟涨跌停无法成交与滑点；"
-                      "本工具不自动下单。",
+        "disclaimer": "回测不代表未来收益；末日未平仓仅估值不算成交；"
+                      "涨跌停/停牌无法成交已按规则模拟；本工具不自动下单。",
     }

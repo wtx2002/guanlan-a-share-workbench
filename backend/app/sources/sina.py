@@ -83,6 +83,9 @@ def parse_hq_batch(text, meta_by_symbol=None):
             "pct": (price / prev - 1) * 100 if prev > 0 and price > 0 else 0.0,
             "amount": num(parts[9]), "high": num(parts[4]),
             "low": num(parts[5]), "open": num(parts[1]), "prev_close": prev,
+            # 行情时间 (source tick time), distinct from collection time.
+            "quote_time": (f"{parts[30]} {parts[31]}"
+                           if len(parts) > 31 and parts[30] else None),
         })
     return rows
 
@@ -107,40 +110,44 @@ def parse_sector_table(text, kind):
     return out
 
 
-def fetch_symbol_list(node="hs_a"):
-    """Full paginated listing (100/page). Also the quote fallback path."""
+def fetch_symbol_list_checked(node="hs_a"):
+    """Paginated listing with completeness metadata -> (raw_rows, total).
+
+    A failed page raises instead of posing as an empty page (PR1:
+    缺批不能当全市场). Raw rows keep duplicates so snapshot
+    validation can see page overlap/shifting."""
     def get(page):
         params = urllib.parse.urlencode({
             "page": page, "num": 100, "sort": "symbol", "asc": 1,
             "node": node, "symbol": "", "_s_r_a": "page"})
-        try:
-            return parse_node_page(fetch_text(f"{NODE_URL}?{params}"))
-        except Exception:
-            logger.warning("sina node page failed", exc_info=True)
-            return []
+        return parse_node_page(fetch_text(f"{NODE_URL}?{params}"))
 
-    # Fail fast when the source is unreachable: probing page 1 before
-    # the count request avoids stacked timeouts (~1 min) on a cold
-    # off-hours search.
     first = get(1)
     if not first:
-        return []
+        raise RuntimeError(f"sina node {node}: first page empty")
     total = 0
-    try:
-        m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={node}"))
-        total = int(m.group(0)) if m else 0
-    except Exception:
-        logger.warning("sina node count failed", exc_info=True)
-        total = 0
-    pages = list(range(1, (total + 99) // 100 + 1)) if total else list(range(1, 61))
-    rows, seen = [], set()
+    m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={node}"))
+    total = int(m.group(0)) if m else 0
+    if not total:
+        raise RuntimeError(f"sina node {node}: count unavailable")
+    pages = list(range(1, (total + 99) // 100 + 1))
+    rows = list(first)
     with ThreadPoolExecutor(max_workers=16) as ex:
-        for chunk in [first] + list(ex.map(get, pages[1:])):
-            for r in chunk:
-                if r["symbol"] not in seen:
-                    seen.add(r["symbol"])
-                    rows.append(r)
-    return rows
+        for chunk in ex.map(get, pages[1:]):
+            rows.extend(chunk)
+    return rows, total
+
+
+def fetch_symbol_list(node="hs_a"):
+    """Full paginated listing (100/page), deduped. Raises on page
+    failure; callers needing completeness use the checked variant."""
+    rows, _total = fetch_symbol_list_checked(node)
+    seen, out = set(), []
+    for r in rows:
+        if r["symbol"] not in seen:
+            seen.add(r["symbol"])
+            out.append(r)
+    return out
 
 
 def fetch_quotes_batch(symbols, batch_size=800, workers=16):

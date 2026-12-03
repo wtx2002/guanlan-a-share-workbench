@@ -15,6 +15,6 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number,
     const id = setInterval(load, ms);
     return () => { alive = false; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [ms, ...deps]);
   return { data, error };
 }

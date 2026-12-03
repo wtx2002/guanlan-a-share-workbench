@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from . import config, database
 from .services import events as event_bus
 from .services.anomaly import detect
+from .services import snapshot as snap
 from .services import alerts as price_alerts
 from .sources import news as news_src
 from .sources import sina
@@ -96,35 +97,61 @@ class Collector:
 
     def _collect_market(self):
         now_ts = int(time.time())
+        collected = datetime.now(TZ)
         _pool = ThreadPoolExecutor(max_workers=2)
         _f_sec = _pool.submit(sina.fetch_sectors)
         _f_idx = _pool.submit(sina.fetch_indices)
         symbols, cache_ts = database.load_symbols()
-        rows = []
+        rows, expected, expected_total = [], None, None
         if symbols and now_ts - cache_ts <= 36 * 3600:
+            expected = symbols
             try:
                 rows = sina.fetch_quotes_batch(symbols)
             except Exception:
                 logger.warning("batch quotes failed, paginated fallback", exc_info=True)
                 rows = []
-        if len(rows) < 3000:  # fallback: paginated full listing
-            rows = sina.fetch_symbol_list("hs_a")
-            if len(rows) >= 3000:
-                database.save_symbols(rows, now_ts)
-        if len(rows) < 3000:
-            raise RuntimeError(f"only {len(rows)} quotes fetched")
-        # Sectors/indices were started before the quote batches, so a
-        # round costs roughly the slowest single call (~3s measured).
+            report = snap.validate_snapshot(
+                rows, expected_symbols=expected,
+                prev_quote_time=self.state.quote_time,
+                collected_at=collected) if rows else None
+            if report is not None and not report["ok"]:
+                logger.warning("batch snapshot rejected %s, paginated fallback",
+                               report["reasons"])
+                rows = []
+        if not rows:  # fallback: paginated full listing (checked)
+            rows, expected_total = sina.fetch_symbol_list_checked("hs_a")
+            expected = None
+            report = snap.validate_snapshot(
+                rows, expected_total=expected_total,
+                prev_quote_time=self.state.quote_time,
+                collected_at=collected)
+            if report["ok"]:
+                database.save_symbols(snap.dedupe_rows(rows), now_ts)
+        if not report["ok"]:
+            # 缺批/错股/重复/时间倒退：不覆盖上一完整快照。
+            with self.state.lock:
+                self.state.last_rejected = report
+            raise RuntimeError(
+                f"snapshot rejected {report['reasons']} "
+                f"received={report['received']} expected={report['expected']}")
+        rows = snap.dedupe_rows(rows)
+        # Sectors/indices degrade independently: a sector timeout must
+        # not block publishing validated stock quotes (PR1).
+        sector_status = "ok"
         try:
             industry, concept = _f_sec.result()
-            try:
-                indices = _f_idx.result()
-            except Exception:
-                logger.warning("index fetch failed, keep last", exc_info=True)
-                indices = self.state.indices
-        finally:
-            _pool.shutdown(wait=False)
-        sectors = {**industry, **concept}
+            sectors = {**industry, **concept}
+        except Exception:
+            logger.warning("sector fetch failed, keep last sectors",
+                           exc_info=True)
+            sectors = self.state.sectors
+            sector_status = "degraded"
+        try:
+            indices = _f_idx.result()
+        except Exception:
+            logger.warning("index fetch failed, keep last", exc_info=True)
+            indices = self.state.indices
+        _pool.shutdown(wait=False)
         stocks = {r["code"]: r for r in rows}
 
         # Compare against the snapshot closest to 3 minutes old (not the
@@ -155,7 +182,12 @@ class Collector:
             self.state.sectors = sectors
             self.state.indices = indices
             self.state.anomalies = (events + self.state.anomalies)[:100]
-            self.state.updated_at = datetime.now(TZ).isoformat()
+            self.state.updated_at = collected.isoformat()
+            self.state.snapshot = report
+            self.state.quote_time = report["quote_time"]
+            self.state.collected_at = report["collected_at"]
+            self.state.trading_phase = report["trading_phase"]
+            self.state.sector_status = sector_status
             self.state.collecting = True
             summary = self.state.summary()
         minute = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
@@ -167,13 +199,17 @@ class Collector:
             "indices": indices})
         # 价格预警：每轮报价后评估触发（只提醒不下单），失败不拖垮采集。
         try:
-            for alert in price_alerts.evaluate(stocks, now_ts=now_ts):
+            for alert in price_alerts.evaluate(stocks, now_ts=now_ts, snapshot_id=report["snapshot_id"], quote_time=report["quote_time"]):
                 event_bus.publish("alert", alert)
         except Exception:
             logger.warning("price alert evaluate failed", exc_info=True)
         event_bus.publish("market", {
             "updated_at": self.state.updated_at, **summary,
-            "indices": indices})
+            "indices": indices, "snapshot": report,
+            "quote_time": report["quote_time"],
+            "collected_at": report["collected_at"],
+            "trading_phase": report["trading_phase"],
+            "sector_status": sector_status})
         for ev in events:
             event_bus.publish("anomaly", ev)
 

@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type ComponentType } from "react";
 import { api, api2, api3, api4, api5, AnalysisCard, Anomaly, AnomalyStats, BacktestResult, Board, CapitalSignals, FinancialCheck, KbEntry, KBar, MinutePoint, NewsItem, Note, Overview, Pick, Picks, PriceAlert, Quote, ResearchReport, WatchItem } from "./api";
-import { BreadthChart, EquityChart, KlineChart, SectorBarChart } from "./charts";
 import { cls, heatColor, pct, yi } from "./lib/format";
 import { CREDIBILITY_LABEL, KIND_LABEL, SOURCE_LABEL } from "./lib/labels";
 import { usePoll } from "./hooks/usePoll";
@@ -11,22 +10,33 @@ import { WatchlistTable } from "./components/WatchlistTable";
 import { PriceAlertsPanel } from "./components/PriceAlertsPanel";
 import { Header } from "./components/Header";
 import { useHashRoute } from "./lib/useHashRoute";
-import { KnowledgePage } from "./pages/KnowledgePage";
-import { NotesPage } from "./pages/NotesPage";
-import { LabPage } from "./pages/LabPage";
-import { SourcesPage } from "./pages/SourcesPage";
-import { AnalysisPage } from "./pages/AnalysisPage";
-import { PicksPage } from "./pages/PicksPage";
-import { CapitalPage } from "./pages/CapitalPage";
+
+// PR4: lazy-load pages + ECharts so first paint stays light.
+const lazyPage = (load: () => Promise<Record<string, unknown>>, name: string) =>
+  lazy(() => load().then((m) => ({
+    default: m[name] as ComponentType<Record<string, unknown>>,
+  })));
+const KnowledgePage = lazyPage(() => import("./pages/KnowledgePage"), "KnowledgePage");
+const NotesPage = lazyPage(() => import("./pages/NotesPage"), "NotesPage");
+const LabPage = lazyPage(() => import("./pages/LabPage"), "LabPage");
+const SourcesPage = lazyPage(() => import("./pages/SourcesPage"), "SourcesPage");
+const AnalysisPage = lazyPage(() => import("./pages/AnalysisPage"), "AnalysisPage");
+const PicksPage = lazyPage(() => import("./pages/PicksPage"), "PicksPage");
+const CapitalPage = lazyPage(() => import("./pages/CapitalPage"), "CapitalPage");
+const BreadthChart = lazyPage(() => import("./charts"), "BreadthChart");
+const SectorBarChart = lazyPage(() => import("./charts"), "SectorBarChart");
+const KlineChart = lazyPage(() => import("./charts"), "KlineChart");
 
 export default function App() {
   const [tab, setTab] = useHashRoute();
-  const overview = usePoll(api.overview, 5000);
-  const anomalies = usePoll(api.anomalies, 5000);
-  const events = usePoll(api.events, 10000);
+  const [sseLive, setSseLive] = useState(false);
+  // SSE live -> poll slowly as fallback only; SSE down -> fast poll.
+  const overview = usePoll(api.overview, sseLive ? 30000 : 5000);
+  const anomalies = usePoll(api.anomalies, sseLive ? 30000 : 5000);
+  const events = usePoll(api.events, sseLive ? 60000 : 10000);
   const industry = usePoll(() => api.boards("industry"), 15000);
   const concept = usePoll(() => api.boards("concept"), 15000);
-  const sources = usePoll(api.sources, 10000);
+  const sources = usePoll(api.sources, sseLive ? 60000 : 10000);
   const [kbCat, setKbCat] = useState("");
   const [kbQ, setKbQ] = useState("");
   const [kbItems, setKbItems] = useState<KbEntry[]>([]);
@@ -49,7 +59,6 @@ export default function App() {
   const [candidates, setCandidates] = useState<Quote[]>([]);
   const [searchMsg, setSearchMsg] = useState("");
   const [downside, setDownside] = useState(false);
-  const [sseLive, setSseLive] = useState(false);
   const [liveAnomalies, setLiveAnomalies] = useState<Anomaly[]>([]);
   const [liveNews, setLiveNews] = useState<NewsItem[]>([]);
   const [history, setHistory] = useState<MinutePoint[]>([]);
@@ -66,6 +75,7 @@ export default function App() {
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [alertMsg, setAlertMsg] = useState("");
   const ov: Overview | null = overview.data;
+  const stockReq = useRef(0);
 
   // SSE realtime push (supplements polling; EventSource auto-reconnects)
   useEffect(() => {
@@ -116,11 +126,15 @@ export default function App() {
   }
 
   function openStock(found: Quote) {
+    const req = ++stockReq.current;  // stale responses must not win
     setStock(found); setFinCheck(null); setFinError(""); setKline([]);
-    api3.kline(found.symbol.slice(-6)).then((d) => setKline(d.bars))
+    setCard(null); setReport(null);
+    api3.kline(found.symbol.slice(-6))
+      .then((d) => { if (stockReq.current === req) setKline(d.bars); })
       .catch(() => {});
-    api2.financialCheck(found.symbol.slice(-6)).then(setFinCheck)
-      .catch((e) => setFinError(String(e)));
+    api2.financialCheck(found.symbol.slice(-6))
+      .then((d) => { if (stockReq.current === req) setFinCheck(d); })
+      .catch((e) => { if (stockReq.current === req) setFinError(String(e)); });
   }
 
   async function search() {
@@ -149,7 +163,7 @@ export default function App() {
           setDownside(v);
           await api3.putSettings({ downside_anomaly: v }).catch(() => {});
         }} />
-            <main>
+            <main><Suspense fallback={<div className="card">加载中…</div>}>
         {overview.error && <div className="card">后端未连接：{overview.error}</div>}
 
         {tab === "dashboard" && ov && ov.stock_count === 0 && (
@@ -310,11 +324,15 @@ export default function App() {
                 }}>加入自选</button>
                 <button className="ml-8" onClick={() => {
                   setCard(null); setReport(null);
-                  api4.analysisCard(stock.symbol).then(setCard)
+                  const req = stockReq.current;
+                  api4.analysisCard(stock.symbol)
+                    .then((d) => { if (stockReq.current === req) setCard(d); })
                     .catch((e) => setSearchMsg(String(e)));
                 }}>分析卡</button>
                 <button className="ml-8" onClick={() => {
-                  api4.researchReport(stock.symbol).then(setReport)
+                  const req = stockReq.current;
+                  api4.researchReport(stock.symbol)
+                    .then((d) => { if (stockReq.current === req) setReport(d); })
                     .catch((e) => setSearchMsg(String(e)));
                 }}>规则研报</button>
                 {card && (
@@ -439,7 +457,7 @@ export default function App() {
               setNoteTitle(""); setNoteBody("");
               setNotes((await api2.notes()).items);
             }}
-            onDelete={async (id) => {
+            onDelete={async (id: number) => {
               await api2.deleteNote(id);
               setNotes((await api2.notes()).items);
             }} />
@@ -456,7 +474,7 @@ export default function App() {
         
         {tab === "sources" && (
           <SourcesPage data={sources.data} restoreMsg={restoreMsg}
-            onRestore={async (f) => {
+            onRestore={async (f: File) => {
               setRestoreMsg("恢复中…");
               try {
                 const r = await api3.restore(f);
@@ -471,7 +489,7 @@ export default function App() {
                 <div className="muted">
           数据为免费非官方接口，仅供个人研究参考，不构成投资建议。
         </div>
-      </main>
+      </Suspense></main>
     </>
   );
 }

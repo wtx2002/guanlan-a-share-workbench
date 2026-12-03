@@ -91,14 +91,17 @@ def _build_card(symbol):
         anomalies = [a for a in state.anomalies if a.get("code") == code]
         news = [n for n in state.news
                 if any(s.get("symbol", "").endswith(code)
-                       for s in n.get("stocks") or [])]
+                       for s in n.get("stocks") or [])
+                or (row.get("name") and len(row["name"]) >= 3
+                    and row["name"] in (n.get("text") or ""))]
         stocks = list(state.stocks.values())
-    financial = None
+    financial, financial_state = None, "missing"
     try:
         financial = fin.get_financial_check(code, quote=row)
+        financial_state = "ok" if financial else "no_match"
     except Exception:
-        financial = None  # degrade honestly, card labels 无数据
-    capital = None
+        financial_state = "source_down"
+    capital, capital_state = None, "cold_cache"
     # Only use institution maps when already cached fresh; never make
     # the card wait on a cold capital fetch.
     if cap._maps_cache["data"] and \
@@ -108,7 +111,15 @@ def _build_card(symbol):
         if inst is not None:
             capital = {"institution_net_yi": inst.get("net_yi"),
                        "trade_date": maps.get("trade_date")}
-    return card_svc.build_card(row, financial, news, anomalies, capital)
+            capital_state = "ok"
+        elif (maps.get("errors") or {}).get("billboard"):
+            capital_state = "source_down"
+        else:
+            capital_state = "no_match"
+    return card_svc.build_card(
+        row, financial, news, anomalies, capital,
+        capital_state=capital_state, financial_state=financial_state,
+        snapshot_id=(state.snapshot or {}).get("snapshot_id"))
 
 
 @router.get("/api/v1/stocks/{symbol}/analysis-card")

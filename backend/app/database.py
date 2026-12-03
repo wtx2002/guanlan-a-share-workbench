@@ -385,24 +385,30 @@ def get_picks_snapshot(date, board):
 # ---- price alerts (turn32 merge; remind only, never place orders) ----
 
 _ALERT_COLS = ("id,symbol,code,name,direction,price,note,active,"
-               "triggered_at,triggered_price,created_at")
+               "triggered_at,triggered_price,created_at,"
+               "trigger_mode,triggered_snapshot_id,triggered_quote_time")
 
 
 def _alert_row(r):
     return {"id": r[0], "symbol": r[1], "code": r[2], "name": r[3],
             "direction": r[4], "price": r[5], "note": r[6] or "",
             "active": bool(r[7]), "triggered_at": r[8],
-            "triggered_price": r[9], "created_at": r[10]}
+            "triggered_price": r[9], "created_at": r[10],
+            "trigger_mode": (r[11] if len(r) > 11 else None) or "touch",
+            "triggered_snapshot_id": r[12] if len(r) > 12 else None,
+            "triggered_quote_time": r[13] if len(r) > 13 else None}
 
 
-def add_price_alert(symbol, code, name, direction, price, note=""):
+def add_price_alert(symbol, code, name, direction, price, note="", trigger_mode="touch"):
     with _lock:
         cur = _db().execute(
             "INSERT INTO price_alerts(symbol,code,name,direction,price,"
-            "note,active,triggered_at,triggered_price,created_at)"
-            " VALUES(?,?,?,?,?,?,1,NULL,NULL,?)",
+            "note,active,triggered_at,triggered_price,created_at,"
+            "trigger_mode) VALUES(?,?,?,?,?,?,1,NULL,NULL,?,?)",
             (symbol, code, name or "", direction, float(price),
-             (note or "")[:200], int(time.time())))
+             (note or "")[:200], int(time.time()),
+             trigger_mode if trigger_mode in ("touch", "cross")
+             else "touch"))
         _db().commit()
         row = _db().execute(
             f"SELECT {_ALERT_COLS} FROM price_alerts WHERE id=?",
@@ -432,13 +438,15 @@ def delete_price_alert(alert_id):
         return cur.rowcount > 0
 
 
-def mark_alert_triggered(alert_id, ts, price):
+def mark_alert_triggered(alert_id, ts, price, snapshot_id=None,
+                         quote_time=None):
     """Record first trigger only; returns True if this call triggered."""
     with _lock:
         cur = _db().execute(
-            "UPDATE price_alerts SET triggered_at=?, triggered_price=?"
+            "UPDATE price_alerts SET triggered_at=?, triggered_price=?,"
+            " triggered_snapshot_id=?, triggered_quote_time=?"
             " WHERE id=? AND triggered_at IS NULL AND active=1",
-            (int(ts), float(price), alert_id))
+            (int(ts), float(price), snapshot_id, quote_time, alert_id))
         _db().commit()
         return cur.rowcount > 0
 
@@ -537,13 +545,26 @@ def validate_backup_bytes(data):
 
 
 def restore_backup_bytes(data):
-    """Validate, snapshot current DB, then restore via backup API."""
+    """PR4 restore: validate + migrate a temp copy first, snapshot a
+    rollback copy of the live DB, then swap under lock. Any failure
+    before the swap leaves the current DB untouched."""
     validate_backup_bytes(data)
     fd, tmp = tempfile.mkstemp(suffix=".db")
+    rollback_path = None
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+        run_migrations(tmp)  # migrate temp copy, not the live DB
+        validate_backup_bytes(open(tmp, "rb").read())
         with _lock:
+            # Rollback snapshot of current DB before swapping.
+            if _db_path:
+                rollback_path = _db_path + ".rollback"
+                dest = sqlite3.connect(rollback_path)
+                try:
+                    _db().backup(dest)
+                finally:
+                    dest.close()
             src = sqlite3.connect(tmp)
             try:
                 src.backup(_db())
@@ -551,8 +572,10 @@ def restore_backup_bytes(data):
                 src.close()
             _db().execute("PRAGMA journal_mode=WAL")
             _db().commit()
+    except Exception:
+        logger.warning("restore failed, live DB preserved", exc_info=True)
+        raise
     finally:
-        os.unlink(tmp)
-    # Bring restored (possibly older) schema up to head.
-    if _db_path:
-        run_migrations(_db_path)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return {"rollback_path": rollback_path}

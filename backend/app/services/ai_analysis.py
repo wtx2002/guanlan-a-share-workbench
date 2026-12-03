@@ -38,12 +38,14 @@ from zoneinfo import ZoneInfo
 from ..sources import news as news_src
 from ..sources import sina
 from . import capital as cap
+from . import evidence as ev
+from . import snapshot as snap
 logger = logging.getLogger(__name__)
 from . import knowledge as kb
 
 DISCLAIMER = ("AI自动分析为知识库规则驱动的透明评分模型，融合行情、"
               "新闻催化、机构动向与量价信号，仅供研究参考，非投资建议；"
-              "不自动下单。传闻未证实仅小幅加分，龙虎榜/大宗为盘后披露，"
+              "不自动下单。传闻未证实只展示不加分，龙虎榜/大宗为盘后披露，"
               "量价信号为推断非真实账户数据。短线榜追高风险大，长线榜"
               "仅用单日估值与规模粗筛，未核查财报趋势与公司质地。")
 
@@ -55,12 +57,14 @@ WEIGHTS = {
         "credibility_multiplier": {"official": 1.0, "company": 0.9,
                                    "media": 0.7, "social": 0.3,
                                    "rumor_unverified": 0.25},
-        "rumor_total_cap": 2.0, "clarification_penalty": -6.0,
+        "rumor_total_cap": 0.0,  # PR3: 传闻只展示不加机会分
+        "clarification_penalty": -6.0,
         "clarification_floor": -8.0,
         "label": ("近24h关联新闻：催化分×0.5×可信度（公告1.0/互动易0.9/"
-                  "媒体0.7/舆情0.3/传闻0.25），单条封顶6、总封顶12，"
-                  "同股多条边际递减×0.6^n，传闻合计封顶2，"
-                  "澄清否认每条-6（下限-8）"),
+                  "媒体0.7/舆情0.3），单条封顶6、总封顶12，"
+                  "同股多条边际递减×0.6^n，传闻未证实只展示不加分，"
+                  "澄清否认每条-6（下限-8），转载只算一条，"
+                  "未来时间新闻不进当时评分"),
     },
     "institution": {
         "net_yi_multiplier": 3.0, "net_cap": 10.0,
@@ -238,14 +242,17 @@ def news_scores(news_items, stocks, now=None):
     name_to_code = {str(s.get("name") or ""): str(s.get("code") or "")
                     for s in stocks if s.get("name") and s.get("code")}
     per_code = {}
-    for item in news_items or []:
+    # Shared evidence rules: dedupe syndication, link clarifications,
+    # strict as-of (future items never score at this moment).
+    items = ev.link_clarifications(ev.dedupe_news(news_items))
+    for item in items:
         try:
             when = datetime.strptime(str(item.get("time") or ""),
                                      "%Y-%m-%d %H:%M:%S").replace(
                                          tzinfo=ZoneInfo("Asia/Shanghai"))
         except ValueError:
             continue
-        if when < cutoff or when > now + timedelta(hours=1):
+        if when < cutoff or when > now:
             continue
         codes = _news_linked_codes(item, name_to_code)
         if not codes:
@@ -255,6 +262,9 @@ def news_scores(news_items, stocks, now=None):
         catalyst = _f(item, "score")
         if _is_clarification_denial(text):
             points, label = w["clarification_penalty"], "澄清否认"
+        elif credibility == "rumor_unverified" and \
+                catalyst >= w["min_catalyst_score"]:
+            points, label = 0.0, "传闻未证实"  # 展示标注，不加机会分
         elif catalyst >= w["min_catalyst_score"]:
             mult = w["credibility_multiplier"].get(credibility, 0.5)
             points = min(w["per_item_cap"],
@@ -273,11 +283,7 @@ def news_scores(news_items, stocks, now=None):
                 slot["rumor"].append(points)
             else:
                 slot["positive"].append(points)
-            slot["evidence"].append({
-                "title": text[:90], "source": item.get("source", ""),
-                "credibility": credibility, "label": label,
-                "catalyst_score": catalyst, "points": round(points, 1),
-                "time": item.get("time", "")})
+            slot["evidence"].append(ev.evidence_item(item, points))
     out = {}
     for code, slot in per_code.items():
         # Diminishing returns per extra item (×0.6^n) so one event's
@@ -285,9 +291,7 @@ def news_scores(news_items, stocks, now=None):
         def decayed(values):
             return sum(v * 0.6 ** i for i, v in
                        enumerate(sorted(values, reverse=True)))
-        score = min(w["total_cap"],
-                    decayed(slot["positive"])
-                    + min(w["rumor_total_cap"], decayed(slot["rumor"])))
+        score = min(w["total_cap"], decayed(slot["positive"]))
         score += max(w["clarification_floor"], slot["penalty"])
         ranked = sorted(slot["evidence"], key=lambda e: -abs(e["points"]))
         evidence = ranked[:3]
@@ -458,9 +462,14 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
 
 
 def fetch_picks():
-    stocks = sina.fetch_symbol_list("hs_a")
-    if len(stocks) < 1000:
-        raise RuntimeError(f"full-market fetch incomplete: {len(stocks)} rows")
+    # PR1: picks consume a validated snapshot, never a partial batch.
+    raw, total = sina.fetch_symbol_list_checked("hs_a")
+    report = snap.validate_snapshot(raw, expected_total=total)
+    if not report["ok"]:
+        raise RuntimeError(
+            f"snapshot rejected {report['reasons']} "
+            f"received={report['received']} expected={total}")
+    stocks = snap.dedupe_rows(raw)
 
     def _sectors():
         industry, concept = sina.fetch_sectors()
@@ -500,6 +509,7 @@ def fetch_picks():
         stocks, sectors, news_items=news_items, capital_maps=capital_maps,
         source_status={"news": news_status, "institution": inst_status,
                        "volume": {"ok": True, "errors": {}}})
+    data["snapshot"] = report
     data["updated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
         timespec="seconds")
     data["stale"] = False

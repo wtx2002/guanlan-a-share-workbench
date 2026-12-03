@@ -26,20 +26,15 @@ Persona (analysis-persona.md): 百年金融史视角落地A股的老派实战策
 离场、仓位轻重；价位只用行情里的真实高低点，缺数据明说降级、
 不编价位。
 """
+from . import evidence as evidence_mod
 from . import knowledge as kb
 
 CLARIFY_WORDS = ("澄清", "否认", "不实", "未涉及", "无相关")
 
 
 def _news_label(item):
-    text = item.get("text") or ""
-    if any(w in text for w in CLARIFY_WORDS):
-        return "澄清否认（不作利好）"
-    if item.get("credibility") == "rumor_unverified":
-        return "传闻未证实"
-    return {"official": "官方公告", "company": "公司口径",
-            "media": "媒体快讯", "social": "舆情"}.get(
-                item.get("credibility"), "媒体快讯")
+    label = evidence_mod.classify(item)
+    return "澄清否认（不作利好）" if label == "澄清否认" else label
 
 
 def _num(value):
@@ -134,8 +129,13 @@ def build_plain_summary(card):
 
 
 def build_card(quote, financial=None, news=None, anomalies=None,
-               capital=None):
-    news = news or []
+               capital=None, as_of=None, capital_state=None,
+               financial_state=None, snapshot_id=None):
+    # Shared evidence layer: as-of filter + syndication dedupe +
+    # clarification linking, identical rules to the picks board.
+    news = evidence_mod.link_clarifications(
+        evidence_mod.dedupe_news(evidence_mod.as_of_filter(news or [], as_of)
+                       if as_of else (news or [])))
     anomalies = anomalies or []
     evidence = []
 
@@ -158,7 +158,8 @@ def build_card(quote, financial=None, news=None, anomalies=None,
     elif amount_yi < 0.5:
         score -= 5
 
-    fin_section = {"status": "无数据", "items": []}
+    fin_section = {**evidence_mod.availability(financial_state or "missing"),
+                   "items": []}
     if financial and financial.get("items"):
         counts = financial.get("counts") or {}
         fin_section = {"status": "已核查", "counts": counts,
@@ -189,9 +190,9 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         ev("anomaly", f"异动 {a.get('kind')} 涨跌{a.get('pct')}% "
                       f"短时{a.get('move_pct', a.get('move_pp'))}%")
 
-    cap_section = {"status": "无数据"}
+    cap_section = evidence_mod.availability(capital_state or "missing")
     if capital:
-        cap_section = {"status": "已核查", **capital}
+        cap_section = {"status": "已核查", "state": "ok", **capital}
         net = capital.get("institution_net_yi")
         if net is not None:
             score += max(-6, min(6, net * 2))
@@ -231,6 +232,8 @@ def build_card(quote, financial=None, news=None, anomalies=None,
                      "anomalies": anom_section, "capital": cap_section},
         "knowledge": {"tags": tags, "related": related},
         "risks": risks, "evidence": evidence,
+        "snapshot_id": snapshot_id,
+        "as_of": str(as_of) if as_of else None,
     }
     card["plain_summary"] = build_plain_summary(card)
     return card
