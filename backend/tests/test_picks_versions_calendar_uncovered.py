@@ -44,30 +44,30 @@ def test_same_day_two_saves_both_versions_kept(tmp_path):
                 if s["date"] == "2026-12-03"]) == 2
 
 
-def test_calendar_uncovered_after_2026():
-    assert trading_calendar.is_covered("2026-12-31")
-    assert not trading_calendar.is_covered("2027-01-04")
-    assert trading_calendar.next_trading_day("2026-12-31") is None
-    # 2026-12-30 (Wed) -> only 12-31 inside coverage.
+def test_calendar_uncovered_after_2027():
+    # Coverage extended through 2027 (State Council 2027 schedule).
+    assert trading_calendar.is_covered("2027-12-31")
+    assert not trading_calendar.is_covered("2028-01-03")
+    assert trading_calendar.next_trading_day("2027-12-31") is None
     assert trading_calendar.trading_days_after(
-        "2026-12-30", 5) == ["2026-12-31"]
-    assert picks_history.trading_days_after("2027-01-04", 3) == []
+        "2027-12-30", 5) == ["2027-12-31"]
+    assert picks_history.trading_days_after("2028-01-03", 3) == []
     info = trading_calendar.calendar_info()
-    assert info["coverage_end"] == "2026-12-31"
+    assert info["coverage_end"] == "2027-12-31"
 
 
 def test_performance_paused_past_coverage(tmp_path):
     database.init_db(str(tmp_path / "t.db"))
-    picks_history.save_all(_picks(["000001"]), date="2026-12-30")
+    picks_history.save_all(_picks(["000001"]), date="2027-12-30")
     result = picks_history.board_performance(
-        "short", "2026-12-30",
+        "short", "2027-12-30",
         prices_by_code={"000001": [11.0] * 20},
         benchmark_entry_price=100.0,
         benchmark_prices=[101.0] * 20)
     cal = result["calendar"]
     assert cal["calendar_uncovered"] is True
     assert cal["status"] == "日历未覆盖"
-    assert cal["target_dates"] == {"1": "2026-12-31"}
+    assert cal["target_dates"] == {"1": "2027-12-31"}
     horizons = result["items"][0]["horizons"]
     assert horizons["1"]["status"] == "ok"  # covered horizon computes
     for h in ("5", "20"):
@@ -80,9 +80,9 @@ def test_performance_paused_past_coverage(tmp_path):
 
 def test_performance_entry_past_coverage_all_paused(tmp_path):
     database.init_db(str(tmp_path / "t.db"))
-    picks_history.save_all(_picks(["000001"]), date="2027-01-04")
+    picks_history.save_all(_picks(["000001"]), date="2028-01-03")
     result = picks_history.board_performance(
-        "short", "2027-01-04",
+        "short", "2028-01-03",
         prices_by_code={"000001": [11.0] * 20},
         benchmark_entry_price=100.0,
         benchmark_prices=[101.0] * 20)

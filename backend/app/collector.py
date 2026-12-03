@@ -276,15 +276,33 @@ class Collector:
             self.state.sector_status = sector_status
             self.state.collecting = True
             summary = self.state.summary()
-        minute = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
-        if minute != self._last_minute:
+        # quote_time date check: after 09:35, if the whole market's
+        # quote_time is still an old date, today is a closure the
+        # calendar missed -- do not write fake minute aggregates or
+        # replay snapshots for it (diagnosis Phase 0).
+        _now = datetime.now(TZ)
+        _qt = str(report.get("quote_time") or "")[:10]
+        stale_quote_day = bool(
+            _qt and _qt != _now.strftime("%Y-%m-%d")
+            and (_now.hour, _now.minute) >= (9, 35)
+            and not config.FORCE_COLLECT)
+        if stale_quote_day:
+            logger.warning(
+                "quote_time %s != today %s after 09:35; treating as "
+                "market closure, skipping minute aggregate/snapshot",
+                _qt, _now.strftime("%Y-%m-%d"))
+            self.state.trading_phase = "holiday"
+        minute = _now.strftime("%Y-%m-%d %H:%M")
+        if minute != self._last_minute and not stale_quote_day:
             self._last_minute = minute
             database.save_minute_aggregate(minute, summary)
         database.save_state("market_summary", {
             **summary, "updated_at": self.state.updated_at,
             "indices": indices})
         # 历史回放落库：校验通过并已发布后节流保存（约每分钟一份）。
-        self._persist_snapshot_throttled(report, rows, sectors, indices)
+        if not stale_quote_day:
+            self._persist_snapshot_throttled(report, rows, sectors,
+                                             indices)
         # 价格预警：每轮报价后评估触发（只提醒不下单），失败不拖垮采集。
         try:
             for alert in price_alerts.evaluate(stocks, now_ts=now_ts, snapshot_id=report["snapshot_id"], quote_time=report["quote_time"]):
@@ -331,8 +349,12 @@ class Collector:
                                 reverse=True)
                     self.state.news = merged[:100]
                     self.state.news_updated_at = datetime.now(TZ).isoformat()
+                # Broadcast only newly-seen items; republishing the
+                # whole batch every 30s duplicated every headline
+                # in the frontend live list (diagnosis P0-7).
                 for it in items:
-                    event_bus.publish("news", it)
+                    if it.get("hash") not in known:
+                        event_bus.publish("news", it)
                 database.save_health(
                     "news", not errors, now_ts,
                     error="; ".join(f"{k}:{v}" for k, v in errors.items()),

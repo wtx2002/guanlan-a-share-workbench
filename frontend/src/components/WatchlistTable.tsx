@@ -2,8 +2,9 @@ import type { WatchItem } from "../api";
 import { cls, pct, price } from "../lib/format";
 import { watchDisplayName } from "../lib/watchlist";
 
-export function WatchlistTable({ watch, onRemove }: {
+export function WatchlistTable({ watch, onRemove, onOpen }: {
   watch: WatchItem[]; onRemove?: (symbol: string) => void;
+  onOpen?: (code: string) => void;
 }) {
   if (!watch.length) return null;
   return (
@@ -12,7 +13,9 @@ export function WatchlistTable({ watch, onRemove }: {
       <table><tbody>
         {watch.map((w) => (
           <tr key={w.symbol}>
-            <td>{watchDisplayName(w)} <span className="muted">{w.code}</span></td>
+            <td onClick={() => onOpen?.(w.code)}
+              style={onOpen ? { cursor: "pointer" } : undefined}>
+              {watchDisplayName(w)} <span className="muted">{w.code}</span></td>
             <td>{price(w.quote?.price)}</td>
             <td className={w.quote ? cls(w.quote.pct) : ""}>
               {w.quote ? pct(w.quote.pct) : "无快照"}</td>

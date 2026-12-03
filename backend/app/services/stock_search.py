@@ -125,10 +125,15 @@ def search_stocks(state, q, limit=20):
                     **m, "price": 0.0, "pct": 0.0, "amount": 0.0,
                     "high": 0.0, "low": 0.0, "open": 0.0, "prev_close": 0.0}
                 out.append(row)
-            with state.lock:  # so stock detail / PE-PB can reuse it
-                for r in out:
-                    if r.get("code") and r.get("price"):
-                        state.stocks.setdefault(r["code"], r)
+            with state.lock:
+                # Reuse cache only when a full-market snapshot is
+                # already published; seeding an empty state.stocks
+                # with 1 searched stock would flip summary() off
+                # the persisted full-market override (diagnosis P0-5).
+                if len(state.stocks) >= FULL_MARKET_MIN:
+                    for r in out:
+                        if r.get("code") and r.get("price"):
+                            state.stocks.setdefault(r["code"], r)
             return out
 
         # No usable cache: one full listing (also refreshes the cache).

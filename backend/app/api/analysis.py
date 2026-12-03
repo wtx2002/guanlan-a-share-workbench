@@ -211,9 +211,9 @@ def _card_context(code, name, moment):
                      and (moment is None
                           or not a.get("ts")
                           or a["ts"] <= moment.timestamp())]
+        from ..services.symbols import linked_stock_codes
         news = [n for n in state.news
-                if any(s.get("symbol", "").endswith(code)
-                       for s in n.get("stocks") or [])
+                if code in linked_stock_codes(n)
                 or (name and len(name) >= 3
                     and name in (n.get("text") or ""))]
     return anomalies, news

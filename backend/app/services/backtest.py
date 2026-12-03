@@ -66,6 +66,27 @@ def limit_ratio(symbol, date="", st=False):
     return 0.05 if st else 0.10
 
 
+def _factor(bar):
+    """qfq/raw adjustment factor of a merged bar, else None."""
+    raw, close = bar.get("raw_close"), bar.get("close")
+    if raw and close and raw > 0:
+        return close / raw
+    return None
+
+
+def _adj_price(bar, raw_price, entry_factor):
+    """Continuous (ex-rights-adjusted) price of a raw price.
+
+    Across a 10转10 split raw halves but the factor doubles, so
+    raw * f_now / f_entry stays continuous instead of faking -50%.
+    Without both factors the raw price is used as-is (raw-only feed
+    limitation, stated in result)."""
+    f = _factor(bar)
+    if f and entry_factor:
+        return raw_price * f / entry_factor
+    return raw_price
+
+
 def _fetch(url, timeout=15):
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -214,17 +235,27 @@ def _signal(strategy, bars, i, lim=0.10):
     if strategy == "limit_up_next":
         if i < 1:
             return False
-        pct = c / closes[i - 1] - 1
+        # Raw ratio when the adjustment factor is unchanged (true
+        # exchange pct); qfq ratio across an ex-date, where the raw
+        # ratio would include the ex-rights gap.
+        cur, prev = bars[i], bars[i - 1]
+        if cur.get("raw_close") and prev.get("raw_close") and \
+                _factor(cur) == _factor(prev):
+            pct = cur["raw_close"] / prev["raw_close"] - 1
+        else:
+            pct = c / closes[i - 1] - 1
         return pct >= lim - 0.005
     raise ValueError(f"unknown strategy {strategy}")
 
 
-def _exit_signal(strategy, bars, i, entry_price, held_days):
+def _exit_signal(strategy, bars, i, entry_price, held_days,
+                 entry_factor=None):
     closes = [b["close"] for b in bars]
     c = closes[i]
-    # Hard stop compares raw mark to raw entry price; comparing qfq
-    # close to raw entry would fake a crash across ex-dates.
-    mark = bars[i].get("raw_close", c)
+    # Hard stop on the ex-rights-continuous mark: a split halving
+    # raw_close must not fake a -50% crash / stop-out.
+    mark = _adj_price(bars[i], bars[i].get("raw_close", c),
+                      entry_factor)
     if mark <= entry_price * 0.92:  # hard stop -8%
         return True
     if strategy in ("ma_breakout", "volume_breakout"):
@@ -280,7 +311,8 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         # distort across ex-dates); fall back to series ratios only
         # for plain raw bars.
         if i and bar.get("raw_open") is not None and \
-                bars[i - 1].get("raw_close") is not None:
+                bars[i - 1].get("raw_close") is not None and \
+                _factor(bar) == _factor(bars[i - 1]):
             open_pct = bar["raw_open"] / bars[i - 1]["raw_close"] - 1
         else:
             prev_close = bars[i - 1]["close"] if i else bar["open"]
@@ -317,12 +349,16 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                 else:
                     shares, cash = float(qty), cash - qty * price
                     entry = {"date": bar["date"], "price": round(price, 3),
-                             "index": i, "shares": shares}
+                             "index": i, "shares": shares,
+                             "factor": _factor(bar)}
                     order.update(status="filled", fill_date=bar["date"],
                                  fill_price=round(price, 3))
                 pending = None
             elif side == "sell" and shares:
-                price = exec_price(bar, "sell")
+                # Continuous pricing: split/dividend-adjusted sell
+                # price so proceeds include the expanded share count.
+                price = _adj_price(bar, exec_price(bar, "sell"),
+                                   (entry or {}).get("factor"))
                 proceeds = shares * price
                 cash += proceeds
                 realised_cash = cash
@@ -333,14 +369,16 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                 order.update(status="filled", fill_date=bar["date"],
                              fill_price=round(price, 3))
                 shares, entry, pending = 0.0, None, None
-        mark = bar.get("raw_close") or bar["close"]
+        mark = _adj_price(bar, bar.get("raw_close") or bar["close"],
+                          (entry or {}).get("factor"))
         equity.append({"date": bar["date"],
                        "equity": round(cash + shares * mark, 2)})
         if i == len(bars) - 1:
             break
         if shares and not pending and entry["index"] < i:  # T+1
             if _exit_signal(strategy, bars, i, entry["price"],
-                            i - entry["index"]):
+                            i - entry["index"],
+                            entry_factor=entry.get("factor")):
                 order = {"side": "sell", "signal_date": bar["date"],
                          "status": "pending", "attempts": []}
                 orders.append(order)
@@ -359,7 +397,9 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
             if pending["order"]["attempts"] else "end_of_data")
     open_position = None
     if shares:
-        mark = bars[-1].get("raw_close") or bars[-1]["close"]
+        mark = _adj_price(bars[-1],
+                          bars[-1].get("raw_close") or bars[-1]["close"],
+                          (entry or {}).get("factor"))
         open_position = {
             **entry, "mark_date": bars[-1]["date"],
             "mark_price": round(mark, 3),

@@ -63,9 +63,9 @@ def stock_detail(symbol: str):
     code = row["code"]
     with state.lock:
         anomalies = [a for a in state.anomalies if a.get("code") == code]
+        from ..services.symbols import linked_stock_codes
         news = [n for n in state.news
-                if any(s.get("symbol", "").endswith(code)
-                       for s in n.get("stocks") or [])]
+                if code in linked_stock_codes(n)]
     return {"quote": row, "anomalies": anomalies, "news": news}
 
 

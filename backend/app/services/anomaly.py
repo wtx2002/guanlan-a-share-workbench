@@ -7,14 +7,57 @@ limit-up boards and sector plunges, for risk visibility.
 COOLDOWN_SECS = 900  # same stock/sector + kind: 15 minutes
 
 
-def limit_pct(code, name):
-    if "ST" in (name or "").upper():
-        return 4.8
+def is_no_limit_new_stock(name):
+    """N/C prefix: first 5 sessions after IPO have no price limit."""
+    n = str(name or "").strip()
+    return len(n) > 1 and n[0] in "NC" and not n[1].isascii()
+
+
+def limit_ratio_pct(code, name):
+    """Actual daily limit ratio %; None = no limit (N/C new stock).
+
+    ChiNext/STAR ST shares keep the board's 20% limit under the
+    registration system; only main-board ST is 5%; Beijing 30%.
+    """
+    if is_no_limit_new_stock(name):
+        return None
     if code.startswith(("300", "301", "688", "689")):
-        return 19.5
+        return 20.0
     if code.startswith(("920", "4", "8")):
-        return 29.5
-    return 9.5
+        return 30.0
+    if "ST" in (name or "").upper():
+        return 5.0
+    return 10.0
+
+
+def limit_pct(code, name):
+    """Near-limit threshold (ratio - 0.5pp); inf when no limit."""
+    ratio = limit_ratio_pct(code, name)
+    return float("inf") if ratio is None else ratio - 0.5
+
+
+def calc_limit_prices(prev_close, code, name):
+    """(up_limit, down_limit) rounded half-up to 0.01, or (None, None)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    ratio = limit_ratio_pct(code, name)
+    if ratio is None or not prev_close or prev_close <= 0:
+        return None, None
+    base = Decimal(str(prev_close))
+    up = float((base * (1 + Decimal(str(ratio)) / 100)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP))
+    down = float((base * (1 - Decimal(str(ratio)) / 100)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return up, down
+
+
+def is_limit_up(stock):
+    up, _ = calc_limit_prices(stock.get("prev_close"),
+                              str(stock.get("code") or ""),
+                              stock.get("name"))
+    if up is not None:
+        return stock.get("price", 0) >= up - 0.001
+    return stock.get("pct", 0) >= limit_pct(
+        str(stock.get("code") or ""), stock.get("name"))
 
 
 def detect(prev_stocks, curr_stocks, prev_sectors, curr_sectors,
@@ -33,8 +76,18 @@ def detect(prev_stocks, curr_stocks, prev_sectors, curr_sectors,
         amount_inc = s["amount"] - prev["amount"]
         lim = limit_pct(code, s["name"])
         uptrend_day = 10 if lim >= 19.5 else 5
+        up_limit, down_limit = calc_limit_prices(
+            s.get("prev_close"), code, s["name"])
+        sealed_up = (s["price"] >= up_limit - 0.001
+                     if up_limit is not None else s["pct"] >= lim)
+        was_up = (prev["price"] >= up_limit - 0.001
+                  if up_limit is not None else prev["pct"] >= lim)
+        sealed_down = (s["price"] <= down_limit + 0.001
+                       if down_limit is not None else s["pct"] <= -lim)
+        was_down = (prev["price"] <= down_limit + 0.001
+                    if down_limit is not None else prev["pct"] <= -lim)
         kind = None
-        if prev["pct"] < lim - 0.5 <= s["pct"]:
+        if sealed_up and not was_up:
             kind = "new_limit_up"
         elif move >= 3 and amount_inc >= 1e8:
             kind = "surge"
@@ -44,9 +97,10 @@ def detect(prev_stocks, curr_stocks, prev_sectors, curr_sectors,
               and amount_inc >= 5e7 and s["high"] > 0
               and s["price"] >= s["high"] * 0.99):
             kind = "uptrend"
-        elif downside and prev["pct"] >= lim - 0.5 > s["pct"] + 0.5:
+        elif downside and was_up and not sealed_up \
+                and s["pct"] < lim - 0.5:
             kind = "broken_board"  # was limit-up, opened and fell away
-        elif downside and prev["pct"] > -(lim - 0.5) >= s["pct"]:
+        elif downside and sealed_down and not was_down:
             kind = "new_limit_down"
         elif downside and move <= -3 and amount_inc >= 1e8:
             kind = "plunge"

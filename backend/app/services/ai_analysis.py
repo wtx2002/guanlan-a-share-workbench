@@ -386,7 +386,10 @@ def short_score(s):
     if high > 0 and price >= high * 0.99:
         score += 6
         reasons.append("收盘贴近日高（强势收尾）")
-    if pct >= 19.5:
+    if pct >= 29.5 and lim >= 29.5:
+        score -= 4
+        risks.append("北交所30cm涨停追高风险，次日波动极大")
+    elif pct >= 19.5 and lim <= 19.5:
         score -= 4
         risks.append("20cm涨停追高风险，次日波动极大")
     risks.append("短线波动大，先定失效位再考虑，勿处置效应扛亏")
@@ -449,12 +452,8 @@ def _is_clarification_denial(text):
 
 
 def _news_linked_codes(item, name_to_code):
-    codes = set()
-    for s in item.get("stocks") or []:
-        sym = str(s.get("symbol") or "")
-        m = re.search(r"(\d{6})$", sym)
-        if m:
-            codes.add(m.group(1))
+    from .symbols import linked_stock_codes
+    codes = linked_stock_codes(item)
     if codes:
         # Item already carries its associated stocks; name matching on
         # top would misattribute e.g. a sponsor broker named in another

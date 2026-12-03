@@ -134,7 +134,7 @@ def test_backtest_last_day_limit_down_not_sold(monkeypatch):
     monkeypatch.setattr(bt, "_signal",
                         lambda s, b, i, lim=0.1: i == 60)
     monkeypatch.setattr(bt, "_exit_signal",
-                        lambda *a: True)
+                        lambda *a, **kw: True)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     # Sell attempts before last day are limit-down only on last day;
     # earlier exit fills, so instead force exit signal at len-2:
@@ -149,7 +149,7 @@ def test_backtest_limit_down_defer_and_gap_cap(monkeypatch):
     monkeypatch.setattr(bt, "_signal",
                         lambda s, b, i, lim=0.1: i == 60)
     monkeypatch.setattr(bt, "_exit_signal",
-                        lambda s, b, i, e, h: i >= 61)
+                        lambda s, b, i, e, h, **kw: i >= 61)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     assert r["trades"] == 0
     assert r["open_position"] is not None

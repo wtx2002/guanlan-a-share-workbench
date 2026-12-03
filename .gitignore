@@ -11,3 +11,7 @@ __pycache__/
 backend/data/
 frontend/dist/
 *.tsbuildinfo
+.env
+.env.*
+*.collector.lock
+*.rollback

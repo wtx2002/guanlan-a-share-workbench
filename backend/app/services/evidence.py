@@ -48,16 +48,19 @@ def _norm_text(text):
 
 
 def story_key(item):
-    """Syndication-resistant key: normalised body shingles.
-
-    Same story reposted with a different prefix/suffix still shares
-    most 12-char shingles; key on the middle shingle set hash."""
-    norm = _norm_text(item.get("text"))
+    """Syndication-resistant key that cannot swallow another
+    company's templated announcement: linked stock codes are part
+    of the key, media datelines (【财联社…电】) are stripped, and
+    the company-name head is kept (diagnosis Phase 1)."""
+    text = re.sub(r"【[^】]{0,30}电】", "", str(item.get("text") or ""))
+    text = re.sub(r"^[^，。]{0,12}电[讯]?[：:]", "", text)
+    norm = _norm_text(text)
+    from .symbols import linked_stock_codes
+    codes = ",".join(sorted(linked_stock_codes(item)))
     if len(norm) <= 24:
-        return norm
-    # Drop common dateline/source prefixes by keying on body core.
+        return f"{codes}|{norm}"
     core = norm[12:-12] if len(norm) > 48 else norm
-    return core[:60]
+    return f"{codes}|{norm[:12]}|{core[:60]}"
 
 
 _CREDIBILITY_RANK = {"official": 0, "company": 1, "media": 2,
@@ -139,11 +142,10 @@ def link_clarifications(items):
     for item in items:
         if classify(item) != "澄清否认":
             continue
-        codes = {str(s.get("symbol", ""))[-6:]
-                 for s in item.get("stocks") or []}
+        from .symbols import linked_stock_codes
+        codes = linked_stock_codes(item)
         match = next((r for r in rumors
-                       if codes & {str(s.get("symbol", ""))[-6:]
-                                   for s in r.get("stocks") or []}
+                       if codes & linked_stock_codes(r)
                        or (r.get("text") and item.get("text")
                            and _norm_text(r["text"])[:12]
                            in _norm_text(item["text"]))), None)

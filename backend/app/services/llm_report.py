@@ -475,10 +475,18 @@ def validate_llm_content(content, card):
                    for y, m, d in dates):
             errors.append(f"日期无证据对应:{raw}")
     evidence_by_id = _evidence_by_id(card)
+    _ACTION_WORDS = ("买入", "卖出", "重仓", "加仓", "减仓", "清仓",
+                     "满仓", "建仓", "抄底")
     for sentence in _sentences(content):
         if any(m in sentence for m in _RISK_MARKERS) \
                 or _MISSING_RE.search(sentence):
-            continue
+            # Exemption covers only the missing-data/risk clause
+            # itself: a compound sentence smuggling numeric claims
+            # or trade actions past it still gets verified.
+            if not card_svc.extract_numeric_mentions(sentence) \
+                    and not _extract_dates(sentence) \
+                    and not any(w in sentence for w in _ACTION_WORDS):
+                continue
         citations = _citations(sentence)
         if any(m in sentence for m in _KEY_MARKERS) and not citations:
             snippet = re.sub(r"\s+", "", sentence)[:40]

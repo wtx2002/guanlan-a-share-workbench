@@ -316,7 +316,7 @@ def fetch_all_news(min_score=4):
                 items.extend(fut.result(timeout=20))
             except Exception as e:  # one source down must not kill others
                 errors[name] = f"{type(e).__name__}: {e}"
-    from ..services.evidence import story_key
+    from ..services.evidence import is_clarification_denial, story_key
     seen, out = set(), []
     for it in items:
         key = story_key(it)
@@ -324,7 +324,11 @@ def fetch_all_news(min_score=4):
             continue
         seen.add(key)
         scored = score_item(it)
-        if scored["score"] >= min_score:
+        # Clarification denials score <=0 by design but must still
+        # be stored: downstream evidence rules subtract points and
+        # link them to the rumor they deny (diagnosis P0-6).
+        if scored["score"] >= min_score or \
+                is_clarification_denial(scored.get("text")):
             out.append(scored)
     out.sort(key=lambda x: x["time"], reverse=True)
     return out, errors

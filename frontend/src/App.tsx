@@ -74,7 +74,12 @@ export default function App() {
   const [report, setReport] = useState<ResearchReport | null>(null);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [alertMsg, setAlertMsg] = useState("");
-  const ov: Overview | null = overview.data;
+  const [liveOverview, setLiveOverview] = useState<Overview | null>(null);
+  const [alertBanner, setAlertBanner] = useState("");
+  const ov: Overview | null =
+    liveOverview && (!overview.data?.updated_at
+      || (liveOverview.updated_at ?? "") >= overview.data.updated_at)
+      ? liveOverview : overview.data;
   const stockReq = useRef(0);
   // Financial wiring: checks and items are the same canonical list;
   // read whichever the payload carries so the list is never blank.
@@ -91,12 +96,32 @@ export default function App() {
     es.onerror = () => setSseLive(false);
     es.addEventListener("anomaly", (e) => {
       const a = JSON.parse((e as MessageEvent).data) as Anomaly;
-      setLiveAnomalies((prev) => [a, ...prev].slice(0, 50));
+      const key = `${a.code}|${a.kind}|${a.ts}`;
+      setLiveAnomalies((prev) =>
+        prev.some((x) => `${x.code}|${x.kind}|${x.ts}` === key)
+          ? prev : [a, ...prev].slice(0, 50));
     });
     es.addEventListener("news", (e) => {
       const n = JSON.parse((e as MessageEvent).data) as NewsItem;
+      const key = n.hash ?? `${n.time}|${n.text}`;
       setLiveNews((prev) =>
-        prev.some((x) => x.text === n.text) ? prev : [n, ...prev].slice(0, 50));
+        prev.some((x) => (x.hash ?? `${x.time}|${x.text}`) === key)
+          ? prev : [n, ...prev].slice(0, 50));
+    });
+    // market/alert were published but never listened to: overview
+    // actually slowed down when SSE connected and price alerts
+    // fired silently (diagnosis P0-7).
+    es.addEventListener("market", (e) => {
+      const m = JSON.parse((e as MessageEvent).data) as Overview;
+      setLiveOverview(m);
+      api3.watchlist().then((d) => setWatch(d.items)).catch(() => {});
+    });
+    es.addEventListener("alert", (e) => {
+      const a = JSON.parse((e as MessageEvent).data) as PriceAlert;
+      setAlertBanner(
+        `价格预警触发：${a.name || a.symbol} ${a.direction_label ?? ""}` +
+        `${a.price}（现价 ${a.current_price ?? "-"}）`);
+      api5.alerts().then((d) => setAlerts(d.items)).catch(() => {});
     });
     api3.settings().then((s) => setDownside(s.downside_anomaly)).catch(() => {});
     api3.history().then((d) => setHistory(d.items)).catch(() => {});
@@ -107,7 +132,10 @@ export default function App() {
     const id = setInterval(() => {
       api3.history().then((d) => setHistory(d.items)).catch(() => {});
     }, 60000);
-    return () => { es.close(); clearInterval(id); };
+    const watchId = setInterval(() => {
+      api3.watchlist().then((d) => setWatch(d.items)).catch(() => {});
+    }, 15000);
+    return () => { es.close(); clearInterval(id); clearInterval(watchId); };
   }, []);
 
   useEffect(() => {
@@ -144,6 +172,14 @@ export default function App() {
       .catch((e) => { if (stockReq.current === req) setFinError(String(e)); });
   }
 
+  async function openByCode(code: string) {
+    try {
+      const r = await api.quotes(code);
+      const hit = r.items.find((q) => q.code === code) ?? r.items[0];
+      if (hit) { openStock(hit); setTab("stock"); }
+    } catch { /* keep current page on lookup failure */ }
+  }
+
   async function search() {
     if (!query.trim()) return;
     setSearchMsg("全市场搜索中…"); setCandidates([]);
@@ -172,6 +208,12 @@ export default function App() {
         }} />
             <main><Suspense fallback={<div className="card">加载中…</div>}>
         {overview.error && <div className="card">后端未连接：{overview.error}</div>}
+        {alertBanner && (
+          <div className="card" role="alert">
+            <b>{alertBanner}</b>
+            <button className="ml-8" onClick={() => setAlertBanner("")}>
+              知道了</button>
+          </div>)}
 
         {tab === "dashboard" && ov && ov.stock_count === 0 && (
           <div className="card">
@@ -205,7 +247,7 @@ export default function App() {
             <section className="card">
               <BreadthChart items={history} />
             </section>
-            <WatchlistTable watch={watch} onRemove={async (symbol) => {
+            <WatchlistTable watch={watch} onOpen={openByCode} onRemove={async (symbol) => {
               await api3.removeWatch(symbol);
               setWatch((await api3.watchlist()).items);
             }} />
@@ -228,8 +270,13 @@ export default function App() {
               <div className="card">
                 <h3>{downside ? "异动榜（含下跌）" : "上升异动榜（只报上升）"}</h3>
                 <table><tbody>
-                  {[...liveAnomalies, ...(anomalies.data?.items ?? [])].slice(0, 50).map((a: Anomaly, i: number) => (
-                    <tr key={i}>
+                  {[...liveAnomalies, ...(anomalies.data?.items ?? [])]
+                    .filter((a, i, arr) => arr.findIndex(
+                      (x) => x.code === a.code && x.kind === a.kind
+                        && x.ts === a.ts) === i)
+                    .slice(0, 50).map((a: Anomaly, i: number) => (
+                    <tr key={i} onClick={() => a.code && openByCode(a.code)}
+                      style={a.code ? { cursor: "pointer" } : undefined}>
                       <td><span className="tag">{KIND_LABEL[a.kind] ?? a.kind}</span>
                         {a.name} <span className="muted">{a.code}</span></td>
                       <td className={cls(a.pct)}>{pct(a.pct)}</td>
@@ -256,7 +303,11 @@ export default function App() {
               </div>
               <div className="card">
                 <h3>利好新闻流（含公告/公司回复/传闻/舆情）</h3>
-                {[...liveNews, ...(events.data?.items ?? [])].slice(0, 50).map((n: NewsItem, i: number) => (
+                {[...liveNews, ...(events.data?.items ?? [])]
+                  .filter((n, i, arr) => arr.findIndex(
+                    (x) => (x.hash ?? `${x.time}|${x.text}`)
+                      === (n.hash ?? `${n.time}|${n.text}`)) === i)
+                  .slice(0, 50).map((n: NewsItem, i: number) => (
                   <div className="news-item" key={i}>
                     <span className="muted">{n.time} · {SOURCE_LABEL[n.source] ?? n.source} · 分{n.score}</span>
                     {n.credibility && (

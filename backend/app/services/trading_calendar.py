@@ -7,9 +7,12 @@ scheduling, snapshot trading_phase, historical replay and picks
 Primary: exchange_calendars' XSHG (Shanghai) calendar when the
 package is installed. Fallback: a builtin weekday-holiday table
 generated from exchange_calendars 4.13.4 XSHG sessions
-(2024-01-01..2026-12-31, the calendar's bounds), so the workbench
+(2024-01-01..2026-12-31 from exchange_calendars, extended
+through 2027-12-31 from the State Council 2027 holiday notice
+国办发明电〔2026〕10号, 2026-11-05; exchange-specific 2027
+closures beyond that notice remain 待交易所公告核对), so the workbench
 keeps correct holiday behaviour even without the (heavy: pandas)
-dependency. Coverage ends 2026-12-31: scheduling (is_trading_day)
+dependency. Coverage ends 2027-12-31: scheduling (is_trading_day)
 falls back to Mon-Fri outside coverage so collection does not die,
 but return/performance target dates (next_trading_day /
 trading_days_after) never extrapolate past coverage -- they stop
@@ -31,7 +34,7 @@ logger = logging.getLogger(__name__)
 CALENDAR_NAME = "XSHG"
 GENERATED_FROM = "exchange_calendars 4.13.4 XSHG"
 BUILTIN_FROM = "2024-01-01"
-BUILTIN_TO = "2026-12-31"
+BUILTIN_TO = "2027-12-31"
 
 # Weekday non-sessions of XSHG, generated from exchange_calendars
 # 4.13.4 (see module docstring). Regenerate on dependency upgrade.
@@ -51,6 +54,15 @@ BUILTIN_HOLIDAYS = frozenset([
     "2026-04-06", "2026-05-01", "2026-05-04", "2026-05-05",
     "2026-06-19", "2026-09-25", "2026-10-01", "2026-10-02",
     "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027 weekday closures per 国务院办公厅 2027年部分节假日安排
+    # (国办发明电〔2026〕10号): 元旦1/1, 春节2/5+2/8-2/12,
+    # 清明4/5, 劳动节5/3-5/5, 端午6/9, 中秋9/15, 国庆10/1+10/4-10/7.
+    # Make-up workdays (调休) are weekends: exchanges stay closed.
+    "2027-01-01", "2027-02-05", "2027-02-08", "2027-02-09",
+    "2027-02-10", "2027-02-11", "2027-02-12", "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05", "2027-06-09",
+    "2027-09-15", "2027-10-01", "2027-10-04", "2027-10-05",
+    "2027-10-06", "2027-10-07",
 ])
 
 _calendar = None
@@ -96,7 +108,7 @@ def is_trading_day(value, extra_holidays=None):
             str(h)[:10] for h in extra_holidays}:
         return False
     cal = _exchange_calendar()
-    if cal is not None:
+    if cal is not None and d.isoformat() <= "2026-12-31":
         try:
             return bool(cal.is_session(d.isoformat()))
         except Exception:
@@ -111,8 +123,10 @@ def coverage_bounds():
     cal = _exchange_calendar()
     if cal is not None:
         try:
-            return (str(cal.first_session)[:10],
-                    str(cal.last_session)[:10])
+            # Builtin table extends past the package bounds (2027
+            # State Council schedule); coverage is the union.
+            return (min(str(cal.first_session)[:10], BUILTIN_FROM),
+                    max(str(cal.last_session)[:10], BUILTIN_TO))
         except Exception:
             pass
     return BUILTIN_FROM, BUILTIN_TO

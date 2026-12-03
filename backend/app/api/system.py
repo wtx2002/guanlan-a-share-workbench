@@ -95,8 +95,8 @@ def add_watch(payload: dict = Body(...)):
     if len(code) != 6:
         raise HTTPException(400, "invalid symbol")
     if len(symbol) != 8:
-        symbol = ("sh" if code[0] in "69" else
-                  "bj" if code.startswith(("920", "4", "8")) else "sz") + code
+        from ..services.symbols import code_to_symbol
+        symbol = code_to_symbol(code)
     database.add_watch(symbol, code, str(payload.get("name") or ""))
     return {"ok": True, "symbol": symbol}
 

@@ -37,9 +37,8 @@ def normalize_symbol(value):
         raise ValueError("invalid symbol")
     if len(raw) == 8 and raw[:2] in ("sh", "sz", "bj"):
         return raw, code
-    prefix = ("sh" if code[0] in "69" else
-              "bj" if code.startswith(("920", "4", "8")) else "sz")
-    return prefix + code, code
+    from .symbols import code_to_symbol
+    return code_to_symbol(code), code
 
 
 def _iso(ts):

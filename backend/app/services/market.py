@@ -2,7 +2,7 @@
 import statistics
 import threading
 
-from .anomaly import limit_pct
+from .anomaly import is_limit_up
 
 
 class MarketState:
@@ -30,7 +30,10 @@ class MarketState:
         self.last_rejected = None   # last rejected snapshot report
 
     def summary(self):
-        if not self.stocks and self.summary_override:
+        # A handful of on-demand searched stocks is not the market:
+        # keep the persisted full-market summary until a real
+        # full-market snapshot (>=3000 stocks) is published.
+        if len(self.stocks) < 3000 and self.summary_override:
             return dict(self.summary_override)
         valid = [s for s in self.stocks.values() if s["price"] > 0]
         up = sum(1 for s in valid if s["pct"] > 0)
@@ -43,6 +46,5 @@ class MarketState:
                 [s["pct"] for s in valid]), 2) if valid else 0,
             # Board-aware: 20cm/30cm boards are not limit-up at +9.5%,
             # ST boards are limit-up near +5%.
-            "limit_up": sum(1 for s in valid
-                            if s["pct"] >= limit_pct(s["code"], s["name"])),
+            "limit_up": sum(1 for s in valid if is_limit_up(s)),
         }

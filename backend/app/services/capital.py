@@ -86,11 +86,24 @@ def fetch_report(report_name, date_str, page_size=1000):
     return rows
 
 
+def _is_multi_day_list(row):
+    """连续三个交易日累计榜 rows must not be summed with 单日榜:
+    the same seats would double-count (diagnosis Phase 1)."""
+    for key in ("EXPLANATION", "REASON", "LIST_TYPE", "TYPE",
+                "BOARD_TYPE", "REMARK"):
+        text = str((row or {}).get(key) or "")
+        if "连续三" in text or "三日" in text or "3日" in text:
+            return True
+    return False
+
+
 def _aggregate_seats(buy_rows, sell_rows, name_by_code, dept_marker, top):
     name_by_code = name_by_code or {}
     seen = set()
     agg = {}
     for r in list(buy_rows) + list(sell_rows):
+        if _is_multi_day_list(r):
+            continue
         if dept_marker not in str(r.get("OPERATEDEPT_NAME") or ""):
             continue
         code = str(r.get("SECURITY_CODE") or "")

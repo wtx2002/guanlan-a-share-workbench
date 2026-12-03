@@ -16,7 +16,7 @@ def test_limit_pct_boards():
     assert limit_pct("300001", "特锐德") == 19.5
     assert limit_pct("688001", "华兴源创") == 19.5
     assert limit_pct("920001", "北交所股") == 29.5
-    assert limit_pct("600001", "ST测试") == 4.8
+    assert limit_pct("600001", "ST测试") == 4.5  # 5% ratio - 0.5
 
 
 def test_surge_upward_only():

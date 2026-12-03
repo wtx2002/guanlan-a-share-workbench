@@ -18,6 +18,7 @@ export interface Anomaly {
   leader?: string; leader_pct?: number; ts: number;
 }
 export interface NewsItem {
+  hash?: string;
   source: string; credibility?: string; time: string; text: string;
   score: number; keywords: string[];
   stocks: { symbol: string; name: string }[];

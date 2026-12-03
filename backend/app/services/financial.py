@@ -216,12 +216,28 @@ def _is_prior_year(main_row, row):
     return None
 
 
+_FINANCIAL_NAME_WORDS = ("银行", "证券", "保险", "信托", "期货")
+
+
+def is_financial_sector(name, quote=None):
+    """Bank/broker/insurer detection for rule routing. Uses an
+    industry field when the quote carries one, else name keywords
+    (no industry feed is wired; stated, not guessed beyond name)."""
+    q = quote or {}
+    industry = str(q.get("industry") or q.get("sector") or "")
+    if any(w in industry for w in ("金融", "银行", "保险", "证券")):
+        return True
+    return any(w in str(name or "") for w in _FINANCIAL_NAME_WORDS)
+
+
 def build_checks(main, cash, balance, quote=None):
     """Pure rule layer (unit-testable). Rows newest-first."""
     checks = []
     if not main:
         return checks
     m = main[0]
+    financial_sector = is_financial_sector(
+        m.get("SECURITY_NAME_ABBR") or (quote or {}).get("name"), quote)
     report_period = _period_label(m)
     rev, rev_yoy = _n(m.get("TOTALOPERATEREVE")), _n(m.get("TOTALOPERATEREVETZ"))
     np_, np_yoy = _n(m.get("PARENTNETPROFIT")), _n(m.get("PARENTNETPROFITTZ"))
@@ -262,7 +278,19 @@ def build_checks(main, cash, balance, quote=None):
                      "不作健康判断")
     c = cash_row or {}
     ocf, capex = _n(c.get("NETCASH_OPERATE")), _n(c.get("CONSTRUCT_LONG_ASSET"))
-    if cash_state == "misaligned":
+    if financial_sector:
+        # Bank/broker/insurer cash-flow & capex rules are not the
+        # industrial ones; label 不适用 instead of 异常.
+        checks.append(_check("现金流含金量", "无数据",
+                             "金融行业口径不适用，看ROE/PB/净利增速",
+                             "fundamental-03"))
+        checks.append(_check("资本开支与自由现金流", "无数据",
+                             "金融行业口径不适用", "fundamental-03"))
+        ocf = capex = None
+        cash_state = "financial_na"
+    if cash_state == "financial_na":
+        pass
+    elif cash_state == "misaligned":
         checks.append(_check("现金流含金量", "无数据",
                              cash_mismatch, "fundamental-03"))
     elif ocf is not None and np_:
@@ -277,7 +305,9 @@ def build_checks(main, cash, balance, quote=None):
     else:
         checks.append(_check("现金流含金量", "无数据",
                              "现金流量表数据缺失", "fundamental-03"))
-    if cash_state == "misaligned":
+    if cash_state == "financial_na":
+        pass
+    elif cash_state == "misaligned":
         checks.append(_check("资本开支与自由现金流", "无数据",
                              cash_mismatch, "fundamental-03"))
     elif ocf is not None and capex is not None:
@@ -294,23 +324,43 @@ def build_checks(main, cash, balance, quote=None):
                              "现金流量表数据缺失", "fundamental-03"))
 
     def trend(key, name, kb, unit="%"):
-        vals = [(_n(r.get(key)), r.get("REPORT_DATE_NAME")) for r in main[:4]]
+        if financial_sector and key == "XSMLL":
+            checks.append(_check(name, "无数据",
+                                 "金融行业无毛利率口径，不适用", kb))
+            return
+        vals = [(_n(r.get(key)), r.get("REPORT_DATE_NAME"))
+                for r in main[:4]]
         vals = [(v, p) for v, p in vals if v is not None]
         if not vals:
             checks.append(_check(name, "无数据", "指标缺失", kb))
             return
-        latest, oldest = vals[0][0], vals[-1][0]
-        diff = latest - oldest
+        # YoY-aligned: latest vs same period last year, never
+        # Q3-vs-annual cross-season comparison.
+        latest = _n(m.get(key))
+        prior_row = next((r for r in main[1:]
+                          if _is_prior_year(m, r) is True), None)
+        prior = _n(prior_row.get(key)) if prior_row else None
+        series = " → ".join(f"{p}{v:.1f}{unit}"
+                             for v, p in reversed(vals))
+        if latest is None or prior is None:
+            checks.append(_check(
+                name, "无数据",
+                f"近{len(vals)}期 {series}；去年同期同口径缺失，"
+                "不跨季比较", kb))
+            return
+        diff = latest - prior
         label = "健康" if diff >= 0 else "关注" if diff >= -3 else "异常"
-        series = " → ".join(f"{p}{v:.1f}{unit}" for v, p in reversed(vals))
-        checks.append(_check(name, label,
-                             f"近{len(vals)}期 {series}", kb))
+        checks.append(_check(
+            name, label,
+            f"近{len(vals)}期 {series}；同比{diff:+.1f}个百分点", kb))
 
     trend("XSMLL", "毛利率趋势", "fundamental-04")
     trend("XSJLL", "净利率趋势", "fundamental-04")
 
     roe = _n(m.get("ROEJQ"))
-    roe_prev = _n(main[4].get("ROEJQ")) if len(main) > 4 else None
+    _prior = next((r for r in main[1:]
+                   if _is_prior_year(m, r) is True), None)
+    roe_prev = _n(_prior.get("ROEJQ")) if _prior else None
     if roe is not None:
         label = ("健康" if roe_prev is None or roe >= roe_prev
                  else "关注" if roe >= roe_prev - 3 else "异常")
@@ -323,7 +373,12 @@ def build_checks(main, cash, balance, quote=None):
         checks.append(_check("ROE（累计口径）", "无数据",
                              "ROE指标缺失", "fundamental-02"))
     zcf = _n(m.get("ZCFZL"))
-    if zcf is not None:
+    if zcf is not None and financial_sector:
+        checks.append(_check(
+            "资产负债率", "关注",
+            f"{zcf:.1f}%（金融行业高负债为经营模式，不按工商企业"
+            "70%异常线判定，需同业/PB对比）", "fundamental-01"))
+    elif zcf is not None:
         label = "健康" if zcf < 50 else "关注" if zcf <= 70 else "异常"
         checks.append(_check(
             "资产负债率", label,
@@ -353,6 +408,10 @@ def build_checks(main, cash, balance, quote=None):
             else:  # no period fields: legacy positional comparison
                 b_prev = cand
     for key, name in (("ACCOUNTS_RECE", "应收账款"), ("INVENTORY", "存货")):
+        if financial_sector:
+            checks.append(_check(f"{name}增速", "无数据",
+                                 "金融行业口径不适用", "fundamental-01"))
+            continue
         cur, prev = _n(b.get(key)), _n(b_prev.get(key))
         if bal_state == "misaligned":
             checks.append(_check(
@@ -446,7 +505,10 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
     with _lock:
         hit = _cache.get(cache_key)
     if hit and not force and now - hit[0] < CACHE_TTL:
-        cached = hit[1]
+        # Deep-copy under no lock afterwards: concurrent callers
+        # must not pop each other's _rows (diagnosis race).
+        import copy as _copy
+        cached = _copy.deepcopy(hit[1])
         rows = cached.pop("_rows", None)
         if rows is not None:
             _with_wiring(cached, build_checks(

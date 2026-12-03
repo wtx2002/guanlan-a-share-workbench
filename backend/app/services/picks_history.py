@@ -422,9 +422,22 @@ def _basis_series(by_date, entry_date, target_dates, board_entry):
     None with a basis-mismatch reason (insufficient_data)."""
     entry_bar = by_date.get(str(entry_date)[:10]) or {}
     prices, entries, bases, reasons = [], [], [], []
+    # Ex-rights continuity: when both qfq legs exist, qfq/qfq is
+    # the economically correct return (raw/raw fakes a crash across
+    # a split/dividend). Board entry (raw, intraday) is converted
+    # to the entry-date qfq basis via that day's factor.
+    entry_factor = None
+    if entry_bar.get("raw") and entry_bar.get("adjusted"):
+        entry_factor = entry_bar["adjusted"] / entry_bar["raw"]
     for day in target_dates:
         bar = by_date.get(day) or {}
-        if bar.get("raw") is not None:
+        if bar.get("adjusted") is not None and entry_factor \
+                and _positive(board_entry):
+            prices.append(bar["adjusted"])
+            entries.append(_positive(board_entry) * entry_factor)
+            bases.append("qfq_adjusted")
+            reasons.append(None)
+        elif bar.get("raw") is not None:
             prices.append(bar["raw"])
             entries.append(_positive(board_entry))
             bases.append("raw_unadjusted")

@@ -66,5 +66,6 @@ def test_search_fresh_symbol_cache(monkeypatch):
         r = client.get("/api/v1/quotes", params={"q": "达实智能"})
         assert r.json()["items"][0]["code"] == "002421"
         assert r.json()["items"][0]["price"] == 3.5
-        # resolved quote is reusable by stock detail / financial PE-PB
-        assert main.state.stocks["002421"]["name"] == "达实智能"
+        # single search must not pollute the full-market state
+        # (diagnosis P0-5: summary flipped to 1 stock)
+        assert "002421" not in main.state.stocks

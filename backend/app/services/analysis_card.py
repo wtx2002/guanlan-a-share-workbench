@@ -594,7 +594,7 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         label = _news_label(item)
         news_section.append({**item, "label": label})
         ev("news", f"[{label}] {(item.get('text') or '')[:120]}")
-        if label in ("官方公告", "公司口径", "媒体快讯") \
+        if label in ("官方公告", "公司口径", "利好催化") \
                 and (item.get("score") or 0) >= 4:
             score += 2
     # Rumors/clarifications never add score (settled rule).

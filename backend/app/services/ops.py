@@ -119,8 +119,8 @@ def push_digest(state, minutes=30, limit=10, now_ts=None):
             if a.get("code") in watch_codes][:limit]
         for item in database.recent_events_since(
                 "news_events", since, limit=500):
-            related = [s for s in item.get("stocks") or []
-                       if str(s.get("symbol", ""))[-6:] in watch_codes]
+            from .symbols import linked_stock_codes
+            related = linked_stock_codes(item) & watch_codes
             if not related:
                 continue
             # 传闻未证实不作催化（既定规则）；低分不进摘要。
