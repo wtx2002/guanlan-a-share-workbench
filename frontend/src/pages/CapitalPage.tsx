@@ -54,6 +54,39 @@ export function CapitalPage({ capital, error, onRefresh }: {
                     </div>
                   ))}
                 </section>
+                <section className="two-col">
+                  {([["主力净流入榜（东财H5四档净额）", capital?.fund_flow?.main_inflow_top ?? []],
+                     ["主力净流出榜（东财H5四档净额）", capital?.fund_flow?.main_outflow_top ?? []]
+                    ] as const).map(([title, items]) => (
+                    <div className="card" key={title}>
+                      <h3>{title}</h3>
+                      <table><thead><tr><th>股票</th><th>主力净额</th>
+                        <th>净占比</th><th>超大单/大单</th><th>当日涨跌</th></tr></thead>
+                        <tbody>
+                          {items.map((r) => (
+                            <tr key={r.code}>
+                              <td><StockLink symbol={r.code}>{r.name || "-"}{" "}<span className="muted">{r.code}</span></StockLink></td>
+                              <td className={cls(r.main_net_yi ?? 0)}>{r.main_net_yi ?? "-"}亿</td>
+                              <td className="muted">{r.main_pct ?? "-"}%</td>
+                              <td className="muted">{r.super_large_yi ?? "-"}/{r.large_yi ?? "-"}亿</td>
+                              <td className={cls(r.pct ?? 0)}>{r.pct != null ? pct(r.pct) : "-"}</td>
+                            </tr>))}
+                        </tbody></table>
+                      {!items.length && <div className="muted">暂无数据</div>}
+                    </div>
+                  ))}
+                </section>
+                {capital?.fund_flow && (
+                  <div className="muted">
+                    资金流来源：{capital.fund_flow.source} · 更新 {capital.fund_flow.updated_at || "-"}
+                    {` · 覆盖 ${capital.fund_flow.fetched}/${capital.fund_flow.total}`}
+                    {capital.fund_flow.stale ? " · 数据源暂时失败，显示缓存" : ""}
+                    {!capital.fund_flow.complete && capital.fund_flow.fetched > 0
+                      ? ` · 部分分页失败（缺页 ${capital.fund_flow.missing_pages.join(",")}），榜单为已抓取部分` : ""}
+                    {capital.fund_flow.error ? ` · 抓取失败：${capital.fund_flow.error}` : ""}
+                    <div>{capital.fund_flow.basis}</div>
+                  </div>
+                )}
                 <section className="card">
                   <h3>大宗交易折价榜（折价率大在前）</h3>
                   <table><thead><tr><th>股票</th><th>成交价/收盘价</th>

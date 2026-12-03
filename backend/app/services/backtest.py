@@ -91,10 +91,27 @@ def _fetch(url, timeout=15):
     return http_client.get_text(url, timeout=timeout, headers=HEADERS)
 
 
+def tencent_volume_to_shares(symbol, volume):
+    """Normalise Tencent daily-bar volume to shares (股).
+
+    Measured 2026-12-03: STAR (688/689) bars already report
+    shares (sh688146 Tencent 25489580 == Sina shares), every
+    other board reports lots (手): sh600601 Tencent 5164552 手
+    vs Sina 516455229 股. Judged on the 6-digit code only, so
+    sh/sz/bj prefixes, Beijing 920/4/8 codes and index symbols
+    (sh000001 etc.) all take the x100 leg; 688/689 keep as-is.
+    Sina daily volume is already shares, so after this both
+    legs share one unit."""
+    code = str(symbol or "")[-6:]
+    v = float(volume)
+    return v if code.startswith(("688", "689")) else v * 100
+
+
 def parse_tencent(text, symbol, adjusted=True):
     """Tencent kline payload -> bars. adjusted=True reads qfqday
     (indicator series, flagged adjusted); adjusted=False reads the
-    raw day series and fills raw_* execution fields."""
+    raw day series and fills raw_* execution fields. Volume is
+    normalised to shares (see tencent_volume_to_shares)."""
     data = json.loads(text)
     node = (data.get("data") or {}).get(symbol) or {}
     rows = node.get("qfqday") if adjusted else node.get("day")
@@ -102,7 +119,7 @@ def parse_tencent(text, symbol, adjusted=True):
     for r in rows or []:
         bar = {"date": r[0], "open": float(r[1]), "close": float(r[2]),
                "high": float(r[3]), "low": float(r[4]),
-               "volume": float(r[5])}
+               "volume": tencent_volume_to_shares(symbol, r[5])}
         if adjusted:
             bar["adjusted"] = True
         else:
@@ -435,6 +452,8 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                    "slippage": slippage, "lot_size": lot_size,
                    "limit_ratio": lim, "st": st},
         "data_limitations": ("指标用前复权价、成交只用未复权原始价；"
+                             "腾讯日K成交量已归一为股（688/689原为股、"
+                             "其余手×100，与新浪股口径一致）；"
                              "缺原始开盘价记未成交不回退复权序列；"
                              "涨跌幅规则按历史日期匹配（创业板2020-08-24前10%、"
                              "北交所2021-11-15前10%）；历史停牌/ST/上市阶段"

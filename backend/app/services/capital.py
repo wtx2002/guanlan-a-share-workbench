@@ -8,6 +8,10 @@ Sources (verified 2026-12-03):
 - 北向资金: push2 kamt.rtmin s2n/n2s raw series. Field semantics are
   not confirmed here, so only the raw last values are shown, labelled
   口径待核 — no fabricated net-inflow amounts.
+- 资金流四档净额: Eastmoney H5 getZDYLBData via
+  services/fund_flow.py (push2 clist returned 502 in this
+  environment 2026-12-03; H5 verified live). 分档统计非真实
+  账户数据, evidence/display only, not in AI scoring weights.
 - 量价信号: inferred from the full-market snapshot only (not real
   account data), rules aligned with the a-share-anomaly hook's
   main_entry / dip_buy / main_exit, adapted to a single snapshot:
@@ -29,10 +33,12 @@ from zoneinfo import ZoneInfo
 
 from .. import http_client
 from ..sources import sina
+from . import fund_flow
 logger = logging.getLogger(__name__)
 
-DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；量价信号为全市场快照推断，"
-              "非真实账户/席位数据；北向为原始序列、口径待核。"
+DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；资金流四档净额为东财H5"
+              "按单笔金额分档统计、量价信号为全市场快照推断，均非真实"
+              "账户/席位数据；北向为原始序列、口径待核。"
               "仅供研究参考，非投资建议，不自动下单。")
 
 HEADERS = {
@@ -366,6 +372,15 @@ def build_signals(stocks=None):
     except Exception as e:
         errors["northbound"] = f"{type(e).__name__}: {e}"
 
+    # 资金流 (东财H5四档净额): independent leg; failure is labelled
+    # in errors + an empty section, never drags down the rest and
+    # never feeds AI scoring weights.
+    try:
+        fund = fund_flow.section(fund_flow.get_fund_flow())
+    except Exception as e:
+        errors["fund_flow"] = f"{type(e).__name__}: {e}"
+        fund = fund_flow.empty_section(errors["fund_flow"])
+
     return {
         "trade_date": trade_date,
         "updated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
@@ -375,6 +390,7 @@ def build_signals(stocks=None):
         "institution_net_sell": net_sell,
         "block_trade_discounts": block,
         "northbound": northbound,
+        "fund_flow": fund,
         "volume_signals": volume_signals(stocks),
         "stock_count": len(stocks),
         "errors": errors,
@@ -445,7 +461,8 @@ def get_signals(stocks=None, force=False):
             return _cache["data"]
         try:
             data = build_signals(stocks)
-            if not data["institution_net_buy"] and not data["volume_signals"]["main_entry"]:
+            if not data["institution_net_buy"] and not data["volume_signals"]["main_entry"] \
+                    and not data.get("fund_flow", {}).get("fetched"):
                 raise RuntimeError(f"capital data empty: {data['errors']}")
         except Exception:
             logger.warning("capital signals failed", exc_info=True)

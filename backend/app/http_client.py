@@ -7,6 +7,16 @@ All outbound calls now go through one process-wide httpx.Client
 (connection pool + keep-alive; httpx.Client is thread-safe, and the
 collectors call it from thread pools).
 
+Proxy policy (2026-12-03): system/environment proxies are DISABLED
+by default (httpx trust_env=False; urllib fallback uses
+ProxyHandler({})). On the target Windows host a system proxy
+(机场/Clash etc.) would otherwise silently reroute or break the
+domestic data sources. Set GUANLAN_USE_PROXY=1 to restore
+environment-proxy behaviour for every outbound call uniformly
+(data sources and the optional LLM exit alike) — e.g. in a
+sandbox whose egress requires a proxy. Toggling the variable
+rebuilds the pooled client on the next request.
+
 Semantics preserved from the urllib era:
 - per-call timeout is passed through unchanged (httpx applies it to
   connect/read/write/pool phases rather than as one socket timeout);
@@ -22,6 +32,7 @@ Semantics preserved from the urllib era:
   callers keep their existing per-source fallback handling.
 """
 import logging
+import os
 import threading
 import urllib.request
 
@@ -29,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _client = None
+_client_trust_env = None
 _client_override = None  # tests may inject a MockTransport client
 
 # 16 concurrent Sina batches + news/capital/financial legs overlap;
@@ -38,20 +50,39 @@ MAX_KEEPALIVE = 32
 KEEPALIVE_EXPIRY = 30.0
 
 
+def use_proxy():
+    """GUANLAN_USE_PROXY=1/true/yes restores env-proxy behaviour;
+    anything else (default) means direct connections only."""
+    return os.environ.get("GUANLAN_USE_PROXY", "").strip().lower() \
+        in ("1", "true", "yes")
+
+
+def _client_kwargs():
+    import httpx
+    return {
+        "limits": httpx.Limits(
+            max_connections=MAX_CONNECTIONS,
+            max_keepalive_connections=MAX_KEEPALIVE,
+            keepalive_expiry=KEEPALIVE_EXPIRY),
+        "follow_redirects": True,
+        # Explicit: never inherit HTTP(S)_PROXY unless opted in.
+        "trust_env": use_proxy(),
+    }
+
+
 def _get_client():
-    global _client
+    global _client, _client_trust_env
     if _client_override is not None:
         return _client_override
-    if _client is None:
+    want = use_proxy()
+    if _client is None or _client_trust_env != want:
         with _lock:
-            if _client is None:
+            if _client is None or _client_trust_env != want:
                 import httpx
-                _client = httpx.Client(
-                    limits=httpx.Limits(
-                        max_connections=MAX_CONNECTIONS,
-                        max_keepalive_connections=MAX_KEEPALIVE,
-                        keepalive_expiry=KEEPALIVE_EXPIRY),
-                    follow_redirects=True)
+                old, _client = _client, httpx.Client(**_client_kwargs())
+                _client_trust_env = want
+                if old is not None:
+                    old.close()
     return _client
 
 
@@ -62,17 +93,27 @@ def set_client_for_tests(client):
 
 
 def close_client():
-    global _client
+    global _client, _client_trust_env
     with _lock:
         client, _client = _client, None
+        _client_trust_env = None
     if client is not None:
         client.close()
+
+
+def _urllib_opener():
+    """urllib opener honouring the same proxy policy as httpx:
+    ProxyHandler({}) = no proxy at all (direct), regardless of
+    HTTP(S)_PROXY in the environment."""
+    if use_proxy():
+        return urllib.request.build_opener()
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _urllib_bytes(method, url, timeout, headers, data):
     req = urllib.request.Request(url, data=data, headers=headers or {},
                                  method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urllib_opener().open(req, timeout=timeout) as resp:
         return resp.read()
 
 

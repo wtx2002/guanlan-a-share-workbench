@@ -7,6 +7,7 @@ from .. import database
 from ..services import backtest as bt
 from ..services import capital as cap
 from ..services import financial as fin
+from ..services import fund_flow
 from ..services import picks_history
 from ..services import score_validation
 from ..services import stock_search
@@ -23,6 +24,25 @@ def capital_signals(force: bool = False):
         return cap.get_signals(stocks, force=force)
     except Exception as e:
         raise HTTPException(502, f"capital data failed: {e}")
+
+
+@router.get("/api/v1/capital/fund-flow/{code}")
+def capital_fund_flow(code: str, force: bool = False):
+    """Per-stock 东财H5四档/主力净额 from the cached full-market
+    fund-flow map (signals only carries tops + meta)."""
+    code6 = "".join(ch for ch in code if ch.isdigit())[-6:]
+    if len(code6) != 6:
+        raise HTTPException(400, "invalid stock code")
+    try:
+        data = fund_flow.get_fund_flow(force=force)
+    except Exception as e:
+        raise HTTPException(502, f"fund flow data failed: {e}")
+    row = (data.get("by_code") or {}).get(code6)
+    return {"code": code6, "found": row is not None, "row": row,
+            "source": data["source"], "basis": data["basis"],
+            "updated_at": data["updated_at"], "stale": data["stale"],
+            "complete": data["complete"], "total": data["total"],
+            "fetched": data["fetched"]}
 
 
 # ---- 单股财报核查: 三大报表规则核查 + 知识库fundamental引用 ----

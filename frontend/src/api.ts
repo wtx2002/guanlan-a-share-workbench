@@ -189,6 +189,20 @@ export interface VolumeSignal {
   code: string; name: string; price: number; pct: number;
   amount_yi: number; signal: string; reason: string;
 }
+export interface FundFlowRow {
+  code: string; name: string; price: number | null; pct: number | null;
+  main_net_yi: number | null; main_pct: number | null;
+  super_large_yi: number | null; large_yi: number | null;
+  medium_yi: number | null; small_yi: number | null;
+}
+export interface FundFlowSection {
+  source: string; basis: string; updated_at: string; stale: boolean;
+  total: number; fetched: number; complete: boolean;
+  missing_pages: number[]; errors: Record<string, string>;
+  error?: string;
+  main_inflow_top: FundFlowRow[]; main_outflow_top: FundFlowRow[];
+  by_code_count: number;
+}
 export interface CapitalSignals {
   trade_date: string; updated_at: string; stale: boolean;
   institution_net_buy: InstitutionRow[];
@@ -197,6 +211,7 @@ export interface CapitalSignals {
   northbound: { note: string } & Record<string, {
     label: string; date: string; points: number;
     first_raw: string; last_raw: string } | string>;
+  fund_flow?: FundFlowSection;
   volume_signals: { main_entry: VolumeSignal[]; dip_buy: VolumeSignal[];
     main_exit: VolumeSignal[] };
   stock_count: number; errors: Record<string, string>; disclaimer: string;
