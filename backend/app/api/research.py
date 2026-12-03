@@ -224,7 +224,7 @@ def picks_performance(board: str = "short", date: str = "",
                           picks_history.DEFAULT_BENCHMARK_SYMBOL)):
     """Without prices, each entry stock is tracked by independent
     daily bars (backtest.fetch_daily) matched to trading-calendar
-    target dates (weekdays minus known holidays; calendar limits
+    target dates (XSHG exchange-calendar sessions; calendar limits
     are stated in the response), falling back per stock to
     calendar-aligned stored snapshots with missing dates as None
     gaps, never shifted. Caller prices keep the positional
@@ -259,3 +259,25 @@ def picks_performance_with_prices(payload: dict = Body(...)):
         payload.get("benchmark_entry_price"), benchmark_prices,
         str(payload.get("benchmark_symbol")
             or picks_history.DEFAULT_BENCHMARK_SYMBOL))
+
+
+@router.get("/api/v1/research/archive")
+def list_archive(symbol: str = Query(default=""),
+                 kind: str = Query(default=""),
+                 limit: int = Query(default=50)):
+    """Evidence archive index (provenance only, no payload)."""
+    return {"items": database.list_evidence_archive(symbol, kind, limit)}
+
+
+@router.get("/api/v1/research/archive/{archive_id}")
+def get_archive(archive_id: int):
+    """Reopen an archived report/board with its original evidence,
+    scoring/config versions and hash for verification."""
+    from ..services import evidence_archive
+    row = database.get_evidence_archive(archive_id)
+    if not row:
+        raise HTTPException(404, "archive record not found")
+    row["hash_verified"] = (
+        evidence_archive.evidence_hash(row["payload"])
+        == row["evidence_hash"])
+    return row

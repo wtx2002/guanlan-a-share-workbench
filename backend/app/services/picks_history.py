@@ -47,9 +47,15 @@ def save_all(picks, date=None):
     date = date or today_str()
     meta = picks_metadata(picks)
     saved = {}
+    from . import evidence_archive
     for board in BOARDS:
         items = picks.get(board) or []
-        database.save_picks_snapshot(date, board, items, **meta)
+        board_meta = {**meta,
+                      "config_version": evidence_archive.CONFIG_VERSION,
+                      "evidence_hash": evidence_archive.evidence_hash(
+                          {"board": board, "date": date,
+                           "items": items, **meta})}
+        database.save_picks_snapshot(date, board, items, **board_meta)
         saved[board] = len(items)
     return {"date": date, "saved": saved, **meta}
 
@@ -131,11 +137,10 @@ def bulletin(date=None):
 # ---- board performance: 1/5/20 trading-day return vs benchmark ----
 #
 # Alignment contract (fix for missing-snapshot shifting / dropouts):
-# * Trading calendar = Mon-Fri weekdays minus KNOWN_HOLIDAYS. No
-#   authoritative A-share holiday table is bundled, so KNOWN_HOLIDAYS
-#   is empty unless the caller injects known_holidays; holidays are
-#   never fabricated. This limitation is stated in every response
-#   (method + calendar fields).
+# * Trading calendar = exchange_calendars XSHG sessions (see
+#   services/trading_calendar.py; builtin holiday table generated
+#   from exchange_calendars 4.13.4 when the package is absent).
+#   Caller-injected known_holidays still apply on top.
 # * Primary prices are independent daily bars (default
 #   backtest.fetch_daily, injectable via daily_fetcher). A bar's date
 #   is the actual trading day: the horizon price is the bar dated
@@ -160,21 +165,21 @@ from datetime import timedelta as _timedelta
 PERFORMANCE_HORIZONS = (1, 5, 20)
 KNOWN_HOLIDAYS = frozenset()
 KNOWN_HOLIDAYS_COVERAGE = (
-    "none bundled: no authoritative A-share holiday table is "
-    "included, so known_holidays is empty unless injected by the "
-    "caller; weekday public holidays are not excluded by the "
-    "calendar alone and are never fabricated")
+    "exchange_calendars XSHG sessions (builtin holiday table "
+    "generated from exchange_calendars 4.13.4, 2024-2026, when the "
+    "package is not installed); SSE/SZSE/BSE share holiday "
+    "closures, XSHG governs all; dates outside coverage use "
+    "Mon-Fri only")
 DEFAULT_BENCHMARK_SYMBOL = "sh000001"
 _BENCHMARK_SYMBOL_RE = _re.compile(r"^(sh|sz|bj)\d{6}$")
 PERFORMANCE_METHOD = (
     "entry price = price recorded on the board (entry day); "
     "horizon h price = close on the h-th trading day after entry "
-    "(entry day not included), where trading days are Mon-Fri "
-    "weekdays minus known_holidays (calendar limitation: "
-    + KNOWN_HOLIDAYS_COVERAGE + "; a weekday holiday absent from "
-    "known_holidays counts as a calendar trading day, but "
-    "exact-date matching then yields a gap/insufficient_data for "
-    "that date instead of shifting to a later price); "
+    "(entry day not included), where trading days are XSHG "
+    "exchange-calendar sessions minus caller known_holidays "
+    "(calendar: " + KNOWN_HOLIDAYS_COVERAGE + "; exact-date "
+    "matching yields a gap/insufficient_data for a missing date "
+    "instead of shifting to a later price); "
     "primary price source is independent daily bars "
     "(backtest.fetch_daily by default, bar date = actual trading "
     "day, exact-date match, dropped-off-board stocks still "
@@ -231,27 +236,21 @@ def _holiday_set(known_holidays):
 
 
 def is_trading_day(value, known_holidays=None):
-    """Weekday (Mon-Fri) and not a known holiday. Weekends are never
-    trading days; unknown weekday holidays are not guessed."""
-    d = _parse_date(value)
-    return bool(d and d.weekday() < 5
-                and d.isoformat() not in _holiday_set(known_holidays))
+    """XSHG exchange-calendar session (holidays excluded), plus any
+    caller-injected known_holidays."""
+    from . import trading_calendar
+    return trading_calendar.is_trading_day(
+        value, _holiday_set(known_holidays) or None)
 
 
 def trading_days_after(entry_date, count=max(PERFORMANCE_HORIZONS),
                        known_holidays=None):
-    """Next `count` calendar trading-day dates (ISO strings) after
-    entry_date, skipping weekends and known holidays."""
-    d = _parse_date(entry_date)
-    if d is None:
-        return []
-    holidays = _holiday_set(known_holidays)
-    out, cur = [], d
-    while len(out) < count:
-        cur += _timedelta(days=1)
-        if cur.weekday() < 5 and cur.isoformat() not in holidays:
-            out.append(cur.isoformat())
-    return out
+    """Next `count` XSHG trading-day dates (ISO strings) after
+    entry_date, skipping weekends, exchange holidays and any
+    caller-injected known_holidays."""
+    from . import trading_calendar
+    return trading_calendar.trading_days_after(
+        entry_date, count, _holiday_set(known_holidays) or None)
 
 
 def compute_performance(entry_price, prices, benchmark_entry_price=None,
@@ -620,15 +619,15 @@ def board_performance(board, date, prices_by_code=None,
                       / len(ok), 4) if ok else None),
         }
     calendar = {
-        "basis": "weekday_mon_fri_minus_known_holidays",
+        "basis": "exchange_calendars_XSHG_sessions",
         "known_holidays": sorted(holidays),
         "known_holiday_coverage": KNOWN_HOLIDAYS_COVERAGE,
         "limitation": (
-            "weekday public holidays absent from known_holidays "
-            "count as calendar trading days; exact-date daily-bar "
-            "matching / stored-snapshot alignment then reports a "
-            "gap/insufficient_data for that date rather than "
-            "shifting a later price into it"),
+            "XSHG calendar coverage ends 2026-12-31 in "
+            "exchange_calendars 4.13.4; later dates use Mon-Fri "
+            "only until the dependency/table is upgraded; "
+            "exact-date matching reports gap/insufficient_data "
+            "rather than shifting a later price into a date"),
         "entry_date": date,
         "target_dates": {str(h): target_dates[h - 1]
                          for h in PERFORMANCE_HORIZONS

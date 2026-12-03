@@ -188,10 +188,11 @@ def test_calendar_discloses_holiday_limitation(tmp_path):
         daily_fetcher=_unavailable_daily)
     calendar = result["calendar"]
     assert calendar["basis"] == \
-        "weekday_mon_fri_minus_known_holidays"
+        "exchange_calendars_XSHG_sessions"
     assert calendar["known_holidays"] == []  # none fabricated
-    assert "no authoritative" in calendar["known_holiday_coverage"]
-    assert "never fabricated" in result["method"]
+    assert "exchange_calendars 4.13.4" in \
+        calendar["known_holiday_coverage"]
+    assert "XSHG" in result["method"]
     # an injected known holiday is honoured (fixture date only,
     # not a claim about the real holiday calendar)
     assert picks_history.trading_days_after(

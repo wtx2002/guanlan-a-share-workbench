@@ -1,0 +1,145 @@
+"""A-share trading calendar (exchange_calendars XSHG).
+
+Single source of truth for "is this a trading day" across collector
+scheduling, snapshot trading_phase, historical replay and picks
+1/5/20-day performance targets.
+
+Primary: exchange_calendars' XSHG (Shanghai) calendar when the
+package is installed. Fallback: a builtin weekday-holiday table
+generated from exchange_calendars 4.13.4 XSHG sessions
+(2024-01-01..2026-12-31, the calendar's bounds), so the workbench
+keeps correct holiday behaviour even without the (heavy: pandas)
+dependency. Dates outside the builtin table fall back to Mon-Fri
+and say so via calendar_info(); holidays are never fabricated.
+
+Exchange notes: exchange_calendars has no XSHE (Shenzhen) calendar
+and its XBSE (Beijing) calendar marks e.g. 2026-10-01 as a session,
+which contradicts the unified A-share holiday schedule. SSE, SZSE
+and BSE share the same public-holiday closures in practice, so
+XSHG governs all three here; per-exchange differences (none known
+for regular sessions) would need an authoritative source.
+"""
+import logging
+from datetime import date, datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+CALENDAR_NAME = "XSHG"
+GENERATED_FROM = "exchange_calendars 4.13.4 XSHG"
+BUILTIN_FROM = "2024-01-01"
+BUILTIN_TO = "2026-12-31"
+
+# Weekday non-sessions of XSHG, generated from exchange_calendars
+# 4.13.4 (see module docstring). Regenerate on dependency upgrade.
+BUILTIN_HOLIDAYS = frozenset([
+    "2024-01-01", "2024-02-09", "2024-02-12", "2024-02-13",
+    "2024-02-14", "2024-02-15", "2024-02-16", "2024-04-04",
+    "2024-04-05", "2024-05-01", "2024-05-02", "2024-05-03",
+    "2024-06-10", "2024-09-16", "2024-09-17", "2024-10-01",
+    "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07",
+    "2025-01-01", "2025-01-28", "2025-01-29", "2025-01-30",
+    "2025-01-31", "2025-02-03", "2025-02-04", "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-05", "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06",
+    "2025-10-07", "2025-10-08",
+    "2026-01-01", "2026-01-02", "2026-02-16", "2026-02-17",
+    "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06", "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19", "2026-09-25", "2026-10-01", "2026-10-02",
+    "2026-10-05", "2026-10-06", "2026-10-07",
+])
+
+_calendar = None
+_calendar_tried = False
+
+
+def _exchange_calendar():
+    global _calendar, _calendar_tried
+    if not _calendar_tried:
+        _calendar_tried = True
+        try:
+            import exchange_calendars
+            _calendar = exchange_calendars.get_calendar(CALENDAR_NAME)
+        except Exception:
+            logger.info("exchange_calendars unavailable; using "
+                        "builtin XSHG holiday table (%s)",
+                        GENERATED_FROM)
+            _calendar = None
+    return _calendar
+
+
+def _as_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def is_trading_day(value, extra_holidays=None):
+    """True when `value` is an A-share trading day (XSHG session).
+
+    extra_holidays: caller-injected additional closed dates, honoured
+    on top of the calendar. Out-of-calendar-range dates use the
+    Mon-Fri rule (see calendar_info for the limitation)."""
+    d = _as_date(value)
+    if d is None:
+        return False
+    if extra_holidays and d.isoformat() in {
+            str(h)[:10] for h in extra_holidays}:
+        return False
+    cal = _exchange_calendar()
+    if cal is not None:
+        try:
+            return bool(cal.is_session(d.isoformat()))
+        except Exception:
+            pass  # out of bounds -> builtin/weekday below
+    if BUILTIN_FROM <= d.isoformat() <= BUILTIN_TO:
+        return d.weekday() < 5 and d.isoformat() not in BUILTIN_HOLIDAYS
+    return d.weekday() < 5
+
+
+def next_trading_day(value, extra_holidays=None):
+    """First trading day strictly after `value` (ISO date string)."""
+    d = _as_date(value)
+    if d is None:
+        return None
+    cur = d
+    for _ in range(370):
+        cur += timedelta(days=1)
+        if is_trading_day(cur, extra_holidays):
+            return cur.isoformat()
+    return None
+
+
+def trading_days_after(value, count, extra_holidays=None):
+    """Next `count` trading-day ISO dates after `value`."""
+    out, cur = [], _as_date(value)
+    if cur is None:
+        return out
+    while len(out) < count:
+        nxt = next_trading_day(cur, extra_holidays)
+        if nxt is None:
+            break
+        out.append(nxt)
+        cur = _as_date(nxt)
+    return out
+
+
+def calendar_info():
+    cal = _exchange_calendar()
+    return {
+        "calendar": CALENDAR_NAME,
+        "basis": ("exchange_calendars XSHG sessions" if cal is not None
+                  else "builtin XSHG holiday table"),
+        "generated_from": GENERATED_FROM,
+        "builtin_coverage": f"{BUILTIN_FROM}..{BUILTIN_TO}",
+        "note": ("SSE/SZSE/BSE share public-holiday closures; "
+                 "exchange_calendars has no XSHE calendar and its "
+                 "XBSE calendar disagrees with the unified schedule "
+                 "(marks 2026-10-01 a session), so XSHG governs all. "
+                 "Dates outside calendar coverage use Mon-Fri only."),
+    }

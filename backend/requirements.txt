@@ -4,3 +4,6 @@ alembic>=1.13
 sqlalchemy>=2.0
 # Windows has no system tz database; zoneinfo needs tzdata there.
 tzdata>=2024.1; sys_platform == "win32"
+# Trading calendar (XSHG sessions). Heavy (pandas); the code falls
+# back to a builtin holiday table generated from it when absent.
+exchange-calendars>=4.13,<5

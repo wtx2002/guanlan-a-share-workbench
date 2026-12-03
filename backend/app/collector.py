@@ -17,6 +17,7 @@ from . import config, database
 from .services import events as event_bus
 from .services.anomaly import detect
 from .services import snapshot as snap
+from .services import trading_calendar
 from .services import alerts as price_alerts
 from .sources import news as news_src
 from .sources import sina
@@ -27,7 +28,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 
 def in_trading_window(dt):
-    if dt.weekday() >= 5:
+    if not trading_calendar.is_trading_day(dt):
         return False
     secs = dt.hour * 3600 + dt.minute * 60 + dt.second
     return (9 * 3600 + 30 * 60 <= secs <= 11 * 3600 + 30 * 60
@@ -43,7 +44,7 @@ def in_collect_window(dt):
     at 11:29:35). The grace lets one post-close round capture the
     final 11:30/15:00 ticks, then collection pauses as before.
     """
-    if dt.weekday() >= 5:
+    if not trading_calendar.is_trading_day(dt):
         return False
     secs = dt.hour * 3600 + dt.minute * 60 + dt.second
     return (9 * 3600 + 30 * 60 <= secs <= 11 * 3600 + 32 * 60

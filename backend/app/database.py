@@ -391,23 +391,31 @@ def anomaly_stats(date="", kind=""):
 
 
 def save_picks_snapshot(date, board, items, score_version="unknown",
-                        snapshot_id="unknown", research_as_of="unknown"):
+                        snapshot_id="unknown", research_as_of="unknown",
+                        config_version="unknown",
+                        evidence_hash="unknown"):
     """Store one board for a date, stamped with the scoring version /
     market snapshot / research as-of that produced it ('unknown' when
     the payload did not carry them; never guessed)."""
     with _lock:
         _db().execute(
             "INSERT INTO picks_snapshots(date,board,payload,created_at,"
-            "score_version,snapshot_id,research_as_of)"
-            " VALUES(?,?,?,?,?,?,?) ON CONFLICT(date,board) DO UPDATE SET"
+            "score_version,snapshot_id,research_as_of,config_version,"
+            "evidence_hash)"
+            " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(date,board) "
+            "DO UPDATE SET"
             " payload=excluded.payload, created_at=excluded.created_at,"
             " score_version=excluded.score_version,"
             " snapshot_id=excluded.snapshot_id,"
-            " research_as_of=excluded.research_as_of",
+            " research_as_of=excluded.research_as_of,"
+            " config_version=excluded.config_version,"
+            " evidence_hash=excluded.evidence_hash",
             (date, board, json.dumps(items, ensure_ascii=False),
              int(time.time()), str(score_version or "unknown"),
              str(snapshot_id or "unknown"),
-             str(research_as_of or "unknown")))
+             str(research_as_of or "unknown"),
+             str(config_version or "unknown"),
+             str(evidence_hash or "unknown")))
         _db().commit()
 
 
@@ -432,11 +440,16 @@ def _picks_snapshot_row(r):
             "items": json.loads(r[2] or "[]"), "created_at": r[3],
             "score_version": r[4] or "unknown",
             "snapshot_id": r[5] or "unknown",
-            "research_as_of": r[6] or "unknown"}
+            "research_as_of": r[6] or "unknown",
+            "config_version": (r[7] if len(r) > 7 else None)
+            or "unknown",
+            "evidence_hash": (r[8] if len(r) > 8 else None)
+            or "unknown"}
 
 
 _PICKS_COLS = ("date,board,payload,created_at,score_version,"
-               "snapshot_id,research_as_of")
+               "snapshot_id,research_as_of,config_version,"
+               "evidence_hash")
 
 
 def get_picks_snapshot_meta(date, board):
@@ -974,7 +987,8 @@ def table_counts():
     """Row counts for selftest; missing tables report -1."""
     names = ("minute_aggregates", "anomaly_events", "news_events",
              "source_health", "notes", "symbol_cache", "watchlist",
-             "price_alerts", "picks_snapshots", "research_hypotheses")
+             "price_alerts", "picks_snapshots", "research_hypotheses",
+             "evidence_archive")
     out = {}
     with _lock:
         for name in names:
@@ -1181,3 +1195,60 @@ def kb_rebuild_index():
         _db().commit()
     save_state("kb_index_version", index_version)
     return {"index_version": index_version, "chunks": len(rows)}
+
+
+# ---- research evidence archive (provenance per report/board) ----
+
+def save_evidence_archive(kind, symbol, research_as_of, snapshot_id,
+                          score_version, config_version, evidence_hash,
+                          payload):
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO evidence_archive(kind,symbol,research_as_of,"
+            "snapshot_id,score_version,config_version,evidence_hash,"
+            "payload,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (kind, symbol, research_as_of, snapshot_id, score_version,
+             config_version, evidence_hash,
+             json.dumps(payload, ensure_ascii=False, default=str),
+             int(time.time())))
+        _db().commit()
+        return cur.lastrowid
+
+
+def _archive_row(r, with_payload=True):
+    out = {"archive_id": r[0], "kind": r[1], "symbol": r[2],
+           "research_as_of": r[3], "snapshot_id": r[4],
+           "score_version": r[5], "config_version": r[6],
+           "evidence_hash": r[7], "created_at": r[9]}
+    if with_payload:
+        out["payload"] = json.loads(r[8] or "null")
+    return out
+
+
+_ARCHIVE_COLS = ("id,kind,symbol,research_as_of,snapshot_id,"
+                 "score_version,config_version,evidence_hash,payload,"
+                 "created_at")
+
+
+def get_evidence_archive(archive_id):
+    with _lock:
+        row = _db().execute(
+            f"SELECT {_ARCHIVE_COLS} FROM evidence_archive WHERE id=?",
+            (archive_id,)).fetchone()
+    return _archive_row(row) if row else None
+
+
+def list_evidence_archive(symbol="", kind="", limit=50):
+    sql = f"SELECT {_ARCHIVE_COLS} FROM evidence_archive WHERE 1=1"
+    args = []
+    if symbol:
+        sql += " AND symbol=?"
+        args.append(symbol)
+    if kind:
+        sql += " AND kind=?"
+        args.append(kind)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(max(1, min(int(limit), 200)))
+    with _lock:
+        rows = _db().execute(sql, args).fetchall()
+    return [_archive_row(r, with_payload=False) for r in rows]

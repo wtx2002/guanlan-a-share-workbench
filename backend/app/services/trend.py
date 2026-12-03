@@ -610,30 +610,56 @@ def fetch_trend_context(quote, moment=None, sector=None,
         moment's date) -> Sina 15-min bars (~8 sessions, covers
         recent replays). Each leg fails independently into the
         next. Returns (points, source, interval_minutes)."""
+        attempts = []
+
+        def attempt(source, granularity, status, reason=None):
+            attempts.append({"segment": "intraday", "source": source,
+                             "granularity": granularity,
+                             "status": status,
+                             "fallback_reason": reason})
+
         if intraday_fetcher is not None:
             got = intraday_fetcher(code, moment)
             if isinstance(got, tuple):
-                return got
-            return got, "provided", None
+                attempt(got[1] or "provided", got[2], "used")
+                return (*got, attempts)
+            attempt("provided", None, "used")
+            return got, "provided", None, attempts
         from .. import database
         points = database.intraday_stock_series(code, moment)
         if points:
-            return points, "persisted_snapshot", None
+            attempt("persisted_snapshot", "snapshot", "used")
+            return points, "persisted_snapshot", None, attempts
+        attempt("persisted_snapshot", "snapshot", "empty",
+                "落库快照无该股分时点")
         if not symbol:
-            return [], None, None
+            return [], None, None, attempts
+        ths_error = None
         try:
             ths = _cached_ths(symbol, ths_fetcher or fetch_ths_time)
-        except Exception:
+        except Exception as e:
             logger.warning("ths intraday failed, trying sina",
                            exc_info=True)
-            ths = []
+            ths, ths_error = [], f"{type(e).__name__}: {e}"
         today = moment.date().isoformat()
         if ths and any(str(p.get("time") or "")[:10] == today
                        for p in ths):
-            return ths, "ths_time", 1
+            attempt("ths_time", "1min", "used")
+            return ths, "ths_time", 1, attempts
+        attempt("ths_time", "1min",
+                "error" if ths_error else "skipped",
+                ths_error or "同花顺仅最新交易日，与研究时点日期不一致")
         fetcher_m = minute_fetcher or fetch_sina_minute_bars
-        bars = _cached_minute(symbol, fetcher_m)
-        return bars, "sina_15min" if bars else None, 15
+        try:
+            bars = _cached_minute(symbol, fetcher_m)
+        except Exception as e:
+            attempt("sina_15min", "15min", "error",
+                    f"{type(e).__name__}: {e}")
+            return [], None, None, attempts
+        attempt("sina_15min", "15min",
+                "used" if bars else "empty",
+                None if bars else "新浪15分钟bar无数据")
+        return bars, "sina_15min" if bars else None, 15, attempts
 
     def baseline():
         if baseline_amount is not None:
@@ -668,11 +694,35 @@ def fetch_trend_context(quote, moment=None, sector=None,
     if index_quote:
         sources["index_quote"] = index_quote.get("source") \
             or "provided"
-    intra = results.get("intraday") or ([], None, None)
+    intra = results.get("intraday") or ([], None, None, [])
     if not isinstance(intra, tuple):
-        intra = (intra, None, None)
+        intra = (intra, None, None, [])
     if intra[1]:
         sources["intraday"] = intra[1]
+    # Unified per-segment source records: which provider, what
+    # granularity, and why a fallback was used (daily_stock_analysis
+    # style source management, surfaced in API + page).
+    source_records = []
+    if sources.get("daily"):
+        source_records.append({
+            "segment": "daily", "source": sources["daily"],
+            "granularity": "1d", "status": "used",
+            "fallback_reason": (
+                "腾讯未复权腿失败，新浪未复权日K补raw腿"
+                if "sina_raw" in str(sources["daily"]) else
+                "腾讯K线失败，切新浪日K"
+                if sources["daily"] == "sina" else None)})
+    if sources.get("index_daily"):
+        source_records.append({
+            "segment": "index_daily",
+            "source": sources["index_daily"], "granularity": "1d",
+            "status": "used", "fallback_reason": None})
+    if sources.get("sector"):
+        source_records.append({
+            "segment": "sector", "source": sources["sector"],
+            "granularity": "snapshot", "status": "used",
+            "fallback_reason": None})
+    source_records.extend(intra[3] if len(intra) > 3 else [])
     ctx = compute_trend_context(
         quote, daily_bars=daily_bars,
         intraday_points=intra[0],
@@ -682,6 +732,7 @@ def fetch_trend_context(quote, moment=None, sector=None,
         index_bars=index_bars,
         baseline_amount=results.get("baseline"),
         moment=moment, sources=sources)
+    ctx["source_records"] = source_records
     if errors:
         ctx["errors"] = errors
         for name in errors:

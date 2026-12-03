@@ -260,7 +260,12 @@ export interface AnalysisCard {
       items?: FinancialCheckItem[]; checks?: FinancialCheckItem[];
       summary?: Record<string, number | null> | null };
     news: (NewsItem & { label: string })[];
-    capital: { status: string; institution_net_yi?: number } };
+    capital: { status: string; institution_net_yi?: number };
+    trend?: { label?: string; source_records?: {
+      segment: string; source: string; granularity?: string;
+      status: string; fallback_reason?: string | null }[] } };
+  archive?: { archive_id: number; evidence_hash: string;
+    score_version: string; config_version: string };
 }
 export interface ResearchReport {
   engine: string; engine_note: string; score: number; verdict: string;
@@ -269,6 +274,8 @@ export interface ResearchReport {
   sections: { title: string; body: string }[];
   evidence: { id: string; kind: string; text: string }[];
   disclaimer: string;
+  archive?: { archive_id: number; evidence_hash: string;
+    score_version: string; config_version: string };
 }
 export const api4 = {
   anomalyDays: () =>

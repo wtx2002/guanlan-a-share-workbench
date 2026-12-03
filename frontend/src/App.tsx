@@ -380,6 +380,15 @@ export default function App() {
                     {card.knowledge.related.map((k) => (
                       <div className="muted" key={k.id}>
                         📚 {k.title}：{k.core}</div>))}
+                    {card.sections.trend?.source_records?.length ? (
+                      <div className="muted">行情来源：
+                        {card.sections.trend.source_records.map((r) =>
+                          `${r.segment}=${r.source}` +
+                          `${r.granularity ? `(${r.granularity})` : ""}` +
+                          `${r.status !== "used" ? `[${r.status}]` : ""}` +
+                          `${r.fallback_reason ? `：${r.fallback_reason}` : ""}`
+                        ).join("；")}
+                      </div>) : null}
                     {card.plain_summary && (
                       <div><b>大白话总结</b>：{card.plain_summary}</div>)}
                   </div>)}

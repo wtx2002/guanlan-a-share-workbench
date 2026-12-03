@@ -36,9 +36,13 @@ def exchange_of(symbol):
 
 
 def trading_phase(dt):
-    """pre_open/morning/lunch/afternoon/closed/weekend (Asia/Shanghai)."""
+    """pre_open/morning/lunch/afternoon/closed/weekend/holiday
+    (Asia/Shanghai; holiday = weekday XSHG non-session)."""
     if dt.weekday() >= 5:
         return "weekend"
+    from . import trading_calendar
+    if not trading_calendar.is_trading_day(dt):
+        return "holiday"
     secs = dt.hour * 3600 + dt.minute * 60 + dt.second
     if secs < 9 * 3600 + 30 * 60:
         return "pre_open"

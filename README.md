@@ -306,3 +306,29 @@ $env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必
   榜单，漏存日占位标 gap、绝不顺移。数据不足标
   `insufficient_data`；基准未提供时用指数日线（注明来源），
   提供时按调用方口径。
+- 交易日历：统一用 exchange_calendars 的 XSHG（上交所）日历判断
+  交易日，覆盖盘中调度、快照 trading_phase（新增 holiday）、
+  历史回放与榜单 1/5/20 日收益目标日；验收样本 2026-09-30 后
+  首个交易日为 2026-10-08（国庆休市），不再误算 10-01。
+  依赖 `exchange-calendars>=4.13,<5`（含 pandas，较重）；包未装
+  时回退内置节假日表（由 exchange_calendars 4.13.4 XSHG 生成，
+  覆盖 2024-2026，即该日历边界；超界日期只按周一至周五并明示）。
+  深交所无 XSHE 日历、北交所 XBSE 日历与统一休市安排不一致
+  （把 2026-10-01 标为交易日），沪深北休市安排一致，故 XSHG
+  统一 governing 三市。
+- 行情来源记录：走势对照每段行情输出 `source_records`
+  （segment/source/granularity/status/fallback_reason），
+  个股卡页面可见每段来自哪家、什么粒度、为何切备用源
+  （如落库快照为空、同花顺日期不一致、腾讯未复权腿失败
+  新浪补 raw 腿）。
+- 研究证据留档：研报生成自动写入 `evidence_archive`
+  （策略/评分版本、配置版本 `guanlan-config-v1-20261203`、
+  行情快照 ID、研究时点、证据 sha256 哈希与完整证据载荷），
+  榜单快照同步记录 config_version/evidence_hash；
+  `GET /api/v1/research/archive` 查索引、
+  `GET /api/v1/research/archive/{id}` 重开旧研报并回
+  `hash_verified` 核对当时证据未被改动。
+- 候选未接（依赖重/待验证）：Microsoft Qlib（滚动验证评分
+  有效性，方法可借、框架不引入）、AKShare（历史/复权补缺，
+  须先测除权日/停牌/北交所样本且注意上游同源封装不算
+  独立来源）、Docling（PDF 章节/表格/页码入库，依赖重）。

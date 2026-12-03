@@ -477,6 +477,26 @@ def research_report(symbol: str, as_of: str = Query(default=None)):
     report["quote_time"] = card.get("quote_time")
     report["insufficient_data"] = False
     report["data_status"] = "ok"
+    # Evidence archive: reopening this report later must show the
+    # quotes/rules/evidence it was generated from (hash-verifiable).
+    try:
+        from ..services import evidence_archive
+        from ..services.ai_analysis import SCORING_VERSION
+        report["archive"] = evidence_archive.archive(
+            "research_report",
+            {"report": {k: report.get(k) for k in
+                        ("engine", "score", "verdict", "sections",
+                         "evidence", "risks", "plain_summary")},
+             "card_evidence": card.get("evidence") or [],
+             "trend": (card.get("sections") or {}).get("trend") or {},
+             "quote_time": card.get("quote_time")},
+            symbol=card.get("symbol") or symbol,
+            research_as_of=card.get("research_as_of"),
+            snapshot_id=card.get("snapshot_id"),
+            score_version=SCORING_VERSION)
+    except Exception:
+        logger.warning("evidence archive failed", exc_info=True)
+        report["archive"] = None
     if card.get("as_of_note"):
         report["as_of_note"] = card["as_of_note"]
     return report
