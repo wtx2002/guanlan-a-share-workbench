@@ -188,6 +188,55 @@ def test_merge_raw_adjusted_missing_date():
     assert merged[0]["raw_open"] == 10.0 and merged[0]["open"] == 5.0
 
 
+def _tencent_qfq_payload(n=60):
+    rows = [[f"2026-09-{i % 28 + 1:02d}", "5.0", "5.0", "5.0", "5.0",
+             "1000"] for i in range(n)]
+    # Unique ascending dates so the raw merge is by real date keys.
+    rows = [[f"2026-{9 + i // 28:02d}-{i % 28 + 1:02d}", "5.0", "5.0",
+             "5.0", "5.0", "1000"] for i in range(n)]
+    return json.dumps({"data": {"sh600601": {"qfqday": rows}}}), rows
+
+
+def test_fetch_daily_raw_leg_backfilled_from_sina(monkeypatch):
+    """Tencent qfq ok but raw leg 501s: Sina unadjusted daily K must
+    backfill raw_* by date instead of leaving qfq-only bars (which
+    made trend report insufficient_basis_mismatch live)."""
+    qfq_text, rows = _tencent_qfq_payload()
+    sina_rows = [{"day": r[0], "open": "10.0", "close": "10.0",
+                  "high": "10.0", "low": "10.0", "volume": "2000"}
+                 for r in rows]
+
+    def fake_fetch(url, timeout=15):
+        if "fqkline" in url and url.endswith(",qfq"):
+            return qfq_text
+        if "fqkline" in url:
+            raise OSError("HTTP Error 501: Not Implemented")
+        assert "CN_MarketData.getKLineData" in url
+        return json.dumps(sina_rows)
+
+    monkeypatch.setattr(bt, "_fetch", fake_fetch)
+    sym, bars, source = bt.fetch_daily("sh600601", 60)
+    assert sym == "sh600601"
+    assert source == "tencent_qfq+sina_raw"
+    assert len(bars) == 60
+    assert all(b["raw_close"] == 10.0 and b["close"] == 5.0
+               and b["raw_source"] == "sina" for b in bars)
+
+
+def test_fetch_daily_qfq_only_when_sina_also_fails(monkeypatch):
+    qfq_text, _ = _tencent_qfq_payload()
+
+    def fake_fetch(url, timeout=15):
+        if "fqkline" in url and url.endswith(",qfq"):
+            return qfq_text
+        raise OSError("HTTP Error 501: Not Implemented")
+
+    monkeypatch.setattr(bt, "_fetch", fake_fetch)
+    _, bars, source = bt.fetch_daily("sh600601", 60)
+    assert source == "tencent_qfq_only"
+    assert all("raw_close" not in b for b in bars)
+
+
 # ---- 4) KB import / versioned index / citations ----
 
 def test_kb_import_md_citations_and_versions(tmp_path):

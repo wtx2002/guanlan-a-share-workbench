@@ -93,10 +93,12 @@ def parse_tencent(text, symbol, adjusted=True):
     return bars
 
 
-def merge_raw_adjusted(adjusted_bars, raw_bars):
+def merge_raw_adjusted(adjusted_bars, raw_bars, raw_source=None):
     """Qfq bars for indicators + raw_* execution prices by date.
     Dates missing from the raw series keep no raw_* fields, so the
-    engine records them unfilled instead of matching on qfq."""
+    engine records them unfilled instead of matching on qfq.
+    raw_source names where the unadjusted leg came from (tencent /
+    sina) so the price basis stays traceable per bar."""
     raw_by_date = {b["date"]: b for b in raw_bars or []}
     out = []
     for bar in adjusted_bars or []:
@@ -105,6 +107,8 @@ def merge_raw_adjusted(adjusted_bars, raw_bars):
         if raw:
             merged.update(raw_open=raw["open"], raw_close=raw["close"],
                           raw_high=raw["high"], raw_low=raw["low"])
+            if raw_source:
+                merged["raw_source"] = raw_source
         out.append(merged)
     return out
 
@@ -123,10 +127,20 @@ def parse_sina(text):
     return bars
 
 
+def _fetch_sina_daily(sym, count):
+    text = _fetch("https://money.finance.sina.com.cn/quotes_service/api/"
+                  "json_v2.php/CN_MarketData.getKLineData"
+                  f"?symbol={sym}&scale=240&ma=no&datalen={count}")
+    return parse_sina(text)
+
+
 def fetch_daily(symbol, count=320):
     """Raw (unadjusted) series is fetched first-class for execution;
-    qfq only drives indicators. If the raw leg fails, bars stay
-    adjusted-only and the engine will not fill on them."""
+    qfq only drives indicators. If the Tencent raw leg fails (this
+    environment sees intermittent HTTP 501 from that endpoint), the
+    raw leg is backfilled from Sina unadjusted daily K merged by
+    date; only when Sina also fails do bars stay adjusted-only
+    (tencent_qfq_only, stated in the source) and never fill."""
     sym = normalize_symbol(symbol)
     try:
         qfq_text = _fetch(
@@ -134,25 +148,37 @@ def fetch_daily(symbol, count=320):
             f"?param={sym},day,,,{count},qfq")
         adjusted = parse_tencent(qfq_text, sym, adjusted=True)
         if len(adjusted) >= 60:
+            raw, raw_source = [], None
             try:
                 raw_text = _fetch(
                     "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
                     f"?param={sym},day,,,{count},")
                 raw = parse_tencent(raw_text, sym, adjusted=False)
+                raw_source = "tencent" if raw else None
             except Exception:
-                logger.warning("tencent raw kline failed; bars stay "
-                               "adjusted-only and will not fill",
+                logger.warning("tencent raw kline failed; backfilling "
+                               "raw leg from sina unadjusted daily K",
                                exc_info=True)
-                raw = []
-            bars = merge_raw_adjusted(adjusted, raw)
-            source = "tencent_raw+qfq" if raw else "tencent_qfq_only"
+            if not raw:
+                try:
+                    raw = _fetch_sina_daily(sym, count)
+                    raw_source = "sina" if raw else None
+                except Exception:
+                    logger.warning("sina raw backfill also failed; bars "
+                                   "stay adjusted-only and will not fill",
+                                   exc_info=True)
+                    raw = []
+            bars = merge_raw_adjusted(adjusted, raw, raw_source)
+            if raw_source == "tencent":
+                source = "tencent_raw+qfq"
+            elif raw_source == "sina":
+                source = "tencent_qfq+sina_raw"
+            else:
+                source = "tencent_qfq_only"
             return sym, bars, source
     except Exception:
         logger.warning("tencent kline failed, falling back to sina", exc_info=True)
-    text = _fetch("https://money.finance.sina.com.cn/quotes_service/api/"
-                  "json_v2.php/CN_MarketData.getKLineData"
-                  f"?symbol={sym}&scale=240&ma=no&datalen={count}")
-    return sym, parse_sina(text), "sina"
+    return sym, _fetch_sina_daily(sym, count), "sina"
 
 
 def _ma(values, i, n):
