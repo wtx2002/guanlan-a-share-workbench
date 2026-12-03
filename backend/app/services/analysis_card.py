@@ -57,6 +57,9 @@ _METRIC_ALIASES = {
     "range_position_20d": ("近20日区间位置", "20日区间位置",
                            "区间位置"),
     "volume_ratio": ("同时间量比", "量比"),
+    "intraday_high": ("日内最高价", "盘中高点", "日内高点"),
+    "intraday_low": ("日内最低价", "盘中低点", "日内低点"),
+    "intraday_fade": ("冲高回落幅度", "距日高回落"),
     "relative_sector": ("相对板块强弱", "相对板块"),
     "relative_index_20d": ("近20日相对大盘强弱", "20日相对大盘"),
     "relative_index": ("相对大盘强弱", "相对大盘", "相对指数强弱"),
@@ -121,10 +124,11 @@ _RATE_METRICS = frozenset(
      "turnover_rate", "share", "position", "short_move",
      "return_5d", "return_20d", "range_position_20d",
      "relative_sector", "relative_index", "relative_index_20d",
-     "sector_pct_change", "index_pct_change"))
+     "sector_pct_change", "index_pct_change", "intraday_fade"))
 _PRICE_METRICS = frozenset(
     ("price", "close_price", "open_price", "high_price", "low_price",
-     "target_price", "stop_loss_price", "eps", "book_value_per_share"))
+     "target_price", "stop_loss_price", "eps", "book_value_per_share",
+     "intraday_high", "intraday_low"))
 _DIRECTION_WORDS = (
     ("flat", ("持平", "无变化", "不变")),
     ("up", ("净买入", "净流入", "上涨", "增长", "增加", "上升",

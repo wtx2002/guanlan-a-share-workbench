@@ -17,8 +17,10 @@ labelled missing with a reason — never fabricated.
 
 Research aid only: not investment advice, never auto-trades.
 """
+import json
 import logging
 import threading
+import urllib.request
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
@@ -129,7 +131,9 @@ def _fact(metric, value, unit="%", direction=None):
 def compute_trend_context(quote, daily_bars=None, intraday_points=None,
                           sector=None, index_quote=None,
                           index_bars=None, baseline_amount=None,
-                          moment=None, sources=None):
+                          moment=None, sources=None,
+                          intraday_source=None,
+                          intraday_interval_minutes=None):
     """Pure trend computation over already-fetched inputs.
 
     quote: today's row (price/pct/amount/open/high/low/prev_close).
@@ -234,23 +238,60 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
     if rel_index is None and rel_index_20 is None:
         missing.append("基准指数不可得")
 
-    # Intraday segment: points at/before the moment on its date.
+    # Intraday segment: points/bars at/before the moment on its
+    # date. Minute bars carry OHLC+volume (Sina 15-min fallback);
+    # persisted snapshot points carry price+amount only. A bar
+    # stamped after the moment (its interval ends later) never
+    # enters a replay.
     points = []
     for p in intraday_points or []:
-        stamp = str(p.get("time") or p.get("as_of") or "")
+        stamp = str(p.get("time") or p.get("as_of")
+                    or p.get("day") or "")
         if stamp[:10] != today:
             continue
         if stamp[11:19] and stamp[11:19] > moment.strftime("%H:%M:%S"):
             continue
-        if _f(p.get("price")):
-            points.append({"time": stamp,
-                           "price": _f(p.get("price")),
+        price_p = _f(p.get("price")) or _f(p.get("close"))
+        if price_p:
+            points.append({"time": stamp, "price": price_p,
+                           "open": _f(p.get("open")),
+                           "high": _f(p.get("high")),
+                           "low": _f(p.get("low")),
+                           "close": _f(p.get("close")),
+                           "volume": _f(p.get("volume")),
                            "amount": _f(p.get("amount"))})
     points.sort(key=lambda p: p["time"])
-    intraday = {"points": points, "count": len(points),
-                "first_price": points[0]["price"] if points else None,
-                "last_price": points[-1]["price"] if points else None,
-                "status": "ok" if points else "missing"}
+    intra_high = max((p["high"] or p["price"] for p in points),
+                     default=None)
+    intra_low = min((p["low"] or p["price"] for p in points),
+                    default=None)
+    intra_last = points[-1]["price"] if points else None
+    prev_close = _f(quote.get("prev_close"))
+    high_pct = round((intra_high / prev_close - 1) * 100, 2) \
+        if intra_high and prev_close else None
+    last_pct = round((intra_last / prev_close - 1) * 100, 2) \
+        if intra_last and prev_close else pct
+    distance_to_high = round((1 - intra_last / intra_high) * 100, 2) \
+        if intra_high and intra_last else None
+    fade_pp = round(high_pct - last_pct, 2) \
+        if high_pct is not None and last_pct is not None else None
+    intraday = {
+        "points": points, "count": len(points),
+        "first_price": points[0]["price"] if points else None,
+        "last_price": intra_last,
+        "high": intra_high, "low": intra_low,
+        "high_pct": high_pct,
+        "near_high": bool(intra_high and intra_last
+                          and intra_last >= intra_high * 0.99),
+        "distance_to_high_pct": distance_to_high,
+        "fade_pp": fade_pp,
+        # Same shape rule as capital signals: >=3pp off the
+        # intraday high is a spike-and-fade （冲高回落）.
+        "spike_fade": bool(fade_pp is not None and fade_pp >= 3),
+        "source": intraday_source
+        or (sources or {}).get("intraday"),
+        "interval_minutes": intraday_interval_minutes,
+        "status": "ok" if points else "missing"}
     if not points:
         missing.append("今日分时不可得")
 
@@ -332,6 +373,11 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         _fact("index_pct_change", index_pct),
         _fact("high_price", high20, unit="元", direction=None),
         _fact("low_price", low20, unit="元", direction=None),
+        _fact("intraday_high", intra_high, unit="元",
+              direction=None),
+        _fact("intraday_low", intra_low, unit="元",
+              direction=None),
+        _fact("intraday_fade", fade_pp, direction=None),
     ) if f]
 
     def pct_text(v):
@@ -353,6 +399,12 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         f"相对板块强弱{pct_text(rel_sector)}"
         f"{f'（{sector_name}）' if sector_name else ''}，"
         f"相对大盘强弱{pct_text(rel_index)}。"
+        + (f"日内分时（{intraday['source'] or '来源未标注'}"
+           f"{f'，{intraday_interval_minutes}分钟bar' if intraday_interval_minutes else ''}，"
+           f"{len(points)}个点）：高{intra_high}、低{intra_low}，"
+           f"{'贴近日高' if intraday['near_high'] else f'距日高{distance_to_high}%'}"
+           f"{'，冲高回落' if intraday['spike_fade'] else ''}。"
+           if points else "日内分时无数据。")
         if segment else
         f"走势对照：{label}；日K数据不足，近5日/20日涨跌与区间位置"
         "无数据，不编造。")
@@ -403,10 +455,67 @@ def _cached_daily(symbol, fetcher, count=80):
         _cache[key] = (time.time(), result)
     return result
 
+def parse_sina_minute_bars(text):
+    """Sina CN_MarketData minute bars -> intraday points.
+
+    Rows: {day: "YYYY-MM-DD HH:MM:SS", open/high/low/close/volume}
+    stamped at the bar's end (first 15-min bar 09:45, last 15:00).
+    Unadjusted prices. Empty/garbage payload -> []."""
+    try:
+        rows = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    points = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        close = _f(r.get("close"))
+        stamp = str(r.get("day") or "")
+        if not close or len(stamp) < 16:
+            continue
+        points.append({"time": stamp, "price": close,
+                       "open": _f(r.get("open")),
+                       "high": _f(r.get("high")),
+                       "low": _f(r.get("low")),
+                       "close": close,
+                       "volume": _f(r.get("volume"))})
+    points.sort(key=lambda x: x["time"])
+    return points
+
+
+def fetch_sina_minute_bars(symbol, scale=15, datalen=128):
+    """Public Sina minute K (no iFind connector involved).
+
+    scale=15 verified live (scale=5 works, scale=1 returns empty);
+    datalen=128 covers ~8 sessions of 15-min bars so a recent
+    replay date is usually included. Caller cuts at the moment."""
+    url = ("https://money.finance.sina.com.cn/quotes_service/api/"
+           "json_v2.php/CN_MarketData.getKLineData"
+           f"?symbol={symbol}&scale={scale}&ma=no&datalen={datalen}")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://finance.sina.com.cn"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        text = resp.read().decode("utf-8", "replace")
+    return parse_sina_minute_bars(text)
+
+
+def _cached_minute(symbol, fetcher, scale=15, datalen=128):
+    key = ("minute", symbol, scale, datalen)
+    with _lock:
+        hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    result = fetcher(symbol, scale, datalen)
+    with _lock:
+        _cache[key] = (time.time(), result)
+    return result
+
 
 def fetch_trend_context(quote, moment=None, sector=None,
                         index_quote=None, daily_fetcher=None,
-                        intraday_fetcher=None, baseline_amount=None):
+                        intraday_fetcher=None, baseline_amount=None,
+                        minute_fetcher=None):
     """Gather daily/intraday/sector/index inputs, then compute.
 
     Every leg fails independently into labelled missing data; the
@@ -425,10 +534,23 @@ def fetch_trend_context(quote, moment=None, sector=None,
         return bars, source
 
     def intraday():
+        """Persisted snapshots first; Sina 15-min bars only when
+        no snapshot covers the segment. Returns
+        (points, source, interval_minutes)."""
         if intraday_fetcher is not None:
-            return intraday_fetcher(code, moment)
+            got = intraday_fetcher(code, moment)
+            if isinstance(got, tuple):
+                return got
+            return got, "provided", None
         from .. import database
-        return database.intraday_stock_series(code, moment)
+        points = database.intraday_stock_series(code, moment)
+        if points:
+            return points, "persisted_snapshot", None
+        if not symbol:
+            return [], None, None
+        fetcher_m = minute_fetcher or fetch_sina_minute_bars
+        bars = _cached_minute(symbol, fetcher_m)
+        return bars, "sina_15min" if bars else None, 15
 
     def baseline():
         if baseline_amount is not None:
@@ -463,9 +585,16 @@ def fetch_trend_context(quote, moment=None, sector=None,
     if index_quote:
         sources["index_quote"] = index_quote.get("source") \
             or "provided"
+    intra = results.get("intraday") or ([], None, None)
+    if not isinstance(intra, tuple):
+        intra = (intra, None, None)
+    if intra[1]:
+        sources["intraday"] = intra[1]
     ctx = compute_trend_context(
         quote, daily_bars=daily_bars,
-        intraday_points=results.get("intraday") or [],
+        intraday_points=intra[0],
+        intraday_source=intra[1],
+        intraday_interval_minutes=intra[2],
         sector=sector, index_quote=index_quote,
         index_bars=index_bars,
         baseline_amount=results.get("baseline"),

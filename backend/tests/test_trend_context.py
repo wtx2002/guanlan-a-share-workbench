@@ -207,3 +207,93 @@ def test_decline_then_down_day_is_not_rebound():
     card = card_svc.build_card(q_down, trend=ctx)
     assert "连续下跌后反弹" not in card["plain_summary"]
     assert any("延续下跌" in r for r in card["risks"])
+
+
+def test_sina_minute_bars_parse_and_cutoff():
+    text = ('[{"day":"2026-12-03 09:45:00","open":"15.0",'
+            '"high":"15.4","low":"14.9","close":"15.3",'
+            '"volume":"1000"},'
+            '{"day":"2026-12-03 13:30:00","open":"15.8",'
+            '"high":"15.98","low":"15.7","close":"15.9",'
+            '"volume":"2000"},'
+            '{"day":"2026-12-03 15:00:00","open":"15.9",'
+            '"high":"16.5","low":"15.5","close":"15.6",'
+            '"volume":"3000"}]')
+    bars = trend_svc.parse_sina_minute_bars(text)
+    assert len(bars) == 3 and bars[1]["high"] == 15.98
+    assert trend_svc.parse_sina_minute_bars("[]") == []
+    assert trend_svc.parse_sina_minute_bars("garbage") == []
+    q, daily = _breakout()
+    q = dict(q, price=15.9, prev_close=14.71, pct=8.09)
+    ctx = trend_svc.compute_trend_context(
+        q, daily_bars=daily, intraday_points=bars,
+        intraday_source="sina_15min", intraday_interval_minutes=15,
+        moment="2026-12-03 14:00:00")
+    # 15:00 bar is after the cutoff: high stays 15.98, not 16.5.
+    assert ctx["intraday"]["count"] == 2
+    assert ctx["intraday"]["high"] == 15.98
+    assert ctx["intraday"]["low"] == 14.9
+    assert ctx["intraday"]["source"] == "sina_15min"
+    assert ctx["intraday"]["interval_minutes"] == 15
+    assert ctx["intraday"]["near_high"] is True
+    assert "sina_15min" in ctx["text"]
+    assert "15分钟bar" in ctx["text"]
+
+
+def test_intraday_spike_fade_fields():
+    q, daily = _breakout()
+    q = dict(q, price=10.2, prev_close=10.0, pct=2.0)
+    points = [{"time": "2026-12-03 10:00:00", "price": 10.8,
+               "high": 10.9, "low": 10.1, "close": 10.8},
+              {"time": "2026-12-03 14:00:00", "price": 10.2,
+               "high": 10.3, "low": 10.15, "close": 10.2}]
+    ctx = trend_svc.compute_trend_context(
+        q, daily_bars=daily, intraday_points=points, moment=MOMENT)
+    intra = ctx["intraday"]
+    assert intra["high"] == 10.9 and intra["low"] == 10.1
+    assert intra["near_high"] is False
+    assert intra["fade_pp"] == 7.0
+    assert intra["spike_fade"] is True
+    assert "冲高回落" in ctx["text"]
+
+
+def test_fetch_trend_falls_back_to_sina_minute(monkeypatch):
+    from app import database
+    monkeypatch.setattr(database, "intraday_stock_series",
+                        lambda code, moment: [])
+    monkeypatch.setattr(database, "same_time_amount_baseline",
+                        lambda moment: ({}, {}))
+    trend_svc._cache.clear()
+    q, daily = _breakout()
+    q = dict(q, symbol="sz002439", code="002439")
+    bars = [{"time": "2026-12-03 13:30:00", "price": 15.9,
+             "open": 15.8, "high": 15.98, "low": 15.7,
+             "close": 15.9, "volume": 2000}]
+    ctx = trend_svc.fetch_trend_context(
+        q, moment=MOMENT,
+        daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        minute_fetcher=lambda sym, scale, datalen: bars)
+    assert ctx["intraday"]["source"] == "sina_15min"
+    assert ctx["intraday"]["high"] == 15.98
+    assert ctx["sources"]["intraday"] == "sina_15min"
+
+
+def test_fetch_trend_prefers_persisted_snapshot(monkeypatch):
+    from app import database
+    monkeypatch.setattr(
+        database, "intraday_stock_series",
+        lambda code, moment: [{"time": "2026-12-03 10:00:00",
+                               "price": 10.2, "amount": 1e8}])
+    monkeypatch.setattr(database, "same_time_amount_baseline",
+                        lambda moment: ({}, {}))
+    q, daily = _breakout()
+
+    def _boom(sym, scale, datalen):
+        raise AssertionError("minute fetch must not run")
+
+    ctx = trend_svc.fetch_trend_context(
+        q, moment=MOMENT,
+        daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        minute_fetcher=_boom)
+    assert ctx["intraday"]["source"] == "persisted_snapshot"
+    assert ctx["intraday"]["count"] == 1
