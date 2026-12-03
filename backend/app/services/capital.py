@@ -210,7 +210,8 @@ def _sector_pct_for(stock, sectors):
     return None, "", "缺板块涨幅，未计算相对强弱"
 
 
-def volume_signals(stocks, top=15, baseline=None, sectors=None):
+def volume_signals(stocks, top=15, baseline=None, sectors=None,
+                   include_rejected=False):
     """量价推断三榜 from one full-market snapshot (not account data).
 
     baseline: optional {code: same-time-of-day average amount}. When
@@ -223,7 +224,7 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None):
     (stock pct - sector pct, percentage points). Every row carries
     checkable fields: volume_ratio, near_high, distance_to_high_pct,
     high_pct, fade_pp (high_pct - pct), relative_strength."""
-    entry, dip, exit_ = [], [], []
+    entry, dip, exit_, rejected = [], [], [], []
     for s in stocks:
         name = str(s.get("name") or "")
         if "ST" in name.upper():
@@ -272,6 +273,11 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None):
         # ratio gate is dropped, never reclassified into another list.
         if 2 <= pct <= 7 and amt >= 2e8 and price >= high * 0.99:
             if expansion is False:
+                if include_rejected:
+                    rejected.append({**row, "signal": "主力进场（推断）",
+                                     "reason": f"涨{pct:.1f}%成交"
+                                               f"{amt/1e8:.0f}亿贴近日高"
+                                               f"（{vol_note}）"})
                 continue
             entry.append({**row, "signal": "主力进场（推断）",
                           "reason": f"涨{pct:.1f}%成交{amt/1e8:.0f}亿"
@@ -296,10 +302,13 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None):
             dip.append({**row, "signal": "低吸（推断）",
                         "reason": f"强势股回踩企稳，距日高"
                                   f"{distance_to_high:.1f}%（{vol_note}）"})
-    for rows in (entry, dip, exit_):
+    for rows in (entry, dip, exit_, rejected):
         rows.sort(key=lambda x: -x["amount_yi"])
-    return {"main_entry": entry[:top], "dip_buy": dip[:top],
-            "main_exit": exit_[:top]}
+    out = {"main_entry": entry[:top], "dip_buy": dip[:top],
+           "main_exit": exit_[:top]}
+    if include_rejected:
+        out["main_entry_rejected"] = rejected[:top]
+    return out
 
 
 def _latest_trade_date(fetch=fetch_report, today=None, max_back=7):

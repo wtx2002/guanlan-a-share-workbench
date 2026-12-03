@@ -90,8 +90,9 @@ WEIGHTS = {
         "main_entry": 5.0, "dip_buy": 3.0, "main_exit": -7.0,
         "baseline_ratio_min": cap.VOLUME_RATIO_MIN,
         "label": ("量价推断：主力进场+5 / 低吸+3 / 主力撤离-7；"
-                  "有同时间基线时进场/撤离需量比≥1.2倍，"
-                  "无基线为绝对成交额口径、不称真实放量"),
+                  "进场分须有历史同时间成交额基线且量比≥1.2倍，"
+                  "无基线或量比不足不加进场分并明示；"
+                  "撤离有基线时同样需量比≥1.2倍"),
     },
     "market": {
         "label": ("行情分沿用知识库规则：短线=动量+成交额+健康换手+贴近"
@@ -258,8 +259,21 @@ LONG_MISSING_EVIDENCE = [
 ]
 
 
-def _long_financial_evidence(stock):
+def _long_financial_evidence(stock, moment=None, historical=False):
     provided = stock.get("financial_evidence")
+    if isinstance(provided, dict) and provided.get("status") in (
+            "ok", "已核查"):
+        # Historical replay: financial evidence disclosed after the
+        # research moment (or with no verifiable disclosure date)
+        # exits the historical judgment instead of leaking in.
+        disclosed = parse_research_as_of(
+            provided.get("notice_date") or provided.get("available_at")
+            or provided.get("disclosed_at"))
+        if moment is not None and disclosed is not None \
+                and disclosed.date() > moment.date():
+            provided = None
+        elif historical and disclosed is None:
+            provided = None
     if isinstance(provided, dict) and provided.get("status") in (
             "ok", "已核查"):
         return ({"status": "ok", "state": "ok",
@@ -471,9 +485,14 @@ def news_scores(news_items, stocks, now=None, as_of=None,
     name_to_code = {str(s.get("name") or ""): str(s.get("code") or "")
                     for s in stocks if s.get("name") and s.get("code")}
     per_code = {}
-    # Shared evidence rules: dedupe syndication, link clarifications,
-    # strict as-of (future items never score at this moment).
-    items = ev.link_clarifications(ev.dedupe_news(news_items))
+    # Filter by research moment FIRST, then dedupe among the
+    # then-visible copies: deduping first could keep a copy first
+    # seen after as_of and drop the visible one, making the score
+    # depend on copy input order.
+    visible = [item for item in news_items or []
+               if (when := ev.effective_time(item)) is not None
+               and cutoff <= when <= now]
+    items = ev.link_clarifications(ev.dedupe_news(visible))
     for item in items:
         # Availability = max(published, first_seen): an item stamped
         # 14:30 but first seen 15:30 cannot score at 15:00.
@@ -581,20 +600,77 @@ def institution_score(code, capital_maps):
 def volume_score_map(stocks, baseline=None, sectors=None):
     """量价信号分 per code from the snapshot (inference, not accounts).
 
-    baseline/sectors pass through to capital.volume_signals: with a
-    same-time baseline, 进场/撤离 require volume ratio >= 1.2 (0.5x
-    never scores 进场); relative_strength vs sector rides along."""
+    baseline/sectors pass through to capital.volume_signals. The
+    board's 进场 points require a historical same-time baseline with
+    volume ratio >= 1.2: a 0.5x stock scores 0, and so does an
+    entry-shaped stock with no baseline at all (labelled missing,
+    never dressed up as real volume expansion)."""
     signals = cap.volume_signals(stocks, top=100000, baseline=baseline,
-                                 sectors=sectors)
+                                 sectors=sectors,
+                                 include_rejected=True)
     out = {}
     for kind, points in (("main_entry", WEIGHTS["volume"]["main_entry"]),
                          ("dip_buy", WEIGHTS["volume"]["dip_buy"]),
                          ("main_exit", WEIGHTS["volume"]["main_exit"])):
         for row in signals[kind]:
+            if kind == "main_entry" and not row.get(
+                    "is_volume_expansion"):
+                ratio = row.get("volume_ratio")
+                out[row["code"]] = {
+                    "score": 0.0, "missing": ratio is None,
+                    "evidence": [{
+                        "kind": "main_entry_unconfirmed",
+                        "signal": "进场形态未确认（不加分）",
+                        "reason": (
+                            f"同时间基线量比{ratio:.2f}倍"
+                            f"<{cap.VOLUME_RATIO_MIN}倍，不加进场分"
+                            if ratio is not None else
+                            "无历史同时间成交额基线，量比不可核，"
+                            "不加进场分"),
+                        "points": 0.0, "volume_ratio": ratio,
+                        "volume_ratio_threshold":
+                            row.get("volume_ratio_threshold"),
+                        "volume_basis": row.get("volume_basis"),
+                        "is_volume_expansion":
+                            row.get("is_volume_expansion"),
+                        "relative_strength":
+                            row.get("relative_strength"),
+                        "sector_pct": row.get("sector_pct"),
+                        "sector_name": row.get("sector_name"),
+                        "near_high": row.get("near_high"),
+                        "distance_to_high_pct":
+                            row.get("distance_to_high_pct"),
+                        "high_pct": row.get("high_pct"),
+                        "fade_pp": row.get("fade_pp")}]}
+                continue
             out[row["code"]] = {"score": points, "evidence": [{
                 "kind": kind, "signal": row["signal"],
                 "reason": row["reason"], "points": points,
                 "volume_ratio": row.get("volume_ratio"),
+                "volume_ratio_threshold":
+                    row.get("volume_ratio_threshold"),
+                "volume_basis": row.get("volume_basis"),
+                "is_volume_expansion": row.get("is_volume_expansion"),
+                "relative_strength": row.get("relative_strength"),
+                "sector_pct": row.get("sector_pct"),
+                "sector_name": row.get("sector_name"),
+                "near_high": row.get("near_high"),
+                "distance_to_high_pct":
+                    row.get("distance_to_high_pct"),
+                "high_pct": row.get("high_pct"),
+                "fade_pp": row.get("fade_pp")}]}
+    for row in signals.get("main_entry_rejected") or []:
+        if row["code"] in out:
+            continue
+        ratio = row.get("volume_ratio")
+        out[row["code"]] = {
+            "score": 0.0, "missing": False,
+            "evidence": [{
+                "kind": "main_entry_unconfirmed",
+                "signal": "进场形态未确认（不加分）",
+                "reason": (f"同时间基线量比{ratio:.2f}倍"
+                           f"<{cap.VOLUME_RATIO_MIN}倍，不加进场分"),
+                "points": 0.0, "volume_ratio": ratio,
                 "volume_ratio_threshold":
                     row.get("volume_ratio_threshold"),
                 "volume_basis": row.get("volume_basis"),
@@ -621,7 +697,8 @@ def _knowledge_refs(ids):
 
 
 def _pick(s, scored, knowledge_ids, fusion, board="short",
-          snapshot_id=None, research_as_of=None):
+          snapshot_id=None, research_as_of=None, moment=None,
+          historical=False):
     market_score, reasons, risks = scored
     code = str(s.get("code") or "")
     breakdown = {"market": {"score": market_score, "missing": False,
@@ -630,7 +707,9 @@ def _pick(s, scored, knowledge_ids, fusion, board="short",
     for part in ("news", "institution", "volume"):
         slot = fusion[part].get(code) or {"score": 0.0, "evidence": []}
         breakdown[part] = {"score": slot["score"],
-                           "missing": fusion["missing"][part],
+                           "missing": bool(
+                               fusion["missing"][part]
+                               or slot.get("missing")),
                            "evidence": slot["evidence"]}
         total += slot["score"]
     pick = {
@@ -648,16 +727,75 @@ def _pick(s, scored, knowledge_ids, fusion, board="short",
         "field_provenance": s.get("field_provenance") or {},
     }
     if board == "long":
-        financial_evidence, missing = _long_financial_evidence(s)
+        financial_evidence, missing = _long_financial_evidence(
+            s, moment=moment, historical=historical)
         pick["financial_evidence"] = financial_evidence
         pick["missing_evidence"] = missing
     return pick
 
 
+def capital_available_at(capital_maps, moment, historical=False):
+    """(ok, reason): institution/block data is post-close disclosure.
+
+    A record for trade_date T is only usable from T evening
+    (available_at/disclosed_at when supplied, else T 18:00), so a
+    12-01 replay never scores 12-03 institution records. In
+    historical mode a map with no verifiable trade_date exits the
+    historical scoring instead of being assumed visible."""
+    if not capital_maps:
+        return False, "institution_missing"
+    disclosed = parse_research_as_of(
+        capital_maps.get("available_at")
+        or capital_maps.get("disclosed_at"))
+    if disclosed is not None:
+        return (disclosed <= moment,
+                None if disclosed <= moment
+                else f"institution_disclosed_{disclosed.date()}"
+                     f"_after_as_of")
+    trade_date = parse_research_as_of(capital_maps.get("trade_date"))
+    if trade_date is None:
+        return (not historical,
+                None if not historical
+                else "institution_no_historical_version")
+    available = trade_date.replace(hour=18, minute=0, second=0)
+    if available <= moment:
+        return True, None
+    return False, (f"institution_trade_date_{trade_date.date()}"
+                   f"_disclosed_after_as_of")
+
+
+def _sectors_as_of(sectors, moment, historical=False,
+                   sectors_verified=False):
+    """Sector rows usable at the research moment. Rows timestamped
+    after the moment are dropped; in historical mode unverified
+    sector tables (no timestamp, not from the cutoff snapshot)
+    exit instead of leaking current sector strength into replay."""
+    if not sectors:
+        return {}, None
+    out, dropped = {}, 0
+    for key, row in (sectors or {}).items():
+        if not isinstance(row, dict):
+            continue
+        stamp = parse_research_as_of(
+            row.get("quote_time") or row.get("as_of")
+            or row.get("observed_at") or row.get("time"))
+        if stamp is not None and stamp > moment:
+            dropped += 1
+            continue
+        if historical and stamp is None and not sectors_verified:
+            dropped += 1
+            continue
+        out[key] = row
+    reason = ("sector_no_historical_version" if dropped and not out
+              else None)
+    return out, reason
+
+
 def build_picks(stocks, sectors=None, top=15, news_items=None,
                 capital_maps=None, source_status=None, now=None,
                 as_of=None, snapshot_id=None, baseline=None,
-                snapshot_source=None):
+                snapshot_source=None, historical=None,
+                sectors_verified=False):
     """Ranking over normalised rows (testable, no network).
 
     news_items / capital_maps are the fusion inputs; when a source is
@@ -668,7 +806,17 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
     available by max(published, first_seen) <= as_of, and both are
     echoed as research_as_of/snapshot_id (top level and per pick)."""
     moment = _research_moment(as_of, now)
+    if historical is None:
+        # An explicit as_of is a replay claim: unverifiable
+        # institution/sector/financial versions exit its scoring.
+        historical = as_of is not None
     research_as_of = moment.isoformat(timespec="seconds")
+    sectors, sector_gate_reason = _sectors_as_of(
+        sectors, moment, historical=historical,
+        sectors_verified=sectors_verified)
+    capital_ok, capital_gate_reason = capital_available_at(
+        capital_maps, moment, historical=historical) \
+        if capital_maps is not None else (False, None)
     valid = [s for s in stocks
              if _f(s, "price") > 0 and _f(s, "amount") > 0]
     # Stamp provenance on copies; rows already enriched keep theirs.
@@ -683,10 +831,10 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
         "volume": volume_score_map(valid, baseline=baseline,
                                    sectors=sectors),
         "missing": {"news": news_items is None,
-                    "institution": capital_maps is None,
+                    "institution": not capital_ok,
                     "volume": False},
     }
-    if capital_maps is not None:
+    if capital_maps is not None and capital_ok:
         codes = set(capital_maps.get("institution") or {}) \
             | set(capital_maps.get("connect") or {}) \
             | set(capital_maps.get("block") or {})
@@ -701,12 +849,14 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
         if scored and scored[0] > 0:
             short.append(_pick(s, scored, SHORT_KNOWLEDGE, fusion,
                                board="short", snapshot_id=snapshot_id,
-                               research_as_of=research_as_of))
+                               research_as_of=research_as_of,
+                               moment=moment, historical=historical))
         scored = long_score(s)
         if scored and scored[0] > 0:
             long_.append(_pick(s, scored, LONG_KNOWLEDGE, fusion,
                                board="long", snapshot_id=snapshot_id,
-                               research_as_of=research_as_of))
+                               research_as_of=research_as_of,
+                               moment=moment, historical=historical))
     short.sort(key=lambda x: -x["score"])
     long_.sort(key=lambda x: -x["score"])
     sector_strength = {"industry": [], "concept": []}
@@ -731,6 +881,20 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
         "data_status": "ok",
         "field_provenance": _provenance_summary(valid),
         "weights": WEIGHTS,
+        "as_of_gates": {
+            "historical": historical,
+            "institution": {"ok": capital_ok,
+                            "reason": capital_gate_reason,
+                            "trade_date": (capital_maps or {}).get(
+                                "trade_date")},
+            "sector": {"ok": bool(sectors),
+                       "reason": sector_gate_reason},
+            "volume_baseline": {
+                "loaded": bool(baseline),
+                "codes": len(baseline or {}),
+                "note": ("历史同时间成交额基线已加载"
+                         if baseline else
+                         "无历史同时间成交额基线，不加进场分")}},
         "source_status": source_status or {
             "news": {"ok": news_items is not None, "errors": {}},
             "institution": {"ok": capital_maps is not None, "errors": {}},
@@ -898,9 +1062,30 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
     # Replay supplement guard: paginated fill observed now would be
     # post-cutoff data posing as cutoff fields; skip and label
     # missing instead (120s tolerance for live as_of=now queries).
+    historical = bool(
+        strict_as_of
+        or (as_of is not None
+            and moment < datetime.now(TZ) - timedelta(seconds=120)))
     skip_supplement = (
         (strict_as_of or snapshot_source == "market_snapshots_db")
         and moment < datetime.now(TZ) - timedelta(seconds=120))
+    # Default entry loads the historical same-time amount baseline
+    # itself (prior dates only, from persisted snapshots); callers
+    # no longer have to inject it for the volume-ratio gate to bite.
+    baseline_meta = {"source": "provided", "codes": len(baseline or {})}
+    if baseline is None:
+        try:
+            from .. import database as _db
+            baseline, baseline_meta = \
+                _db.same_time_amount_baseline(moment)
+            if not baseline:
+                baseline = None
+        except Exception:
+            logger.warning("same-time baseline load failed",
+                           exc_info=True)
+            baseline, baseline_meta = None, {
+                "source": "market_snapshots_same_time", "codes": 0,
+                "error": "baseline_load_failed"}
 
     def _sectors():
         industry, concept = sina.fetch_sectors()
@@ -910,14 +1095,18 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
     # missing part instead of failing the whole board. News uses
     # min_score=0 so clarification denials (vetoed to 0) still count.
     with ThreadPoolExecutor(max_workers=4) as ex:
-        f_sectors = None if sectors_bundle else ex.submit(_sectors)
+        # Historical replay never pulls current sector tables: with
+        # no cutoff-snapshot sectors, sector strength exits scoring.
+        f_sectors = None if sectors_bundle or historical \
+            else ex.submit(_sectors)
         f_news = ex.submit(news_src.fetch_all_news, 0)
         f_capital = ex.submit(cap.get_capital_maps, stocks_raw)
         f_supplement = None if skip_supplement else ex.submit(
             _fetch_supplement, stocks_raw)
         sectors = sectors_bundle
-        sector_source = snapshot_source if sectors_bundle \
-            else "collector_snapshot"
+        sector_source = snapshot_source if sectors_bundle else (
+            "unavailable_historical" if historical
+            else "collector_snapshot")
         if f_sectors is not None:
             try:
                 sectors = f_sectors.result(timeout=30)
@@ -977,6 +1166,16 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
                            "trade_date": maps["trade_date"],
                            "errors": maps["errors"]}
             capital_maps = maps if inst_status["ok"] else None
+            if capital_maps is not None:
+                _ok, _reason = capital_available_at(
+                    capital_maps, moment, historical=historical)
+                inst_status["as_of_ok"] = _ok
+                if not _ok:
+                    inst_status["ok"] = False
+                    inst_status["reason"] = _reason
+                    inst_status["note"] = (
+                        "机构数据披露晚于研究时点或缺历史版本，"
+                        "退出历史评分")
         except Exception as e:
             inst_status["errors"] = {"all": f"{type(e).__name__}: {e}"}
     stocks = enrich_missing_fields(
@@ -992,13 +1191,20 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
         capital_maps=capital_maps,
         source_status={"news": news_status,
                        "institution": inst_status,
-                       "volume": {"ok": True, "errors": {}},
+                       "volume": {"ok": True, "errors": {},
+                                  "baseline_loaded": bool(baseline),
+                                  "baseline": baseline_meta,
+                                  "note": (None if baseline else
+                                           "无历史同时间成交额基线，"
+                                           "不加进场分")},
                        "supplement": supplement_status,
                        "sector": {"ok": bool(sectors),
                                   "source": sector_source,
                                   "errors": {}}},
         now=moment, as_of=moment, snapshot_id=actual_snapshot_id,
-        baseline=baseline, snapshot_source=snapshot_source)
+        baseline=baseline, snapshot_source=snapshot_source,
+        historical=historical,
+        sectors_verified=bool(sectors_bundle))
     data["snapshot"] = report
     data["snapshot_source"] = snapshot_source
     data["quote_time"] = report.get("quote_time")

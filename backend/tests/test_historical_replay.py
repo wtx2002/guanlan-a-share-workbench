@@ -146,7 +146,7 @@ def test_api_replay_1500_uses_historical_not_1530(monkeypatch):
             == "missing"
         # 14:30-stamped, 15:30-first-seen news stays out of 15:00.
         assert body["sections"]["news"] == []
-        assert "当前披露口径" in body["as_of_note"]
+        assert "财报按披露日" in body["as_of_note"]
 
         report = client.get(
             "/api/v1/stocks/sz000001/research-report",
@@ -181,7 +181,7 @@ def test_api_replay_no_historical_snapshot_insufficient(monkeypatch):
         assert body["snapshot_id"] is None
         assert body["quote"]["price"] is None
         assert body["score"] is None
-        assert "当前披露口径" in body["as_of_note"]
+        assert "财报按披露日" in body["as_of_note"]
 
         report = client.get(
             "/api/v1/stocks/sz000001/research-report",

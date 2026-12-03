@@ -85,8 +85,10 @@ def test_build_picks_ranking_and_knowledge():
     assert top["breakdown"]["news"] == {"score": 0.0, "missing": True,
                                         "evidence": []}
     assert top["breakdown"]["institution"]["missing"] is True
-    assert top["breakdown"]["volume"]["score"] == 5.0  # 进场推断
-    assert top["score"] == 39.0
+    # No same-time baseline: entry shape scores 0, labelled missing.
+    assert top["breakdown"]["volume"]["score"] == 0.0
+    assert top["breakdown"]["volume"]["missing"] is True
+    assert top["score"] == 34.0
     assert data["weights"]["news"]["rumor_total_cap"] == 0.0  # PR3 传闻不加分
     assert data["source_status"]["news"]["ok"] is False
 
@@ -166,14 +168,14 @@ def test_build_picks_fusion_total_and_missing_source():
     assert b["market"]["score"] == 34.0
     assert b["news"]["score"] == 4.0 and b["news"]["evidence"]
     assert b["institution"]["score"] == -6.0  # 机构净卖降分
-    assert b["volume"]["score"] == 5.0
-    assert top["score"] == 34.0 + 4.0 - 6.0 + 5.0
-    assert not any(b[p]["missing"] for p in b)
+    assert b["volume"]["score"] == 0.0  # 无基线不加进场分
+    assert top["score"] == 34.0 + 4.0 - 6.0
+    assert b["volume"]["missing"] is True
     # 新闻源失败只缺新闻部分，整榜照常
     data2 = ai.build_picks([_stock()], {}, news_items=None,
                            capital_maps=maps, now=now)
     assert data2["short"][0]["breakdown"]["news"]["missing"] is True
-    assert data2["short"][0]["score"] == 34.0 - 6.0 + 5.0
+    assert data2["short"][0]["score"] == 34.0 - 6.0
 
 
 def test_picks_api(monkeypatch):
@@ -184,7 +186,7 @@ def test_picks_api(monkeypatch):
         r = client.get("/api/v1/analysis/picks")
         assert r.status_code == 200
         body = r.json()
-        assert body["short"][0]["score"] == 39.0  # 行情34+量价进场5
+        assert body["short"][0]["score"] == 34.0  # 行情34，无基线量价0
         assert body["short"][0]["breakdown"]["market"]["score"] == 34.0
         assert body["weights"]["institution"]["net_yi_multiplier"] == 3.0
         assert body["source_status"]["volume"]["ok"] is True

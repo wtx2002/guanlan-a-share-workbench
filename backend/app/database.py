@@ -597,6 +597,88 @@ def get_market_snapshot_as_of(as_of):
             "collected_at": row[3]}
 
 
+def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
+    """Historical same-time-of-day amount baseline per code.
+
+    From persisted market_snapshots on dates strictly before the
+    research moment's date (never same-day/future data, so replay
+    cannot leak): for each of up to max_days prior dates, the
+    snapshot nearest the moment's time of day within window_minutes
+    contributes each stock's cumulative amount; the baseline is the
+    mean across those dates. Returns ({code: amount}, meta) where
+    meta names the dates/times used; empty dict + meta when no
+    historical snapshot qualifies (callers must label the baseline
+    missing, not invent one)."""
+    moment_str = _snapshot_time_str(moment)
+    meta = {"source": "market_snapshots_same_time",
+            "dates": [], "snapshot_times": [], "codes": 0,
+            "window_minutes": window_minutes}
+    if moment_str is None:
+        return {}, meta
+    from datetime import datetime, timedelta
+    moment_dt = datetime.strptime(moment_str, "%Y-%m-%d %H:%M:%S")
+    day_start = moment_dt.replace(hour=0, minute=0, second=0)
+    with _lock:
+        rows = _db().execute(
+            "SELECT snapshot_id,as_of FROM market_snapshots"
+            " WHERE as_of<? ORDER BY as_of DESC",
+            (day_start.strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
+    nearest = {}
+    for snapshot_id, as_of in rows:
+        try:
+            snap_dt = datetime.strptime(as_of, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            continue
+        delta_min = abs((snap_dt.replace(year=moment_dt.year,
+                                         month=moment_dt.month,
+                                         day=moment_dt.day)
+                         - moment_dt).total_seconds()) / 60
+        if delta_min > window_minutes:
+            continue
+        day = as_of[:10]
+        if day not in nearest or delta_min < nearest[day][0]:
+            nearest[day] = (delta_min, snapshot_id, as_of)
+    chosen = [nearest[d] for d in sorted(nearest, reverse=True)
+              [:max_days]]
+    if not chosen:
+        return {}, meta
+    totals, counts = {}, {}
+    import zlib
+    with _lock:
+        payloads = []
+        for _delta, snapshot_id, as_of in chosen:
+            row = _db().execute(
+                "SELECT payload FROM market_snapshots"
+                " WHERE snapshot_id=?", (snapshot_id,)).fetchone()
+            if row:
+                payloads.append((as_of, row[0]))
+    used_times = []
+    for as_of, raw in payloads:
+        try:
+            text = zlib.decompress(raw).decode("utf-8") \
+                if isinstance(raw, (bytes, bytearray)) else raw
+            stocks = json.loads(text).get("stocks") or []
+        except (ValueError, zlib.error):
+            logger.warning("baseline snapshot %s unreadable", as_of,
+                           exc_info=True)
+            continue
+        used_times.append(as_of)
+        for s in stocks:
+            code = str(s.get("code") or "")
+            try:
+                amount = float(s.get("amount") or 0)
+            except (TypeError, ValueError):
+                amount = 0.0
+            if code and amount > 0:
+                totals[code] = totals.get(code, 0.0) + amount
+                counts[code] = counts.get(code, 0) + 1
+    baseline = {c: totals[c] / counts[c] for c in totals}
+    meta.update({"dates": sorted({t[:10] for t in used_times}),
+                 "snapshot_times": sorted(used_times),
+                 "codes": len(baseline)})
+    return baseline, meta
+
+
 def delete_market_snapshot(snapshot_id):
     with _lock:
         cur = _db().execute(

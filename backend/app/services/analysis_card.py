@@ -427,6 +427,20 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         evidence_mod.dedupe_news(evidence_mod.as_of_filter(news or [], as_of)
                        if as_of else (news or [])))
     anomalies = anomalies or []
+    # Historical replay gates: financial versions disclosed after
+    # as_of and institution records disclosed after as_of exit the
+    # card scoring (labelled missing), never leak from the future.
+    _moment = evidence_mod.parse_time(as_of) if as_of else None
+    if _moment is not None and financial:
+        _notice = str(financial.get("notice_date") or "")[:10]
+        if _notice and _notice > _moment.date().isoformat():
+            financial, financial_state = None, "missing"
+    if _moment is not None and capital:
+        _trade = evidence_mod.parse_time(
+            str(capital.get("trade_date") or "") + " 18:00:00"
+            if capital.get("trade_date") else None)
+        if _trade is None or _trade > _moment:
+            capital, capital_state = None, "missing"
     evidence = []
 
     def ev(kind, text, facts=None):

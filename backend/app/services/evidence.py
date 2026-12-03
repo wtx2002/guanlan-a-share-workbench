@@ -60,19 +60,48 @@ def story_key(item):
     return core[:60]
 
 
+_CREDIBILITY_RANK = {"official": 0, "company": 1, "media": 2,
+                     "social": 3, "rumor_unverified": 4}
+
+
+def _copy_rank(item):
+    """Deterministic representative choice among syndicated copies,
+    independent of input order: earliest effective availability
+    (max(published, first_seen)), then highest catalyst score, then
+    most credible source, then source/text as stable tie-breaks."""
+    when = effective_time(item)
+    try:
+        score = float(item.get("score") or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return (when is None, when, -score,
+            _CREDIBILITY_RANK.get(item.get("credibility"), 5),
+            str(item.get("source") or ""), str(item.get("text") or ""))
+
+
 def dedupe_news(items):
-    """Collapse syndicated copies; keep the earliest-seen version and
-    record how many copies were merged (转载只算一条)."""
-    seen, out = {}, []
+    """Collapse syndicated copies; keep the earliest-available
+    version and record how many copies were merged (转载只算一条).
+
+    The representative copy is chosen by _copy_rank, never by input
+    position, so swapping copy order cannot change scoring. Callers
+    doing as-of replay should still filter by research moment first
+    (see ai_analysis.news_scores), so only then-visible versions
+    compete."""
+    groups, order = {}, []
     for item in items or []:
         key = story_key(item)
-        if key and key in seen:
-            seen[key]["copies"] = seen[key].get("copies", 1) + 1
-            continue
-        entry = dict(item)
-        entry.setdefault("copies", 1)
-        if key:
-            seen[key] = entry
+        if not key:
+            key = ("__nokey__", len(order))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+    out = []
+    for key in order:
+        copies = groups[key]
+        entry = dict(min(copies, key=_copy_rank))
+        entry["copies"] = len(copies)
         out.append(entry)
     return out
 

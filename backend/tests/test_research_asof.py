@@ -246,8 +246,10 @@ def test_relative_strength_and_checkable_fields():
 
 
 def test_volume_score_map_passes_baseline_and_sectors():
-    assert ai.volume_score_map(
-        [_entry_stock()], baseline={"000001": 6e8}) == {}
+    half = ai.volume_score_map(
+        [_entry_stock()], baseline={"000001": 6e8})
+    assert half["000001"]["score"] == 0.0  # 量比0.5不加进场分
+    assert half["000001"]["evidence"][0]["volume_ratio"] == 0.5
     vm = ai.volume_score_map([_entry_stock()],
                              baseline={"000001": 2e8})
     evidence = vm["000001"]["evidence"][0]

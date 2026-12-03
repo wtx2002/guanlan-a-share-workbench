@@ -208,16 +208,30 @@ def _card_context(code, name, moment):
     return anomalies, news
 
 
-def _financial_capital(code, quote_row):
-    """Financial check + cached institution map. Current-disclosure
-    basis (not an as_of snapshot); quote_row is the replay/live row
-    the card actually cites, or None when insufficient_data."""
+def _financial_capital(code, quote_row, moment=None):
+    """Financial check + cached institution map. With a research
+    moment, financials are the version disclosed by then
+    (NOTICE_DATE <= as_of) and institution records disclosed after
+    as_of exit; quote_row is the replay/live row the card cites."""
     financial, financial_state = None, "missing"
     try:
-        financial = fin.get_financial_check(code, quote=quote_row)
+        if moment is not None:
+            try:
+                financial = fin.get_financial_check(
+                    code, quote=quote_row, as_of=moment)
+            except TypeError:
+                financial = fin.get_financial_check(
+                    code, quote=quote_row)
+                if financial and str(
+                        financial.get("notice_date") or "")[:10] \
+                        > moment.date().isoformat():
+                    financial = None
+        else:
+            financial = fin.get_financial_check(code, quote=quote_row)
         financial_state = "ok" if financial else "no_match"
     except Exception:
-        financial_state = "source_down"
+        financial_state = "source_down" if moment is None \
+            else "missing"
     capital, capital_state = None, "cold_cache"
     # Only use institution maps when already cached fresh; never make
     # the card wait on a cold capital fetch.
@@ -225,10 +239,17 @@ def _financial_capital(code, quote_row):
             time.time() - cap._maps_cache["ts"] < cap.CACHE_TTL:
         maps = cap._maps_cache["data"]
         inst = (maps.get("institution") or {}).get(code)
+        if inst is not None and moment is not None:
+            _ok, _reason = ai.capital_available_at(
+                maps, moment, historical=True)
+            if not _ok:
+                inst, capital_state = None, "missing"
         if inst is not None:
             capital = {"institution_net_yi": inst.get("net_yi"),
                        "trade_date": maps.get("trade_date")}
             capital_state = "ok"
+        elif capital_state == "missing":
+            pass  # disclosed after as_of: exits, labelled missing
         elif (maps.get("errors") or {}).get("billboard"):
             capital_state = "source_down"
         else:
@@ -243,7 +264,7 @@ def _insufficient_card(identity, moment, reason):
     code = identity["code"]
     anomalies, news = _card_context(code, identity.get("name"), moment)
     financial, financial_state, capital, capital_state = \
-        _financial_capital(code, None)
+        _financial_capital(code, None, moment)
     # Reuse build_card only for its section normalisation, on an
     # identity-only quote with null price fields; score/verdict/
     # plain_summary are then replaced with the no-data statement.
@@ -274,8 +295,8 @@ def _insufficient_card(identity, moment, reason):
     card["research_as_of"] = moment.isoformat(timespec="seconds")
     card["as_of_note"] = (
         reason + "；新闻/异动按as_of过滤（可用时间="
-        "max(发布时间,首次见到)）；财报/机构为当前披露口径，"
-        "非as_of当时快照")
+        "max(发布时间,首次见到)）；财报按披露日、机构按盘后披露"
+        "时点取证，晚于as_of或缺历史版本则退出并标注无数据")
     return card
 
 
@@ -324,7 +345,7 @@ def _build_card(symbol, as_of=None):
                 if code in state.stocks else dict(identity)
     anomalies, news = _card_context(code, row.get("name"), moment)
     financial, financial_state, capital, capital_state = \
-        _financial_capital(code, row)
+        _financial_capital(code, row, moment)
     # Stamp field provenance without filling: batch-shaped rows lack
     # turnover/PE/PB/mktcap and replay must not fill them from
     # post-cutoff supplement data; they stay labelled missing.
@@ -351,8 +372,9 @@ def _build_card(symbol, as_of=None):
             f"{snapshot_id}，quote_time={quote_time}，"
             f"source={snapshot_source}），补齐字段不使用截点后"
             "supplement数据、缺失标注missing；新闻/异动按as_of"
-            "过滤（可用时间=max(发布时间,首次见到)）；财报/机构"
-            "为当前披露口径，非as_of当时快照")
+            "过滤（可用时间=max(发布时间,首次见到)）；财报按披露日、"
+            "机构按盘后披露时点取证，晚于as_of或缺历史版本则"
+            "退出并标注无数据；板块取截点快照、无则退出")
     return card
 
 

@@ -184,6 +184,12 @@ PERFORMANCE_METHOD = (
     "(gap/missing_snapshot_dates), never shifted to the next "
     "snapshot; caller-provided prices keep the positional contract "
     "prices[i] = close i+1 trading days after entry; "
+    "prices are compared on one basis only: raw (unadjusted) "
+    "horizon close vs the raw board entry price, or qfq-adjusted "
+    "horizon close vs the qfq entry-date close when both exist "
+    "(price_basis names which); a qfq-only horizon price with no "
+    "qfq entry price is insufficient_data, never divided by the "
+    "raw entry price; "
     "return_pct = price/entry-1; relative_return_pct = return_pct "
     "- benchmark_return_pct (percentage points, arithmetic excess, "
     "not a ratio); benchmark is caller-provided when supplied, "
@@ -251,7 +257,9 @@ def trading_days_after(entry_date, count=max(PERFORMANCE_HORIZONS),
 def compute_performance(entry_price, prices, benchmark_entry_price=None,
                         benchmark_prices=None,
                         horizons=PERFORMANCE_HORIZONS,
-                        target_dates=None, gap_dates=None):
+                        target_dates=None, gap_dates=None,
+                        entry_prices=None, price_bases=None,
+                        price_reasons=None):
     """1/5/20 trading-day absolute + benchmark-relative return.
 
     prices / benchmark_prices are subsequent trading-day closes in
@@ -262,6 +270,16 @@ def compute_performance(entry_price, prices, benchmark_entry_price=None,
     Insufficient legs are explicit."""
     entry = _positive(entry_price)
     series = _series(prices)
+    # Per-horizon entry price / basis: qfq horizons divide by the
+    # qfq entry close, raw horizons by the raw board price; the two
+    # bases are never mixed in one return.
+    entry_by_h = {}
+    if isinstance(entry_prices, dict):
+        entry_by_h = {int(k): _positive(v)
+                      for k, v in entry_prices.items()}
+    elif entry_prices:
+        entry_by_h = {i + 1: _positive(v)
+                      for i, v in enumerate(entry_prices)}
     bench_entry = _positive(benchmark_entry_price)
     bench = _series(benchmark_prices)
     gaps = {str(g)[:10] for g in (gap_dates or [])}
@@ -271,15 +289,22 @@ def compute_performance(entry_price, prices, benchmark_entry_price=None,
                   if target_dates and len(target_dates) >= h else None)
         price = series[h - 1] if len(series) >= h else None
         bench_price = bench[h - 1] if len(bench) >= h else None
+        h_entry = entry_by_h.get(h, entry)
+        basis = (price_bases[h - 1]
+                 if price_bases and len(price_bases) >= h else None)
         row = {"horizon_days": h, "status": "insufficient_data",
                "date": target, "gap": bool(target and target in gaps
                                             and price is None),
-               "price": None, "return_pct": None,
+               "price": None, "price_basis": basis,
+               "entry_price": h_entry, "return_pct": None,
                "benchmark_date": target,
                "benchmark_price": None, "benchmark_return_pct": None,
                "relative_return_pct": None, "reason": None}
-        if entry is None:
+        if h_entry is None:
             row["reason"] = "invalid_entry_price"
+        elif price is None and price_reasons \
+                and len(price_reasons) >= h and price_reasons[h - 1]:
+            row["reason"] = price_reasons[h - 1]
         elif price is None:
             if row["gap"]:
                 row["reason"] = (
@@ -298,12 +323,12 @@ def compute_performance(entry_price, prices, benchmark_entry_price=None,
                 row["reason"] = "price_missing"
         elif bench_entry is None or bench_price is None:
             row["price"] = price
-            row["return_pct"] = round((price / entry - 1) * 100, 4)
+            row["return_pct"] = round((price / h_entry - 1) * 100, 4)
             row["reason"] = "benchmark_missing"
         else:
             row["status"] = "ok"
             row["price"] = price
-            row["return_pct"] = round((price / entry - 1) * 100, 4)
+            row["return_pct"] = round((price / h_entry - 1) * 100, 4)
             row["benchmark_price"] = bench_price
             row["benchmark_return_pct"] = round(
                 (bench_price / bench_entry - 1) * 100, 4)
@@ -334,9 +359,12 @@ def _daily_count(entry_date):
 def _fetch_daily_by_date(fetcher, symbol, count):
     """fetcher(symbol, count) -> (symbol, bars, source) like
     backtest.fetch_daily, or a bare bars list. Returns
-    ({date: close}, source). raw_close (unadjusted, comparable to
-    the board entry price) is preferred over close (qfq-adjusted
-    when the feed supplies it)."""
+    ({date: {"raw": raw_close|None, "adjusted": qfq_close|None}},
+    source). A bar flagged adjusted (qfq series) contributes only
+    its adjusted close; raw_close is the unadjusted leg. Plain
+    close-only bars (injected fixtures / Sina raw series, where
+    close == raw_close) count as raw. The two bases are kept apart
+    so a qfq-only horizon price is never divided by a raw entry."""
     result = fetcher(symbol, count)
     if isinstance(result, (tuple, list)) and len(result) == 3 \
             and isinstance(result[1], (list, tuple)):
@@ -356,11 +384,58 @@ def _fetch_daily_by_date(fetcher, symbol, count):
         day = str(bar.get("date") or bar.get("day") or "")[:10]
         if _parse_date(day) is None:
             continue
-        price = _positive(bar.get("raw_close")) \
-            or _positive(bar.get("close"))
-        if price is not None:
-            by_date[day] = price
+        raw = _positive(bar.get("raw_close"))
+        close = _positive(bar.get("close"))
+        if bar.get("adjusted"):
+            adjusted = close
+            if raw is None:
+                raw = None
+        elif raw is not None:
+            # Merged raw+qfq bar without the flag: close is qfq.
+            adjusted = close if close != raw else None
+        else:
+            raw, adjusted = close, None
+        if raw is not None or adjusted is not None:
+            by_date[day] = {"raw": raw, "adjusted": adjusted}
     return by_date, source
+
+
+def _basis_series(by_date, entry_date, target_dates, board_entry):
+    """(prices, entry_prices, bases, reasons) aligned to targets.
+
+    Raw horizon vs raw board entry preferred; else qfq horizon vs
+    qfq entry-date close; a qfq-only horizon with no qfq entry is
+    None with a basis-mismatch reason (insufficient_data)."""
+    entry_bar = by_date.get(str(entry_date)[:10]) or {}
+    prices, entries, bases, reasons = [], [], [], []
+    for day in target_dates:
+        bar = by_date.get(day) or {}
+        if bar.get("raw") is not None:
+            prices.append(bar["raw"])
+            entries.append(_positive(board_entry))
+            bases.append("raw_unadjusted")
+            reasons.append(None)
+        elif bar.get("adjusted") is not None \
+                and entry_bar.get("adjusted") is not None:
+            prices.append(bar["adjusted"])
+            entries.append(entry_bar["adjusted"])
+            bases.append("qfq_adjusted")
+            reasons.append(None)
+        elif bar.get("adjusted") is not None:
+            prices.append(None)
+            entries.append(_positive(board_entry))
+            bases.append("qfq_adjusted_only")
+            reasons.append(
+                "price_basis_mismatch: horizon price is qfq-adjusted "
+                "only and no qfq entry-date price exists; not "
+                "divided by the raw entry price "
+                "(insufficient_data)")
+        else:
+            prices.append(None)
+            entries.append(_positive(board_entry))
+            bases.append(None)
+            reasons.append(None)
+    return prices, entries, bases, reasons
 
 
 def _stored_price_series(board, date, codes, target_dates):
@@ -426,12 +501,15 @@ def board_performance(board, date, prices_by_code=None,
     count = _daily_count(date)
 
     item_source, item_detail, item_fallback = {}, {}, {}
+    item_entries, item_bases, item_reasons = {}, {}, {}
     if prices_by_code is not None:
         series = {c: (prices_by_code.get(c) or []) for c in codes}
         source, later_dates, missing = "provided_prices", [], []
         for c in codes:
             item_source[c] = "provided_prices"
             item_detail[c] = "caller-supplied positional series"
+            item_bases[c] = ["provided_same_basis_as_entry"] * \
+                len(target_dates)
     else:
         stored, later_dates, missing = _stored_price_series(
             board, date, codes, target_dates)
@@ -442,16 +520,23 @@ def board_performance(board, date, prices_by_code=None,
             try:
                 by_date, daily_source = _fetch_daily_by_date(
                     fetcher, symbol, count)
-                daily = [by_date.get(day) for day in target_dates]
-                if not any(p is not None for p in daily):
+                daily, entries, bases, reasons = _basis_series(
+                    by_date, date, target_dates, item.get("price"))
+                if not any(p is not None for p in daily) \
+                        and not any(reasons):
                     raise ValueError(
                         "no daily bar on any target trading date")
                 series[code] = daily
+                item_entries[code] = entries
+                item_bases[code] = bases
+                item_reasons[code] = reasons
                 item_source[code] = "daily_bars"
                 item_detail[code] = daily_source
             except Exception as e:  # daily unavailable -> fallback
                 series[code] = stored.get(code) or \
                     [None] * len(target_dates)
+                item_bases[code] = ["raw_unadjusted"] * \
+                    len(target_dates)
                 item_source[code] = "stored_snapshots"
                 item_detail[code] = "calendar-aligned stored snapshots"
                 item_fallback[code] = (
@@ -479,11 +564,16 @@ def board_performance(board, date, prices_by_code=None,
         try:
             by_date, daily_source = _fetch_daily_by_date(
                 fetcher, benchmark_symbol, count)
-            bench_entry = by_date.get(str(date)[:10])
+            entry_bar = by_date.get(str(date)[:10]) or {}
+            bench_entry = entry_bar.get("raw") \
+                or entry_bar.get("adjusted")
             if bench_entry is None:
                 raise ValueError(
                     f"no index bar on entry date {date}")
-            bench_prices = [by_date.get(day) for day in target_dates]
+            bench_basis = "raw" if entry_bar.get("raw") else "adjusted"
+            bench_prices = [
+                (by_date.get(day) or {}).get(bench_basis)
+                for day in target_dates]
             benchmark_source = (
                 f"index_daily:{benchmark_symbol}:{daily_source}")
             benchmark_available = True
@@ -502,7 +592,10 @@ def board_performance(board, date, prices_by_code=None,
             benchmark_prices=bench_prices,
             target_dates=target_dates or None,
             gap_dates=(missing if item_source.get(code)
-                       == "stored_snapshots" else None))
+                       == "stored_snapshots" else None),
+            entry_prices=item_entries.get(code),
+            price_bases=item_bases.get(code),
+            price_reasons=item_reasons.get(code))
         rows.append({"rank": rank, "code": code,
                      "symbol": item.get("symbol", ""),
                      "name": item.get("name", ""),

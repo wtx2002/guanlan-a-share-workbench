@@ -73,6 +73,17 @@ def _yi(v):
     return round(v / 1e8, 2) if v is not None else None
 
 
+def _yi_str(v):
+    yi = _yi(v)
+    return f"{yi}亿" if yi is not None else "无数据"
+
+
+def _pct_str(v):
+    """Signed percent or 无数据; a missing field must never break
+    formatting of the whole check list."""
+    return f"{v:+.1f}%" if v is not None else "无数据"
+
+
 STATUS_BY_LABEL = {"健康": "ok", "关注": "warn", "异常": "bad",
                    "无数据": "missing"}
 LABEL_BY_STATUS = {v: k for k, v in STATUS_BY_LABEL.items()}
@@ -223,12 +234,13 @@ def build_checks(main, cash, balance, quote=None):
 
     checks.append(_check(
         "营收增长", growth_label(rev_yoy),
-        f"营收{_yi(rev)}亿，同比{rev_yoy:+.1f}%" if rev_yoy is not None
-        else "营收同比无数据", "fundamental-01"))
+        f"营收{_yi_str(rev)}，同比{_pct_str(rev_yoy)}"
+        if rev_yoy is not None
+        else f"营收{_yi_str(rev)}，同比无数据", "fundamental-01"))
     checks.append(_check(
         "扣非净利润", growth_label(kf_yoy),
-        (f"扣非{_yi(kf)}亿，同比{kf_yoy:+.1f}%；归母{_yi(np_)}亿"
-         f"（同比{np_yoy:+.1f}%）"
+        (f"扣非{_yi_str(kf)}，同比{_pct_str(kf_yoy)}；"
+         f"归母{_yi_str(np_)}（同比{_pct_str(np_yoy)}）"
          + (f"；扣非占归母{kf / np_ * 100:.0f}%"
             if kf is not None and np_ else ""))
         if kf_yoy is not None else "扣非数据无", "fundamental-01"))
@@ -259,7 +271,8 @@ def build_checks(main, cash, balance, quote=None):
                  else "异常") if np_ > 0 else "关注"
         checks.append(_check(
             "现金流含金量", label,
-            f"经营现金流{_yi(ocf)}亿 / 归母净利{_yi(np_)}亿 = {ratio:.2f}"
+            f"经营现金流{_yi_str(ocf)} / 归母净利{_yi_str(np_)}"
+            f" = {ratio:.2f}"
             "（≥0.8利润有现金支撑）", "fundamental-03"))
     else:
         checks.append(_check("现金流含金量", "无数据",
@@ -272,8 +285,8 @@ def build_checks(main, cash, balance, quote=None):
         label = "健康" if fcf >= 0 else "关注" if capex <= 2 * max(ocf, 0) else "异常"
         checks.append(_check(
             "资本开支与自由现金流", label,
-            f"购建长期资产支出{_yi(capex)}亿，粗算自由现金流"
-            f"{_yi(fcf)}亿（经营现金流-资本开支）"
+            f"购建长期资产支出{_yi_str(capex)}，粗算自由现金流"
+            f"{_yi_str(fcf)}（经营现金流-资本开支）"
             + ("，扩张期投入大于经营现金流" if fcf < 0 else ""),
             "fundamental-03"))
     else:
@@ -364,8 +377,8 @@ def build_checks(main, cash, balance, quote=None):
         label = "健康" if gap <= 10 else "关注" if gap <= 30 else "异常"
         checks.append(_check(
             f"{name}增速", label,
-            f"{name}{_yi(cur)}亿，同比{g:+.1f}%，营收同比{rev_yoy:+.1f}%"
-            f"（差{gap:+.1f}个百分点"
+            f"{name}{_yi_str(cur)}，同比{_pct_str(g)}，"
+            f"营收同比{_pct_str(rev_yoy)}（差{gap:+.1f}个百分点"
             + ("，增速明显快于营收需警惕回款/积压）" if gap > 10 else "）"),
             "fundamental-01"))
 
@@ -400,13 +413,38 @@ def _with_wiring(result, checks):
     return result
 
 
-def get_financial_check(code, quote=None, force=False):
+def _as_of_date(as_of):
+    if as_of is None or as_of == "":
+        return None
+    text = str(as_of)[:10]
+    return text if len(text) == 10 and text[4] == "-" else None
+
+
+def _visible_rows(rows, as_of_date):
+    """Rows disclosed (NOTICE_DATE) on/before the research date.
+    Without a notice date a row's historical availability cannot be
+    verified, so in as_of mode it is excluded rather than assumed
+    visible; no as_of keeps the current-disclosure basis."""
+    if as_of_date is None:
+        return list(rows or [])
+    return [r for r in rows or []
+            if str(r.get("NOTICE_DATE") or "")[:10]
+            and str(r.get("NOTICE_DATE"))[:10] <= as_of_date]
+
+
+def get_financial_check(code, quote=None, force=False, as_of=None):
+    """Financial check; with as_of, only report versions disclosed
+    (NOTICE_DATE) on/before that date enter — a later-disclosed
+    report never scores in an earlier replay, and when no disclosed
+    version exists this raises instead of substituting current data."""
     code = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
     if len(code) != 6:
         raise ValueError("invalid stock code")
+    as_of_date = _as_of_date(as_of)
+    cache_key = (code, as_of_date)
     now = time.time()
     with _lock:
-        hit = _cache.get(code)
+        hit = _cache.get(cache_key)
     if hit and not force and now - hit[0] < CACHE_TTL:
         cached = hit[1]
         rows = cached.pop("_rows", None)
@@ -426,10 +464,12 @@ def get_financial_check(code, quote=None, force=False):
                  "PARENTNETPROFIT,PARENTNETPROFITTZ,KCFJCXSYJLR,"
                  "KCFJCXSYJLRTZ,ROEJQ,XSMLL,XSJLL,ZCFZL,BPS,EPSJB"),
         "cash": ("RPT_F10_FINANCE_GCASHFLOW",
-                 "REPORT_DATE,REPORT_DATE_NAME,NETCASH_OPERATE,"
+                 "REPORT_DATE,REPORT_DATE_NAME,NOTICE_DATE,"
+                 "NETCASH_OPERATE,"
                  "CONSTRUCT_LONG_ASSET,NETCASH_INVEST,NETCASH_FINANCE"),
         "balance": ("RPT_F10_FINANCE_GBALANCE",
-                    "REPORT_DATE,REPORT_DATE_NAME,ACCOUNTS_RECE,"
+                    "REPORT_DATE,REPORT_DATE_NAME,NOTICE_DATE,"
+                    "ACCOUNTS_RECE,"
                     "INVENTORY,TOTAL_ASSETS,TOTAL_LIABILITIES"),
     }
     rows, errors = {}, {}
@@ -441,9 +481,14 @@ def get_financial_check(code, quote=None, force=False):
                 rows[k] = fut.result()
             except Exception as e:  # source failure: label, never fabricate
                 rows[k], errors[k] = [], str(e)
+    if as_of_date is not None:
+        rows = {k: _visible_rows(v, as_of_date)
+                for k, v in rows.items()}
     main = rows.get("main") or []
     if not main:
-        raise RuntimeError(f"financial data unavailable: {errors}")
+        raise RuntimeError(
+            f"financial data unavailable"
+            f"{' as of ' + as_of_date if as_of_date else ''}: {errors}")
     m = main[0]
     # Summary cash-flow/capex only when the cash row is period-aligned
     # with the main table; cross-period values stay None, not 健康.
@@ -472,6 +517,7 @@ def get_financial_check(code, quote=None, force=False):
         "checks": build_checks(main, rows.get("cash") or [],
                                rows.get("balance") or [], quote),
         "errors": errors,
+        "as_of": as_of_date,
         "source": "东方财富datacenter F10财务报表",
         "updated_at": datetime.now(ZoneInfo("Asia/Shanghai"))
         .strftime("%Y-%m-%d %H:%M:%S"),
@@ -480,5 +526,5 @@ def get_financial_check(code, quote=None, force=False):
     _with_wiring(result, result["checks"])
     result["_rows"] = rows
     with _lock:
-        _cache[code] = (now, result)
+        _cache[cache_key] = (now, result)
     return {k: v for k, v in result.items() if k != "_rows"}
