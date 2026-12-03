@@ -1,0 +1,158 @@
+"""Full-trading-day intraday acceptance summary.
+
+Reads collector_rounds (one row per 15s market-collection attempt,
+written by the collector) and summarises a day: round completeness
+vs the expected 15s slots, quote lag (collected_at - quote_time)
+p50/p95/max, round duration p50/p95, paginated-fallback count,
+rejected/failed rounds, lunch-break resume (first ok round at/after
+13:00 and its delay), morning/afternoon last rounds and the final
+close round (last ok round, incl. the 15:00-15:02 grace capture).
+
+This module only summarises recorded rounds; it never claims a day
+was run. A date with no rounds is insufficient_data.
+"""
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from .. import config, database
+from . import trading_calendar
+
+TZ = ZoneInfo("Asia/Shanghai")
+# 09:30-11:30 + 13:00-15:00 = 240 minutes of trading windows.
+TRADING_MINUTES = 240
+
+
+def _parse(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace(" ", "T")[:19])
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt
+
+
+def _percentile(values, pct):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    idx = min(len(vals) - 1,
+              max(0, int(round(pct / 100 * (len(vals) - 1)))))
+    return round(float(vals[idx]), 3)
+
+
+def expected_rounds(interval_secs=None):
+    interval = int(interval_secs or config.MARKET_INTERVAL or 15)
+    return int(TRADING_MINUTES * 60 / interval)
+
+
+def summarize(date, rounds=None, interval_secs=None):
+    date = str(date)[:10]
+    if rounds is None:
+        rounds = database.list_collector_rounds(date)
+    rounds = sorted(rounds or [],
+                    key=lambda r: (str(r.get("started_at") or ""),
+                                   r.get("id") or 0))
+    expected = expected_rounds(interval_secs)
+    ok_rounds = [r for r in rounds if r.get("ok")]
+    failed = [r for r in rounds if not r.get("ok")]
+    fallbacks = [r for r in rounds
+                 if r.get("source_path") == "paginated_fallback"]
+    lags = [r.get("quote_lag_secs") for r in ok_rounds]
+    durations = [r.get("duration_ms") for r in rounds]
+
+    def _at(hour, minute):
+        return datetime.fromisoformat(
+            f"{date}T{hour:02d}:{minute:02d}:00").replace(tzinfo=TZ)
+
+    def _first_ok_at_or_after(moment):
+        for r in ok_rounds:
+            started = _parse(r.get("started_at"))
+            if started and started >= moment:
+                return r, round((started - moment).total_seconds(), 1)
+        return None, None
+
+    def _last_ok_before(moment):
+        found = None
+        for r in ok_rounds:
+            started = _parse(r.get("started_at"))
+            if started and started <= moment:
+                found = r
+        return found
+
+    lunch_resume, lunch_delay = _first_ok_at_or_after(_at(13, 0))
+    morning_last = _last_ok_before(_at(11, 32))
+    close_last = ok_rounds[-1] if ok_rounds else None
+    # Gaps between consecutive ok rounds inside trading windows
+    # (lunch gap excluded by only counting same-session pairs).
+    gaps = []
+    ok_times = [(_parse(r.get("started_at")), r) for r in ok_rounds]
+    ok_times = [(t, r) for t, r in ok_times if t]
+    for (t1, _), (t2, _) in zip(ok_times, ok_times[1:]):
+        same_session = (t1.hour < 12) == (t2.hour < 12)
+        if same_session:
+            gaps.append((t2 - t1).total_seconds())
+    completeness = (round(min(1.0, len(ok_rounds) / expected), 4)
+                    if expected else None)
+    is_session = trading_calendar.is_trading_day(date)
+    return {
+        "date": date,
+        "is_trading_day": bool(is_session),
+        "status": "ok" if rounds else "insufficient_data",
+        "interval_secs": int(interval_secs
+                             or config.MARKET_INTERVAL or 15),
+        "expected_rounds": expected,
+        "rounds_attempted": len(rounds),
+        "rounds_ok": len(ok_rounds),
+        "rounds_failed": len(failed),
+        "success_rate": (round(len(ok_rounds) / len(rounds), 4)
+                         if rounds else None),
+        "completeness_rate": completeness,
+        "paginated_fallback_count": len(fallbacks),
+        "fallback_reasons": sorted({
+            r.get("fallback_reason") for r in fallbacks
+            if r.get("fallback_reason")}),
+        "quote_lag_secs": {
+            "p50": _percentile(lags, 50),
+            "p95": _percentile(lags, 95),
+            "max": (round(max(v for v in lags if v is not None), 3)
+                    if any(v is not None for v in lags) else None),
+            "samples": sum(1 for v in lags if v is not None),
+        },
+        "duration_ms": {
+            "p50": _percentile(durations, 50),
+            "p95": _percentile(durations, 95),
+            "max": (max(v for v in durations if v is not None)
+                    if any(v is not None for v in durations)
+                    else None),
+        },
+        "max_gap_secs_same_session": (
+            round(max(gaps), 1) if gaps else None),
+        "gaps_over_60s": sum(1 for g in gaps if g > 60),
+        "lunch_resume": {
+            "first_ok_at": (lunch_resume or {}).get("started_at"),
+            "delay_secs_after_1300": lunch_delay,
+        },
+        "morning_last_round": (
+            {k: morning_last.get(k) for k in
+             ("started_at", "quote_time", "source_path")}
+            if morning_last else None),
+        "close_last_round": (
+            {k: close_last.get(k) for k in
+             ("started_at", "finished_at", "quote_time",
+              "collected_at", "source_path", "received",
+              "expected")}
+            if close_last else None),
+        "errors": [r.get("error") for r in failed
+                   if r.get("error")][:20],
+        "method": (
+            "expected_rounds = 240 trading minutes / poll interval; "
+            "completeness = ok rounds / expected (capped at 1); "
+            "quote_lag = collected_at - quote_time of the validated "
+            "snapshot; fallback = batch path failed/rejected and "
+            "paginated listing used; lunch_resume = first ok round "
+            "started at/after 13:00; close_last_round = last ok "
+            "round of the day (15:00-15:02 grace capture included). "
+            "No rounds recorded -> insufficient_data; this summary "
+            "never claims a day ran without recorded rounds."),
+    }

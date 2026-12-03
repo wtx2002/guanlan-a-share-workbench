@@ -1016,7 +1016,7 @@ def table_counts():
     names = ("minute_aggregates", "anomaly_events", "news_events",
              "source_health", "notes", "symbol_cache", "watchlist",
              "price_alerts", "picks_snapshots", "research_hypotheses",
-             "evidence_archive")
+             "evidence_archive", "collector_rounds")
     out = {}
     with _lock:
         for name in names:
@@ -1199,7 +1199,47 @@ def kb_search_imported(q, limit=20):
              "pitfalls": "", "system_mapping": "", "tags": ["导入"],
              "version": r[4], "index_version": r[5],
              "citation": {"document": r[6], "page": r[1],
-                          "chapter": r[2] or "", "chunk_id": r[0]}}
+                          "chapter": r[2] or "", "chunk_id": r[0],
+                          "doc_version": r[4],
+                          "index_version": r[5]}}
+            for r in rows]
+
+
+def kb_match_imported(text, limit=3, min_overlap=3):
+    """Imported chunks matching free text (e.g. a stock's news).
+
+    Overlap is counted on the inverted index terms (CJK bigrams +
+    latin words) shared between the text and a chunk; a chunk needs
+    at least `min_overlap` shared terms (a 4-char keyword such as
+    趋势跟踪 contributes 3 bigrams) so single common bigrams do not
+    drag unrelated chapters into a report. Returns the same shape
+    as kb_search_imported plus match_overlap, best first."""
+    from .services.kb_import import index_terms
+    terms = sorted(index_terms(text or ""))
+    if not terms:
+        return []
+    placeholders = ",".join("?" * len(terms))
+    with _lock:
+        rows = _db().execute(
+            "SELECT c.id,c.page,c.chapter,c.text,c.doc_version,"
+            "c.index_version,d.title,COUNT(DISTINCT t.term) AS overlap"
+            " FROM kb_index_terms t"
+            " JOIN kb_chunks c ON c.id=t.chunk_id"
+            " JOIN kb_documents d ON d.id=c.document_id"
+            f" WHERE t.term IN ({placeholders})"
+            " GROUP BY c.id HAVING overlap>=?"
+            " ORDER BY overlap DESC, c.id LIMIT ?",
+            (*terms, int(min_overlap), int(limit))).fetchall()
+    return [{"id": f"import-{r[0]}", "category": "imported",
+             "title": r[6], "subject": "导入文档",
+             "core": r[3][:300], "rules": [], "scenarios": "",
+             "pitfalls": "", "system_mapping": "", "tags": ["导入"],
+             "version": r[4], "index_version": r[5],
+             "match_overlap": r[7],
+             "citation": {"document": r[6], "page": r[1],
+                          "chapter": r[2] or "", "chunk_id": r[0],
+                          "doc_version": r[4],
+                          "index_version": r[5]}}
             for r in rows]
 
 
@@ -1280,3 +1320,43 @@ def list_evidence_archive(symbol="", kind="", limit=50):
     with _lock:
         rows = _db().execute(sql, args).fetchall()
     return [_archive_row(r, with_payload=False) for r in rows]
+
+
+# ---- collector round metrics (full-day intraday acceptance) ----
+
+_ROUND_COLS = ("date", "started_at", "finished_at", "ok",
+               "source_path", "fallback_reason", "received",
+               "expected", "quote_time", "collected_at",
+               "quote_lag_secs", "duration_ms", "trading_phase",
+               "error")
+
+
+def save_collector_round(record):
+    """Persist one market-collection attempt for acceptance audit."""
+    values = []
+    for col in _ROUND_COLS:
+        value = (record or {}).get(col)
+        if col == "ok":
+            value = 1 if value else 0
+        values.append(value)
+    with _lock:
+        cur = _db().execute(
+            f"INSERT INTO collector_rounds({','.join(_ROUND_COLS)})"
+            f" VALUES({','.join('?' * len(_ROUND_COLS))})", values)
+        _db().commit()
+        return cur.lastrowid
+
+
+def list_collector_rounds(date):
+    with _lock:
+        rows = _db().execute(
+            f"SELECT id,{','.join(_ROUND_COLS)} FROM collector_rounds"
+            " WHERE date=? ORDER BY started_at, id",
+            (str(date)[:10],)).fetchall()
+    out = []
+    for r in rows:
+        row = {"id": r[0]}
+        row.update(dict(zip(_ROUND_COLS, r[1:])))
+        row["ok"] = bool(row["ok"])
+        out.append(row)
+    return out

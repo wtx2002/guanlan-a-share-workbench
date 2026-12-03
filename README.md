@@ -322,7 +322,29 @@ $env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必
 - 榜单同日多版：同一天多次保存榜单各自成版（version 序号+
   version_id，不覆盖前版），`GET /api/v1/analysis/picks/history`
   带 `version` 取指定版并返回全部版本列表，compare 带
-  `version_from/version_to` 可做盘中排名前后对照。
+  `version_from/version_to` 可做盘中排名前后对照；收益接口
+  `GET/POST /api/v1/research/picks/performance` 同样带 `version`
+  绑定具体版计算（响应注明 version/version_id），不传为最新版。
+- 导入资料进研报：个股新闻关键词命中导入文档章节时（倒排索引
+  词项重叠≥3，按研究时点过滤新闻后匹配），分析卡与研报引用
+  该章节并带章节/页码/文档版本/索引版本；知识库为辅，不加分。
+- 评分样本外对照：`GET /api/v1/research/picks/score-validation`
+  用同一榜单池比较现有评分排序 vs 只按涨幅排序 vs 基准指数的
+  1/5/20 日表现（覆盖率、往返成本 bps 可调）；可用样本
+  （cohort）不足 5 个期限标 insufficient_data、不下结论。
+  池子是已入榜股票，只验证榜内排序、不验证全市场选股。
+- 完整盘中验收：采集器每轮尝试落 `collector_rounds`
+  （完整率 received/expected、报价滞后 collected-quote、耗时、
+  batch/分页回退及原因、拒绝/错误）；`GET
+  /api/v1/system/acceptance?date=YYYY-MM-DD` 或
+  `python -m app.acceptance_cli --date YYYY-MM-DD`（backend 目录）
+  汇总轮次完整率（期望=240 分钟/15 秒=960 轮）、报价滞后
+  p50/p95、分页回退次数、午休恢复（13:00 后首轮延迟）、
+  上午末轮与收盘最后一轮（含 15:00-15:02 补抓）。跑法：交易日
+  09:30 前启动工作台保持采集整日（含午休不关），15:02 后跑
+  汇总命令；每小时自检与聊天监控 15 秒 hook 日志只能旁证
+  进程存活，验收数字以 collector_rounds 为准。无记录的日期
+  返回 insufficient_data，不声称已跑完整交易日。
 - 行情来源记录：走势对照每段行情输出 `source_records`
   （segment/source/granularity/status/fallback_reason），
   个股卡页面可见每段来自哪家、什么粒度、为何切备用源

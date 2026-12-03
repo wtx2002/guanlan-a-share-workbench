@@ -60,6 +60,7 @@ class Collector:
         self._last_minute = None
         self._last_snapshot_minute = None
         self._last_snapshot_id = None
+        self._round = None  # acceptance metrics of current round
 
     def start(self):
         try:
@@ -117,15 +118,38 @@ class Collector:
                 self._stop.wait(20)
                 continue
             started = time.time()
+            self._round = {
+                "date": datetime.now(TZ).date().isoformat(),
+                "started_at": datetime.fromtimestamp(
+                    started, TZ).isoformat(timespec="seconds"),
+                "ok": False, "source_path": "", "fallback_reason": "",
+                "received": None, "expected": None, "quote_time": "",
+                "collected_at": "", "quote_lag_secs": None,
+                "trading_phase": "", "error": ""}
             try:
                 self._collect_market()
                 fails = 0
+                self._round["ok"] = True
                 database.save_health("sina_market", True, int(time.time()),
                                      latency_ms=int((time.time() - started) * 1000))
             except Exception as e:
                 fails += 1
+                self._round["error"] = f"{type(e).__name__}: {e}"[:300]
                 database.save_health("sina_market", False, int(time.time()),
                                      error=f"{type(e).__name__}: {e}")
+            # Acceptance record: every attempt lands in
+            # collector_rounds (completeness / quote lag / fallback
+            # audit for a full trading day); failure to record must
+            # never break collection.
+            try:
+                self._round["finished_at"] = datetime.now(
+                    TZ).isoformat(timespec="seconds")
+                self._round["duration_ms"] = int(
+                    (time.time() - started) * 1000)
+                database.save_collector_round(self._round)
+            except Exception:
+                logger.warning("collector round record failed",
+                               exc_info=True)
             wait = config.MARKET_INTERVAL
             if fails:
                 wait = min(300, config.MARKET_INTERVAL * (2 ** min(fails, 4)))
@@ -141,10 +165,15 @@ class Collector:
         rows, expected, expected_total = [], None, None
         if symbols and now_ts - cache_ts <= 36 * 3600:
             expected = symbols
+            if self._round is not None:
+                self._round["source_path"] = "batch"
             try:
                 rows = sina.fetch_quotes_batch(symbols)
-            except Exception:
+            except Exception as e:
                 logger.warning("batch quotes failed, paginated fallback", exc_info=True)
+                if self._round is not None:
+                    self._round["fallback_reason"] = (
+                        f"batch_failed:{type(e).__name__}: {e}")[:300]
                 rows = []
             report = snap.validate_snapshot(
                 rows, expected_symbols=expected,
@@ -153,8 +182,17 @@ class Collector:
             if report is not None and not report["ok"]:
                 logger.warning("batch snapshot rejected %s, paginated fallback",
                                report["reasons"])
+                if self._round is not None:
+                    self._round["fallback_reason"] = (
+                        "batch_rejected:"
+                        + ",".join(report["reasons"]))[:300]
                 rows = []
         if not rows:  # fallback: paginated full listing (checked)
+            if self._round is not None:
+                self._round["source_path"] = "paginated_fallback"
+                if not self._round.get("fallback_reason"):
+                    self._round["fallback_reason"] = (
+                        "no_symbol_cache_or_batch_empty")
             rows, expected_total = sina.fetch_symbol_list_checked("hs_a")
             expected = None
             report = snap.validate_snapshot(
@@ -163,6 +201,18 @@ class Collector:
                 collected_at=collected)
             if report["ok"]:
                 database.save_symbols(snap.dedupe_rows(rows), now_ts)
+        if self._round is not None:
+            self._round.update({
+                "received": report.get("received"),
+                "expected": report.get("expected"),
+                "quote_time": str(report.get("quote_time") or ""),
+                "collected_at": str(report.get("collected_at") or ""),
+                "trading_phase": report.get("trading_phase", "")})
+            _qt = snap._parse_time(report.get("quote_time"))
+            _ct = snap._parse_time(report.get("collected_at"))
+            if _qt and _ct:
+                self._round["quote_lag_secs"] = round(
+                    (_ct - _qt).total_seconds(), 3)
         if not report["ok"]:
             # 缺批/错股/重复/时间倒退：不覆盖上一完整快照。
             with self.state.lock:

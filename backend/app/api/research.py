@@ -8,6 +8,7 @@ from ..services import backtest as bt
 from ..services import capital as cap
 from ..services import financial as fin
 from ..services import picks_history
+from ..services import score_validation
 from ..services import stock_search
 from ..state import state
 
@@ -198,7 +199,8 @@ def _parse_benchmark_param(raw):
 def _board_performance(board, date, prices_by_code,
                        benchmark_entry_price, benchmark_prices,
                        benchmark_symbol=(
-                           picks_history.DEFAULT_BENCHMARK_SYMBOL)):
+                           picks_history.DEFAULT_BENCHMARK_SYMBOL),
+                       version=None):
     if board not in picks_history.BOARDS:
         raise HTTPException(400, "unknown board")
     date = date or (database.picks_dates(limit=1) or [""])[0]
@@ -208,7 +210,7 @@ def _board_performance(board, date, prices_by_code,
             benchmark_entry_price=benchmark_entry_price,
             benchmark_prices=benchmark_prices,
             daily_fetcher=DAILY_FETCHER,
-            benchmark_symbol=benchmark_symbol)
+            benchmark_symbol=benchmark_symbol, version=version)
     except ValueError as e:
         raise HTTPException(400, str(e))
     if result is None:
@@ -221,7 +223,8 @@ def picks_performance(board: str = "short", date: str = "",
                       prices: str = "", benchmark_prices: str = "",
                       benchmark_entry_price: float = None,
                       benchmark_symbol: str = (
-                          picks_history.DEFAULT_BENCHMARK_SYMBOL)):
+                          picks_history.DEFAULT_BENCHMARK_SYMBOL),
+                      version: int = None):
     """Without prices, each entry stock is tracked by independent
     daily bars (backtest.fetch_daily) matched to trading-calendar
     target dates (XSHG exchange-calendar sessions; calendar limits
@@ -235,14 +238,14 @@ def picks_performance(board: str = "short", date: str = "",
     return _board_performance(
         board, date, _parse_prices_param(prices),
         benchmark_entry_price, _parse_benchmark_param(benchmark_prices),
-        benchmark_symbol)
+        benchmark_symbol, version=version)
 
 
 @router.post("/api/v1/research/picks/performance")
 def picks_performance_with_prices(payload: dict = Body(...)):
     """Body variant for caller-supplied series: {board?, date?,
     prices?: {code: [closes]}, benchmark_entry_price?,
-    benchmark_prices?: [closes], benchmark_symbol?}. prices omitted
+    benchmark_prices?: [closes], benchmark_symbol?, version?}. prices omitted
     = independent daily bars with calendar-aligned stored-snapshot
     fallback; benchmark omitted = index daily bars (source named
     in the response)."""
@@ -258,7 +261,8 @@ def picks_performance_with_prices(payload: dict = Body(...)):
         str(payload.get("date") or ""), prices,
         payload.get("benchmark_entry_price"), benchmark_prices,
         str(payload.get("benchmark_symbol")
-            or picks_history.DEFAULT_BENCHMARK_SYMBOL))
+            or picks_history.DEFAULT_BENCHMARK_SYMBOL),
+        version=payload.get("version"))
 
 
 @router.get("/api/v1/research/archive")
@@ -281,3 +285,23 @@ def get_archive(archive_id: int):
         evidence_archive.evidence_hash(row["payload"])
         == row["evidence_hash"])
     return row
+
+
+@router.get("/api/v1/research/picks/score-validation")
+def picks_score_validation(board: str = "short", date_from: str = "",
+                           date_to: str = "",
+                           top_n: int = Query(10, ge=1, le=50),
+                           cost_bps: float = Query(15, ge=0, le=200),
+                           benchmark_symbol: str = (
+                               picks_history.DEFAULT_BENCHMARK_SYMBOL)):
+    """Out-of-sample: score ranking vs pct-only ranking vs benchmark
+    on the same stored-board pool, 1/5/20d, with coverage + cost.
+    Insufficient cohorts -> insufficient_data, no conclusion."""
+    try:
+        return score_validation.evaluate(
+            board=board, date_from=date_from, date_to=date_to,
+            top_n=top_n, cost_bps=cost_bps,
+            daily_fetcher=DAILY_FETCHER,
+            benchmark_symbol=benchmark_symbol)
+    except ValueError as e:
+        raise HTTPException(400, str(e))

@@ -27,6 +27,7 @@ from ..services import ai_analysis as ai
 from ..services import analysis_card as card_svc
 from ..services import capital as cap
 from ..services import financial as fin
+from ..services import evidence as evidence_svc
 from ..services import llm_report
 from ..services import picks_history
 from ..services import stock_search
@@ -218,6 +219,23 @@ def _card_context(code, name, moment):
     return anomalies, news
 
 
+def _imported_docs(news, moment=None):
+    """Imported-document chapters matched by the stock's news
+    keywords (as-of filtered first, so a future headline cannot
+    pull a chapter into an earlier replay). Failure degrades to
+    no citations, never blocks the card."""
+    items = (evidence_svc.as_of_filter(news or [], moment)
+             if moment is not None else (news or []))
+    text = " ".join((n.get("text") or "") for n in items[:8])
+    if not text.strip():
+        return []
+    try:
+        return database.kb_match_imported(text, limit=3)
+    except Exception:
+        logger.warning("imported doc match failed", exc_info=True)
+        return []
+
+
 def _financial_capital(code, quote_row, moment=None):
     """Financial check + cached institution map. With a research
     moment, financials are the version disclosed by then
@@ -285,7 +303,7 @@ def _insufficient_card(identity, moment, reason):
     card = card_svc.build_card(
         quote, financial, news, anomalies, capital, as_of=moment,
         capital_state=capital_state, financial_state=financial_state,
-        snapshot_id=None)
+        snapshot_id=None, imported_docs=_imported_docs(news, moment))
     card["quote"] = quote
     card["score"] = None
     card["verdict"] = "无历史行情快照，无法回放（insufficient_data）"
@@ -293,8 +311,11 @@ def _insufficient_card(identity, moment, reason):
         "无as_of截点及之前的历史行情快照，行情无数据"
         "（insufficient_data），不以当前行情冒充、不编价位；"
         "等快照落库后再回放。")
+    _doc_ev = [e for e in card.get("evidence") or []
+               if e.get("kind") == "imported_document"]
     card["evidence"] = [{"id": "f1", "kind": "missing_data",
-                         "text": reason}]
+                         "text": reason}] + [
+        {**e, "id": f"f{i + 2}"} for i, e in enumerate(_doc_ev)]
     card["risks"] = [reason]
     card["insufficient_data"] = True
     card["data_status"] = "insufficient_data"
@@ -423,7 +444,8 @@ def _build_card(symbol, as_of=None):
     card = card_svc.build_card(
         row, financial, news, anomalies, capital, as_of=moment,
         capital_state=capital_state, financial_state=financial_state,
-        snapshot_id=snapshot_id, trend=trend)
+        snapshot_id=snapshot_id, trend=trend,
+        imported_docs=_imported_docs(news, moment))
     research_as_of = (moment or datetime.now(
         ZoneInfo("Asia/Shanghai"))).isoformat(timespec="seconds")
     card["research_as_of"] = research_as_of

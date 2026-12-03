@@ -11,6 +11,7 @@ from .. import database
 from ..services import alerts as alert_svc
 from ..services import backtest as bt
 from ..services import events as event_bus
+from ..services import acceptance as acceptance_svc
 from ..services import ops as ops_svc
 from ..state import state
 
@@ -160,6 +161,18 @@ def evaluate_alerts():
 @router.get("/api/v1/system/selftest")
 def system_selftest():
     return ops_svc.selftest(state)
+
+
+@router.get("/api/v1/system/acceptance")
+def system_acceptance(date: str = ""):
+    """Full-day intraday acceptance summary from recorded collector
+    rounds (completeness, quote lag, fallbacks, lunch resume, close
+    round). No recorded rounds -> insufficient_data."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    date = date or datetime.now(
+        ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return acceptance_svc.summarize(date)
 
 
 @router.get("/api/v1/push/digest")

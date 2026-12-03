@@ -482,8 +482,12 @@ def board_performance(board, date, prices_by_code=None,
                       benchmark_entry_price=None, benchmark_prices=None,
                       daily_fetcher=None,
                       benchmark_symbol=DEFAULT_BENCHMARK_SYMBOL,
-                      known_holidays=None):
+                      known_holidays=None, version=None):
     """Performance of one stored board (date+board), or None if absent.
+
+    `version` binds the calculation to that same-day board version
+    (intraday before/after comparison); omitted = latest version.
+    The response names the version/version_id actually used.
 
     prices_by_code: optional {code: [subsequent closes]} supplied by
     the caller (legacy positional contract, kept compatible). When
@@ -503,7 +507,8 @@ def board_performance(board, date, prices_by_code=None,
         raise ValueError(
             "benchmark_symbol must carry an exchange prefix, "
             "e.g. sh000001")
-    snap = database.get_picks_snapshot_meta(date, board)
+    snap = database.get_picks_snapshot_meta(date, board,
+                                            version=version)
     if snap is None:
         return None
     items = snap["items"]
@@ -681,6 +686,9 @@ def board_performance(board, date, prices_by_code=None,
         "missing_snapshot_dates": missing,
     }
     return {"date": date, "board": board,
+            "version": snap.get("version"),
+            "version_id": snap.get("version_id"),
+            "version_created_at": snap.get("created_at"),
             "score_version": snap["score_version"],
             "snapshot_id": snap["snapshot_id"],
             "research_as_of": snap["research_as_of"],

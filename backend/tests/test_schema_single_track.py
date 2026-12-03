@@ -37,4 +37,4 @@ def test_pre_alembic_db_upgrade_keeps_data(tmp_path):
     assert notes and notes[0]["title"] == "old"
     version = database._db().execute(
         "SELECT version_num FROM alembic_version").fetchone()[0]
-    assert version == "0009_picks_versions"
+    assert version == "0010_collector_rounds"

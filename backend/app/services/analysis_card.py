@@ -453,7 +453,8 @@ def build_plain_summary(card):
 
 def build_card(quote, financial=None, news=None, anomalies=None,
                capital=None, as_of=None, capital_state=None,
-               financial_state=None, snapshot_id=None, trend=None):
+               financial_state=None, snapshot_id=None, trend=None,
+               imported_docs=None):
     # Shared evidence layer: as-of filter + syndication dedupe +
     # clarification linking, identical rules to the picks board.
     news = evidence_mod.link_clarifications(
@@ -476,7 +477,7 @@ def build_card(quote, financial=None, news=None, anomalies=None,
             capital, capital_state = None, "missing"
     evidence = []
 
-    def ev(kind, text, facts=None):
+    def ev(kind, text, facts=None, citation=None):
         merged, seen = [], set()
         for fact in list(facts or []) + extract_facts(text):
             key = (fact.get("metric"), fact.get("value"),
@@ -484,8 +485,11 @@ def build_card(quote, financial=None, news=None, anomalies=None,
             if key not in seen:
                 seen.add(key)
                 merged.append(fact)
-        evidence.append({"id": f"f{len(evidence) + 1}", "kind": kind,
-                         "text": text, "facts": merged})
+        entry = {"id": f"f{len(evidence) + 1}", "kind": kind,
+                 "text": text, "facts": merged}
+        if citation:
+            entry["citation"] = citation
+        evidence.append(entry)
         return evidence[-1]["id"]
 
     pct = quote.get("pct") or 0
@@ -612,6 +616,30 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         " ".join((n.get("text") or "") for n in news[:5]),
         anomalies[0].get("kind", "") if anomalies else "", limit=4)
 
+    # Imported documents matched from the stock's news keywords:
+    # cited as evidence with chapter/page/document+index version so
+    # the report can point back to the exact imported passage.
+    # Knowledge is auxiliary （人设为底、知识库为辅）: no score effect.
+    imported = []
+    for doc in (imported_docs or [])[:3]:
+        citation = dict(doc.get("citation") or {})
+        citation.setdefault("document", doc.get("title"))
+        citation.setdefault("doc_version", doc.get("version"))
+        citation.setdefault("index_version", doc.get("index_version"))
+        chapter = citation.get("chapter") or ""
+        page = citation.get("page")
+        label = (f"导入文档《{citation.get('document')}》"
+                 + (f" {chapter}" if chapter else "")
+                 + (f" 第{page}页" if page else "")
+                 + f"（文档版本v{citation.get('doc_version')}，"
+                   f"索引版本{citation.get('index_version')}）")
+        excerpt = (doc.get("core") or doc.get("text") or "")[:160]
+        ev("imported_document",
+           label + (f"：{excerpt}" if excerpt else ""),
+           citation=citation)
+        imported.append({**doc, "citation": citation,
+                         "citation_label": label})
+
     risks = []
     if pct >= 9:
         risks.append("接近涨停/高位，情绪沸腾处兑现压力大，"
@@ -651,9 +679,11 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         "score": score, "verdict": verdict,
         "sections": {"financial": fin_section, "news": news_section,
                      "anomalies": anom_section, "capital": cap_section,
-                     "trend": trend_section},
+                     "trend": trend_section,
+                     "imported_documents": imported},
         "trend": trend_section,
-        "knowledge": {"tags": tags, "related": related},
+        "knowledge": {"tags": tags, "related": related,
+                      "imported": imported},
         "risks": risks, "evidence": evidence,
         "snapshot_id": snapshot_id,
         "as_of": str(as_of) if as_of else None,
@@ -674,6 +704,11 @@ def build_report(card):
     fin_ids = [e["id"] for e in card["evidence"] if e["kind"] == "financial"]
     news_ids = [e["id"] for e in card["evidence"] if e["kind"] == "news"]
     cap_ids = [e["id"] for e in card["evidence"] if e["kind"] == "capital"]
+    doc_ids = [e["id"] for e in card["evidence"]
+               if e["kind"] == "imported_document"]
+    doc_labels = [e.get("citation_label") or ""
+                  for e in (card.get("knowledge") or {}).get(
+                      "imported") or []]
     q = card["quote"]
     pct = q.get("pct") or 0
     amount_yi = (q.get("amount") or 0) / 1e8
@@ -742,6 +777,11 @@ def build_report(card):
             + ("相关新闻/公告见证据；传闻标注未证实，澄清否认不作利好。"
                f"{cite(*news_ids[:4])}" if news_ids
                else "暂无关联新闻证据，不把无催化拉升当确定性机会。")
+            + (("导入资料引用：" + "；".join(
+                f"{label}{cite(eid)}"
+                for label, eid in zip(doc_labels, doc_ids) if label)
+                + "。知识库为辅，只作框架参照，不替代行情与财报证据。")
+               if doc_ids and any(doc_labels) else "")
             + "证伪死穴：" + "；".join(card["risks"][:3]) + "。")
 
     # 5 落纪律：姿态+确认/证伪信号+仓位风控。
