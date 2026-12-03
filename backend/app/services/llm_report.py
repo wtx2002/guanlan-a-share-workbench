@@ -19,8 +19,21 @@ card). The response plain_summary field always carries the
 deterministic rule version; the frontend shows the LLM's own plain
 segment inside its text and only falls back to plain_summary when
 the LLM text omits it, so the segment is never shown twice.
+
+Evidence validation (validate_llm_content, pure): LLM output is only
+accepted when (1) every [fN] citation exists in card evidence,
+(2) every amount / percentage / date in the text matches a value
+found in the evidence texts, quote, financial, news or risks
+(unit/format differences tolerated, e.g. 99亿 vs 99.0亿元 vs
+990000万元; sign/direction words are not checked, magnitude is),
+and (3) every key-conclusion sentence carries a citation. Titles,
+风控/免责 sentences and missing-data statements are exempt from (3).
+Any failure falls back to the rule report; the engine_note says
+证据校验失败 and never contains the API key.
 """
 import json
+import math
+import re
 import urllib.parse
 import urllib.request
 
@@ -47,7 +60,12 @@ SYSTEM_PROMPT = (
     "语感冷静克制、短句，不用江湖黑话，不迎合踏空焦虑。"
     "传闻必须标注未证实，澄清否认不作利好，量价信号标注推断；"
     "不预测点数，不喊单，不承诺必涨；缺关键数据明说缺失及影响，"
-    "不编造行情财报数字；结尾只留一句风控提醒。")
+    "不编造行情财报数字。"
+    "每句关键结论（姿态/仓位/离场/证伪及订单等事实判断）句末"
+    "必须带证据编号[fN]，标题与风控提醒句除外；金额、百分比、"
+    "日期只能照抄证据卡已有数值，不得新增或改写，"
+    "否则整篇研报会被后端证据校验拦截并回退规则版；"
+    "结尾只留一句风控提醒。")
 
 
 def llm_configured(cfg=config):
@@ -97,6 +115,295 @@ def _default_transport(url, payload, api_key, timeout):
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
+# ---- evidence validation (pure; no I/O, no mutation) ----
+_NUM = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
+_AMOUNT_RE = re.compile(
+    r"(?P<num>" + _NUM + r")\s*"
+    r"(?P<unit>万亿(?:元|美元|港元|欧元)?|亿(?:元|美元|港元|欧元)?"
+    r"|万(?:元|美元|港元|欧元)?|千元|元|美元|港元|欧元)")
+_PCT_RE = re.compile(
+    r"(?P<num>" + _NUM + r")\s*(?:%|％|个百分点|百分点)"
+    r"|百分之\s*(?P<num2>" + _NUM + r")")
+_CITE_RE = re.compile(r"\[\s*([fF]\d+)\s*\]")
+_BRACKET_RE = re.compile(r"\[([^\]]*)\]")
+_DATE_RES = (
+    # YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+    (re.compile(r"(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)"),
+     ("y", "m", "d")),
+    # YYYY年M月D日 / YYYY年M月
+    (re.compile(r"(?<!\d)(\d{4})年(\d{1,2})月(?:(\d{1,2})日)?"),
+     ("y", "m", "d")),
+    # M月D日 (year unspecified)
+    (re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日"), ("m", "d")),
+    # YYYY-MM (month precision; not the head of a full date)
+    (re.compile(r"(?<!\d)(\d{4})-(\d{1,2})(?![-/\d])"), ("y", "m")),
+)
+_UNIT_SCALE = {"万亿": 1e12, "亿": 1e8, "万": 1e4, "千元": 1e3}
+# A sentence is a "key conclusion" when it carries one of these
+# posture / action / judgement / material-fact markers. Plain
+# methodology or transition sentences are not key conclusions.
+_KEY_MARKERS = (
+    "结论", "综合分", "评分", "纳入观察", "彻底回避", "高危回避",
+    "中性观察", "左侧分批", "右侧趋势", "逢高兑现", "回避", "观察",
+    "买入", "卖出", "加仓", "减仓", "清仓", "离场", "仓位", "止损",
+    "追高", "摊平", "兑现", "证伪", "确认", "排雷未过", "排雷初过",
+    "低估", "高估", "赔率", "拥挤", "强势", "偏弱", "走强", "走弱",
+    "利好", "利空", "催化", "订单", "中标", "签署", "合同", "收购",
+    "减持", "增持", "回购", "定增", "质押", "商誉", "亏损", "盈利",
+    "净利润", "营收", "现金流", "公告", "披露",
+)
+_RISK_MARKERS = ("风控提醒", "风险提示", "风险提醒", "不构成投资建议",
+                 "非投资建议", "不构成买卖", "概率与情景", "仅供参考")
+_MISSING_RE = re.compile(
+    r"(缺|无|暂无|未见)[^。！？]{0,8}(数据|证据|披露)|数据缺失")
+_TITLES = ("大势与风格坐标", "商业本质与A股排雷", "估值与赔率评估",
+           "筹码结构与证伪死穴", "策略纪律与姿态", "大白话总结",
+           "风控提醒", "风险提示", "LLM研报（五维）", "LLM研报", "研报")
+
+
+def _parse_num(text):
+    return float(text.replace(",", ""))
+
+
+def _amount_value(num_text, unit):
+    """(currency, magnitude in base units) for an amount token."""
+    currency = "CNY"
+    for cur, code in (("美元", "USD"), ("港元", "HKD"), ("欧元", "EUR")):
+        if unit.endswith(cur):
+            currency = code
+            unit = unit[:-len(cur)] or "元"
+            break
+    if unit.endswith("元") and unit not in ("千元",):
+        unit = unit[:-1] or "元"
+    return currency, abs(_parse_num(num_text)) * _UNIT_SCALE.get(unit, 1.0)
+
+
+def _extract_amounts(text):
+    return [(m.group(0), *_amount_value(m.group("num"), m.group("unit")))
+            for m in _AMOUNT_RE.finditer(text or "")]
+
+
+def _extract_pcts(text):
+    out = []
+    for m in _PCT_RE.finditer(text or ""):
+        out.append((m.group(0),
+                    abs(_parse_num(m.group("num") or m.group("num2")))))
+    return out
+
+
+def _extract_dates(text):
+    """[(raw, (year|None, month, day|None)), ...], overlaps dropped."""
+    found, spans = [], []
+    for pattern, fields in _DATE_RES:
+        for m in pattern.finditer(text or ""):
+            if any(m.start() < end and start < m.end()
+                   for start, end in spans):
+                continue
+            parts = {"y": None, "m": None, "d": None}
+            for field, value in zip(fields, m.groups()):
+                parts[field] = int(value) if value else None
+            if not (1 <= parts["m"] <= 12
+                    and (parts["d"] is None or 1 <= parts["d"] <= 31)
+                    and (parts["y"] is None or 1900 <= parts["y"] <= 2100)):
+                continue
+            spans.append(m.span())
+            found.append((m.group(0),
+                          (parts["y"], parts["m"], parts["d"])))
+    return found
+
+
+def _citations(text):
+    """Normalised [fN] ids referenced anywhere in bracket groups."""
+    ids = []
+    for group in _BRACKET_RE.findall(text or ""):
+        ids.extend(f"f{int(n[1:])}"
+                   for n in re.findall(r"[fF]\d+", group))
+    return ids
+
+
+def _collect_evidence(card):
+    """Texts + amount/pct/date candidates from the evidence card.
+
+    Sources (per spec): evidence texts, quote, financial, news and
+    risks; anomalies/capital sections are included too as their
+    summaries already appear as evidence entries. Numeric fields are
+    only taken with a unit-bearing key (_yi / amount / price / pct /
+    mktcap in 万元 per Sina), never as bare numbers.
+    """
+    texts, amounts, pcts = [], [], []
+
+    def add_numeric(key, value):
+        k = str(key or "").lower()
+        if k.endswith("_yi"):
+            amounts.append(("CNY", abs(value) * 1e8))
+        elif k in ("mktcap", "nmc"):  # Sina node API unit: 万元
+            amounts.append(("CNY", abs(value) * 1e4))
+        elif k == "amount" or k.endswith("_amount"):
+            amounts.append(("CNY", abs(value)))
+        elif k in ("price", "high", "low", "open", "close",
+                   "prev_close") or k.endswith("_price"):
+            amounts.append(("CNY", abs(value)))
+        elif k in ("pct", "changepercent", "pct_chg", "turnover",
+                   "turnoverratio") or k.endswith(("_pct", "_percent")):
+            pcts.append(abs(value))
+
+    def walk(node, key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                walk(v, key)
+        elif isinstance(node, bool):
+            return
+        elif isinstance(node, (int, float)):
+            add_numeric(key, float(node))
+        elif isinstance(node, str):
+            texts.append(node)
+            try:
+                add_numeric(key, float(node.replace(",", "")))
+            except ValueError:
+                pass
+
+    for item in card.get("evidence") or []:
+        if isinstance(item, dict):
+            walk(item.get("text"))
+    walk(card.get("quote"))
+    sections = card.get("sections") or {}
+    for name in ("financial", "news", "anomalies", "capital"):
+        walk(sections.get(name))
+    walk(card.get("risks"))
+    corpus = "\n".join(texts)
+    amounts.extend((cur, val) for _, cur, val in _extract_amounts(corpus))
+    pcts.extend(val for _, val in _extract_pcts(corpus))
+    dates = [d for _, d in _extract_dates(corpus)]
+    return amounts, pcts, dates
+
+
+def _close(a, b):
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6)
+
+
+def _is_title_line(line):
+    """Heading-only line: markdown/bold/known title/short colon head."""
+    s = line.strip().strip("#>*- ").strip()
+    s = re.sub(r"^\d+[.、)]\s*", "", s)
+    bold = re.fullmatch(r"\*\*(.+)\*\*[:：]?", s)
+    if bold:
+        s = bold.group(1).strip()
+    if s in _TITLES or s.rstrip("：:") in _TITLES:
+        return True
+    if bold or line.strip().startswith("#"):
+        # Heading markup only exempts a real heading, not a bolded
+        # conclusion sentence (noun-phrase heads like 订单情况 pass).
+        strong = ("纳入观察", "回避", "买入", "卖出", "加仓", "减仓",
+                  "清仓", "离场", "仓位", "结论")
+        return len(s) <= 15 and not re.search(r"[。！？]", s) \
+            and not any(m in s for m in strong)
+    # Short head ending in a colon with nothing after it, e.g. 订单情况：
+    return bool(re.fullmatch(r"[^。！？；;]{1,15}[:：]", s))
+
+
+def _sentences(content):
+    """Sentences (。！？/newline delimited), title lines dropped.
+
+    A citation placed right after the full stop (rule-report style
+    "…。[f1]下一句") is bound to the preceding sentence.
+    """
+    segments = []
+    for line in (content or "").splitlines():
+        if not line.strip() or _is_title_line(line):
+            continue
+        s = line.strip()
+        # "策略纪律与姿态：纳入观察。" -> body only. Risk titles keep
+        # their prefix so the 风控 exemption still applies.
+        for title in _TITLES:
+            if title in ("风控提醒", "风险提示"):
+                continue
+            if s.startswith(title) and s[len(title):len(title) + 1] \
+                    in ("：", ":"):
+                s = s[len(title) + 1:].strip()
+                break
+        segments.extend(p for p in re.split(r"(?<=[。！？!?])", s)
+                        if p.strip())
+    out = []
+    for seg in segments:
+        lead = re.match(r"\s*((?:\[\s*[fF]\d+\s*\]\s*)+)(.*)$", seg,
+                        re.DOTALL)
+        if lead and out and lead.group(2).strip():
+            out[-1] += lead.group(1)
+            seg = lead.group(2)
+        elif lead and out and not lead.group(2).strip():
+            out[-1] += lead.group(1)
+            continue
+        out.append(seg.strip())
+    return out
+
+
+def validate_llm_content(content, card):
+    """Pure evidence check of LLM text against the analysis card.
+
+    Returns (ok, errors). Fails when: a cited [fN] is not in card
+    evidence; an amount (99亿/99亿元/1.2万亿/5000万/…), percentage or
+    date (YYYY-MM-DD, YYYY年M月D日, M月D日, YYYY-MM, …) has no
+    matching value in the evidence texts/quote/financial/news/risks
+    (unit and format differences tolerated, values must correspond;
+    a date must match on every field it specifies, so 12月3日 matches
+    evidence 2026-12-03 but 2026-12-03 does not match evidence that
+    only says 12月3日); or a key-conclusion sentence (posture/action/
+    judgement/material-fact markers, see _KEY_MARKERS) carries no
+    citation. Title lines, 风控/免责 sentences and missing-data
+    statements are exempt from the citation rule. Amount/percentage
+    checks compare magnitudes; direction words are not verified.
+    """
+    if not content or not str(content).strip():
+        return False, ["内容为空"]
+    content = str(content)
+    card = card or {}
+    errors = []
+    evidence_ids = {f"f{int(str(e['id'])[1:])}"
+                    for e in card.get("evidence") or []
+                    if isinstance(e, dict)
+                    and re.fullmatch(r"[fF]\d+", str(e.get("id", "")))}
+    for cid in sorted(set(_citations(content)) - evidence_ids,
+                      key=lambda c: int(c[1:])):
+        errors.append(f"引用不存在:[{cid}]")
+    amounts, pcts, dates = _collect_evidence(card)
+    seen = set()
+    for raw, currency, value in _extract_amounts(content):
+        if (currency, value) in seen:
+            continue
+        seen.add((currency, value))
+        if not any(cur == currency and _close(value, cand)
+                   for cur, cand in amounts):
+            errors.append(f"金额无证据对应:{raw.strip()}")
+    seen = set()
+    for raw, value in _extract_pcts(content):
+        if value in seen:
+            continue
+        seen.add(value)
+        if not any(_close(value, cand) for cand in pcts):
+            errors.append(f"百分比无证据对应:{raw.strip()}")
+    seen = set()
+    for raw, (year, month, day) in _extract_dates(content):
+        if (year, month, day) in seen:
+            continue
+        seen.add((year, month, day))
+        if not any((year is None or y == year) and m == month
+                   and (day is None or d == day)
+                   for y, m, d in dates):
+            errors.append(f"日期无证据对应:{raw}")
+    for sentence in _sentences(content):
+        if any(m in sentence for m in _RISK_MARKERS) \
+                or _MISSING_RE.search(sentence):
+            continue
+        if any(m in sentence for m in _KEY_MARKERS) \
+                and not _citations(sentence):
+            snippet = re.sub(r"\s+", "", sentence)[:40]
+            errors.append(f"关键结论句缺证据引用:{snippet}")
+    return not errors, errors
+
+
 def build_report(card, cfg=config, transport=None):
     """Rule report by default; LLM report only when fully configured."""
     rule = card_svc.build_report(card)
@@ -116,6 +423,14 @@ def build_report(card, cfg=config, transport=None):
     except Exception as e:  # never leak the key; fall back honestly
         rule["engine_note"] = (f"LLM调用失败已回退规则引擎"
                                f"（{type(e).__name__}）")
+        return rule
+    ok, errors = validate_llm_content(content, card)
+    if not ok:  # fabricated citation/number or uncited conclusion
+        note = ("LLM研报证据校验失败已回退规则引擎（"
+                + "；".join(errors[:3]) + "）")
+        if cfg.LLM_API_KEY:
+            note = note.replace(cfg.LLM_API_KEY, "***")
+        rule["engine_note"] = note
         return rule
     return {**rule, "engine": "llm",
             "engine_note": f"LLM研报（模型 {cfg.LLM_MODEL}，证据见引用）",

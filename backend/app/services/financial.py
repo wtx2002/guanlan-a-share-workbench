@@ -13,6 +13,20 @@ Verified: 600601 2026三季报 扣非11.60亿、经营现金流11.66亿、
 Each check returns 健康/关注/异常 with the underlying numbers and a
 knowledge-base fundamental entry reference. Missing source data is
 labelled 无数据 — never fabricated. Research aid, not advice.
+
+Canonical wiring (checks == items everywhere): every entry is
+{name, label, detail, status, value, kb, report_period} where label
+is 健康/关注/异常/无数据, status is ok/warn/bad/missing and value
+mirrors label (legacy items used {label: name, value: 健康}). The
+payload carries counts + report_period + reportName (+ report) so
+the analysis card and the frontend read the same fields.
+
+Period alignment: cash-flow / balance-sheet rows must match the main
+table's REPORT_DATE_NAME (or REPORT_DATE). A row from another period
+(e.g. 中报现金流 vs 三季报净利) is labelled 无数据 with 口径不一致 —
+never 健康 — and summary cash-flow/capex stay None until aligned.
+Rows carrying no period field at all (legacy unit samples) are used
+as-is; fetched rows always carry REPORT_DATE + REPORT_DATE_NAME.
 """
 import json
 import threading
@@ -59,8 +73,136 @@ def _yi(v):
     return round(v / 1e8, 2) if v is not None else None
 
 
-def _check(name, label, detail, kb):
-    return {"name": name, "label": label, "detail": detail, "kb": kb}
+STATUS_BY_LABEL = {"健康": "ok", "关注": "warn", "异常": "bad",
+                   "无数据": "missing"}
+LABEL_BY_STATUS = {v: k for k, v in STATUS_BY_LABEL.items()}
+
+
+def _check(name, label, detail, kb, report_period=None):
+    return {"name": name, "label": label, "detail": detail,
+            "status": STATUS_BY_LABEL.get(label, "missing"),
+            "value": label, "kb": kb, "report_period": report_period}
+
+
+def _set_label(check, label):
+    check["label"] = label
+    check["status"] = STATUS_BY_LABEL.get(label, "missing")
+    check["value"] = label
+    return check
+
+
+def normalize_check(item, report_period=None):
+    """One canonical entry from new checks or legacy items input.
+
+    Legacy items look like {label: "经营现金流", value: "健康",
+    status: "ok"} (label held the check name); new checks look like
+    {name, label: 健康, detail, kb}. Both become
+    {name, label, detail, status, value, kb, report_period} with
+    label/status/value mutually consistent.
+    """
+    if not isinstance(item, dict):
+        return None
+    name = item.get("name")
+    label = item.get("label")
+    value = item.get("value")
+    status = item.get("status")
+    if not name and label and label not in STATUS_BY_LABEL:
+        # Legacy shape: label is the check name, value/status the verdict.
+        name = label
+        label = value if value in STATUS_BY_LABEL else \
+            LABEL_BY_STATUS.get(status)
+    if label not in STATUS_BY_LABEL:
+        label = value if value in STATUS_BY_LABEL else \
+            LABEL_BY_STATUS.get(status, "无数据")
+    detail = item.get("detail") or ""
+    if not detail and isinstance(value, str) \
+            and value not in STATUS_BY_LABEL:
+        detail = value
+    return {**item,
+            "name": name or "财报核查项",
+            "label": label,
+            "detail": detail,
+            "status": STATUS_BY_LABEL[label],
+            "value": value if value not in STATUS_BY_LABEL
+                     and value is not None else label,
+            "kb": item.get("kb") or "",
+            "report_period": item.get("report_period")
+                             or item.get("reportPeriod")
+                             or report_period}
+
+
+def normalize_checks(items, report_period=None):
+    return [c for c in (normalize_check(i, report_period)
+                        for i in items or []) if c is not None]
+
+
+def count_checks(items):
+    counts = {"ok": 0, "warn": 0, "bad": 0, "missing": 0}
+    for item in normalize_checks(items):
+        counts[item["status"]] += 1
+    return counts
+
+
+def _period_name(row):
+    return str((row or {}).get("REPORT_DATE_NAME") or "").strip() or None
+
+
+def _period_date(row):
+    raw = str((row or {}).get("REPORT_DATE") or "").strip()
+    return raw[:10] or None
+
+
+def _period_label(row):
+    return _period_name(row) or _period_date(row)
+
+
+def _periods_match(main_row, row):
+    """True/False when comparable, None when no shared period field."""
+    name_a, name_b = _period_name(main_row), _period_name(row)
+    date_a, date_b = _period_date(main_row), _period_date(row)
+    if name_a and name_b and name_a == name_b:
+        return True
+    if date_a and date_b and date_a == date_b:
+        return True
+    if (name_a and name_b) or (date_a and date_b):
+        return False
+    return None
+
+
+def _aligned_row(main_row, rows):
+    """(row, state): row aligned to main's report period, if any.
+
+    state: aligned | misaligned | missing. Rows with no period field
+    at all are legacy samples and only used when no row carries a
+    comparable period; a known other-period row is never substituted.
+    """
+    rows = [r for r in rows or [] if isinstance(r, dict)]
+    if not rows:
+        return None, "missing"
+    comparable = False
+    for row in rows:
+        match = _periods_match(main_row, row)
+        if match is True:
+            return row, "aligned"
+        comparable = comparable or match is False
+    if comparable:
+        return None, "misaligned"
+    return rows[0], "aligned"
+
+
+def _is_prior_year(main_row, row):
+    """True/False/None: row is main's same period one year earlier."""
+    name_a, name_b = _period_name(main_row), _period_name(row)
+    date_a, date_b = _period_date(main_row), _period_date(row)
+    if name_a and name_b and len(name_a) > 4 and len(name_b) > 4 \
+            and name_a[:4].isdigit() and name_b[:4].isdigit():
+        return int(name_b[:4]) == int(name_a[:4]) - 1 \
+            and name_b[4:] == name_a[4:]
+    if date_a and date_b and len(date_a) == 10 and len(date_b) == 10:
+        return date_b[:4].isdigit() and date_a[:4].isdigit() \
+            and int(date_b[:4]) == int(date_a[:4]) - 1 \
+            and date_b[4:] == date_a[4:]
+    return None
 
 
 def build_checks(main, cash, balance, quote=None):
@@ -69,6 +211,7 @@ def build_checks(main, cash, balance, quote=None):
     if not main:
         return checks
     m = main[0]
+    report_period = _period_label(m)
     rev, rev_yoy = _n(m.get("TOTALOPERATEREVE")), _n(m.get("TOTALOPERATEREVETZ"))
     np_, np_yoy = _n(m.get("PARENTNETPROFIT")), _n(m.get("PARENTNETPROFITTZ"))
     kf, kf_yoy = _n(m.get("KCFJCXSYJLR")), _n(m.get("KCFJCXSYJLRTZ"))
@@ -91,16 +234,26 @@ def build_checks(main, cash, balance, quote=None):
         if kf_yoy is not None else "扣非数据无", "fundamental-01"))
     if kf is not None and np_ and np_ > 0 and kf / np_ < 0.7:
         if checks[-1]["label"] == "健康":
-            checks[-1]["label"] = "关注"
+            _set_label(checks[-1], "关注")
         checks[-1]["detail"] += "；非经常性损益占比偏高"
     if kf is not None and kf < 0:
         # Loss narrowing can show positive YoY; never label it 健康.
-        checks[-1]["label"] = "异常"
+        _set_label(checks[-1], "异常")
         checks[-1]["detail"] += "；扣非仍为负（主业亏损）"
 
-    c = cash[0] if cash else {}
+    # Cash flow must be the same report period as the main table;
+    # a cross-period row (中报现金流 vs 三季报净利) is 无数据, not 健康.
+    cash_row, cash_state = _aligned_row(m, cash)
+    cash_period = _period_label(cash[0]) if cash else None
+    cash_mismatch = (f"口径不一致：现金流量表报告期{cash_period or '未知'}"
+                     f"与主表报告期{report_period or '未知'}不一致，"
+                     "不作健康判断")
+    c = cash_row or {}
     ocf, capex = _n(c.get("NETCASH_OPERATE")), _n(c.get("CONSTRUCT_LONG_ASSET"))
-    if ocf is not None and np_:
+    if cash_state == "misaligned":
+        checks.append(_check("现金流含金量", "无数据",
+                             cash_mismatch, "fundamental-03"))
+    elif ocf is not None and np_:
         ratio = ocf / np_
         label = ("健康" if ratio >= 0.8 else "关注" if ratio >= 0.5
                  else "异常") if np_ > 0 else "关注"
@@ -111,7 +264,10 @@ def build_checks(main, cash, balance, quote=None):
     else:
         checks.append(_check("现金流含金量", "无数据",
                              "现金流量表数据缺失", "fundamental-03"))
-    if ocf is not None and capex is not None:
+    if cash_state == "misaligned":
+        checks.append(_check("资本开支与自由现金流", "无数据",
+                             cash_mismatch, "fundamental-03"))
+    elif ocf is not None and capex is not None:
         fcf = ocf - capex
         label = "健康" if fcf >= 0 else "关注" if capex <= 2 * max(ocf, 0) else "异常"
         checks.append(_check(
@@ -120,6 +276,9 @@ def build_checks(main, cash, balance, quote=None):
             f"{_yi(fcf)}亿（经营现金流-资本开支）"
             + ("，扩张期投入大于经营现金流" if fcf < 0 else ""),
             "fundamental-03"))
+    else:
+        checks.append(_check("资本开支与自由现金流", "无数据",
+                             "现金流量表数据缺失", "fundamental-03"))
 
     def trend(key, name, kb, unit="%"):
         vals = [(_n(r.get(key)), r.get("REPORT_DATE_NAME")) for r in main[:4]]
@@ -147,6 +306,9 @@ def build_checks(main, cash, balance, quote=None):
             f"本期{roe:.2f}%"
             + (f"，去年同期{roe_prev:.2f}%" if roe_prev is not None else "")
             + "；季报为累计值不可直接年化", "fundamental-02"))
+    else:
+        checks.append(_check("ROE（累计口径）", "无数据",
+                             "ROE指标缺失", "fundamental-02"))
     zcf = _n(m.get("ZCFZL"))
     if zcf is not None:
         label = "健康" if zcf < 50 else "关注" if zcf <= 70 else "异常"
@@ -154,11 +316,45 @@ def build_checks(main, cash, balance, quote=None):
             "资产负债率", label,
             f"{zcf:.1f}%（金融/地产行业口径不同，需同业对比）",
             "fundamental-01"))
+    else:
+        checks.append(_check("资产负债率", "无数据",
+                             "资产负债率指标缺失", "fundamental-01"))
 
-    b = balance[0] if balance else {}
-    b_prev = balance[4] if len(balance) > 4 else {}
+    # Balance sheet: current row must match the main report period,
+    # and the comparison row must be the same period a year earlier.
+    bal_row, bal_state = _aligned_row(m, balance)
+    bal_period = _period_label(balance[0]) if balance else None
+    b = bal_row or {}
+    b_prev, prev_mismatch = {}, None
+    if bal_row is not None:
+        idx = next(i for i, r in enumerate(balance) if r is bal_row)
+        prior = next((r for r in balance
+                      if r is not bal_row
+                      and _is_prior_year(m, r) is True), None)
+        if prior is not None:
+            b_prev = prior
+        elif idx + 4 < len(balance):
+            cand = balance[idx + 4]
+            if _is_prior_year(m, cand) is False:
+                prev_mismatch = _period_label(cand)
+            else:  # no period fields: legacy positional comparison
+                b_prev = cand
     for key, name in (("ACCOUNTS_RECE", "应收账款"), ("INVENTORY", "存货")):
         cur, prev = _n(b.get(key)), _n(b_prev.get(key))
+        if bal_state == "misaligned":
+            checks.append(_check(
+                f"{name}增速", "无数据",
+                f"口径不一致：资产负债表报告期{bal_period or '未知'}"
+                f"与主表报告期{report_period or '未知'}不一致，"
+                "不作健康判断", "fundamental-01"))
+            continue
+        if prev_mismatch is not None:
+            checks.append(_check(
+                f"{name}增速", "无数据",
+                f"口径不一致：资产负债表去年同期报告期{prev_mismatch}"
+                f"与主表报告期{report_period or '未知'}不对应，"
+                "不作健康判断", "fundamental-01"))
+            continue
         if cur is None or not prev or rev_yoy is None:
             checks.append(_check(f"{name}增速", "无数据",
                                  "资产负债表同期数据缺失", "fundamental-01"))
@@ -189,7 +385,19 @@ def build_checks(main, cash, balance, quote=None):
             f"PE {pe if pe is not None else '无'} / PB "
             f"{pb if pb is not None else '无'}；{extra}",
             "fundamental-05"))
-    return checks
+    return normalize_checks(checks, report_period)
+
+
+def _with_wiring(result, checks):
+    """Attach the unified checks/items/counts/report-name fields."""
+    report_period = result.get("report_period") \
+        or result.get("reportName") or result.get("report")
+    items = normalize_checks(checks, report_period)
+    result.update({"checks": items, "items": items,
+                   "counts": count_checks(items),
+                   "report_period": report_period,
+                   "reportName": report_period, "report": report_period})
+    return result
 
 
 def get_financial_check(code, quote=None, force=False):
@@ -203,10 +411,13 @@ def get_financial_check(code, quote=None, force=False):
         cached = hit[1]
         rows = cached.pop("_rows", None)
         if rows is not None:
-            cached["checks"] = build_checks(
+            _with_wiring(cached, build_checks(
                 rows.get("main") or [], rows.get("cash") or [],
-                rows.get("balance") or [], quote)
+                rows.get("balance") or [], quote))
             cached["_rows"] = rows
+        else:
+            _with_wiring(cached, cached.get("checks")
+                         or cached.get("items") or [])
         return {k: v for k, v in cached.items() if k != "_rows"}
     jobs = {
         "main": ("RPT_F10_FINANCE_MAINFINADATA",
@@ -215,11 +426,11 @@ def get_financial_check(code, quote=None, force=False):
                  "PARENTNETPROFIT,PARENTNETPROFITTZ,KCFJCXSYJLR,"
                  "KCFJCXSYJLRTZ,ROEJQ,XSMLL,XSJLL,ZCFZL,BPS,EPSJB"),
         "cash": ("RPT_F10_FINANCE_GCASHFLOW",
-                 "REPORT_DATE_NAME,NETCASH_OPERATE,CONSTRUCT_LONG_ASSET,"
-                 "NETCASH_INVEST,NETCASH_FINANCE"),
+                 "REPORT_DATE,REPORT_DATE_NAME,NETCASH_OPERATE,"
+                 "CONSTRUCT_LONG_ASSET,NETCASH_INVEST,NETCASH_FINANCE"),
         "balance": ("RPT_F10_FINANCE_GBALANCE",
-                    "REPORT_DATE_NAME,ACCOUNTS_RECE,INVENTORY,"
-                    "TOTAL_ASSETS,TOTAL_LIABILITIES"),
+                    "REPORT_DATE,REPORT_DATE_NAME,ACCOUNTS_RECE,"
+                    "INVENTORY,TOTAL_ASSETS,TOTAL_LIABILITIES"),
     }
     rows, errors = {}, {}
     with ThreadPoolExecutor(max_workers=3) as ex:
@@ -234,10 +445,14 @@ def get_financial_check(code, quote=None, force=False):
     if not main:
         raise RuntimeError(f"financial data unavailable: {errors}")
     m = main[0]
+    # Summary cash-flow/capex only when the cash row is period-aligned
+    # with the main table; cross-period values stay None, not 健康.
+    cash_row, _cash_state = _aligned_row(m, rows.get("cash") or [])
+    cash_aligned = cash_row or {}
     result = {
         "code": code,
         "name": m.get("SECURITY_NAME_ABBR"),
-        "report_period": m.get("REPORT_DATE_NAME"),
+        "report_period": _period_label(m),
         "report_date": (m.get("REPORT_DATE") or "")[:10],
         "notice_date": (m.get("NOTICE_DATE") or "")[:10],
         "summary": {
@@ -247,10 +462,9 @@ def get_financial_check(code, quote=None, force=False):
             "parent_net_profit_yoy": _n(m.get("PARENTNETPROFITTZ")),
             "deducted_net_profit_yi": _yi(_n(m.get("KCFJCXSYJLR"))),
             "deducted_net_profit_yoy": _n(m.get("KCFJCXSYJLRTZ")),
-            "operating_cashflow_yi": _yi(_n((rows.get("cash") or [{}])[0]
-                                            .get("NETCASH_OPERATE"))),
-            "capex_yi": _yi(_n((rows.get("cash") or [{}])[0]
-                               .get("CONSTRUCT_LONG_ASSET"))),
+            "operating_cashflow_yi": _yi(
+                _n(cash_aligned.get("NETCASH_OPERATE"))),
+            "capex_yi": _yi(_n(cash_aligned.get("CONSTRUCT_LONG_ASSET"))),
             "roe": _n(m.get("ROEJQ")), "gross_margin": _n(m.get("XSMLL")),
             "net_margin": _n(m.get("XSJLL")),
             "debt_ratio": _n(m.get("ZCFZL")),
@@ -263,6 +477,7 @@ def get_financial_check(code, quote=None, force=False):
         .strftime("%Y-%m-%d %H:%M:%S"),
         "disclaimer": DISCLAIMER,
     }
+    _with_wiring(result, result["checks"])
     result["_rows"] = rows
     with _lock:
         _cache[code] = (now, result)

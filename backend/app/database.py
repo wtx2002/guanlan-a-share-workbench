@@ -388,14 +388,24 @@ def anomaly_stats(date="", kind=""):
             "top_stocks": top(stocks), "top_sectors": top(sectors)}
 
 
-def save_picks_snapshot(date, board, items):
+def save_picks_snapshot(date, board, items, score_version="unknown",
+                        snapshot_id="unknown", research_as_of="unknown"):
+    """Store one board for a date, stamped with the scoring version /
+    market snapshot / research as-of that produced it ('unknown' when
+    the payload did not carry them; never guessed)."""
     with _lock:
         _db().execute(
-            "INSERT INTO picks_snapshots(date,board,payload,created_at)"
-            " VALUES(?,?,?,?) ON CONFLICT(date,board) DO UPDATE SET"
-            " payload=excluded.payload, created_at=excluded.created_at",
+            "INSERT INTO picks_snapshots(date,board,payload,created_at,"
+            "score_version,snapshot_id,research_as_of)"
+            " VALUES(?,?,?,?,?,?,?) ON CONFLICT(date,board) DO UPDATE SET"
+            " payload=excluded.payload, created_at=excluded.created_at,"
+            " score_version=excluded.score_version,"
+            " snapshot_id=excluded.snapshot_id,"
+            " research_as_of=excluded.research_as_of",
             (date, board, json.dumps(items, ensure_ascii=False),
-             int(time.time())))
+             int(time.time()), str(score_version or "unknown"),
+             str(snapshot_id or "unknown"),
+             str(research_as_of or "unknown")))
         _db().commit()
 
 
@@ -413,6 +423,183 @@ def get_picks_snapshot(date, board):
             "SELECT payload FROM picks_snapshots WHERE date=? AND board=?",
             (date, board)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def _picks_snapshot_row(r):
+    return {"date": r[0], "board": r[1],
+            "items": json.loads(r[2] or "[]"), "created_at": r[3],
+            "score_version": r[4] or "unknown",
+            "snapshot_id": r[5] or "unknown",
+            "research_as_of": r[6] or "unknown"}
+
+
+_PICKS_COLS = ("date,board,payload,created_at,score_version,"
+               "snapshot_id,research_as_of")
+
+
+def get_picks_snapshot_meta(date, board):
+    """Snapshot items + scoring metadata, or None if absent."""
+    with _lock:
+        row = _db().execute(
+            f"SELECT {_PICKS_COLS} FROM picks_snapshots"
+            " WHERE date=? AND board=?", (date, board)).fetchone()
+    return _picks_snapshot_row(row) if row else None
+
+
+def list_picks_snapshots(board, date_from="", date_to=""):
+    """All snapshots for a board in [date_from, date_to], date-ascending
+    (empty bound = open). Used to derive post-entry prices from later
+    stored boards."""
+    sql = (f"SELECT {_PICKS_COLS} FROM picks_snapshots WHERE board=?")
+    args = [board]
+    if date_from:
+        sql += " AND date>=?"
+        args.append(date_from)
+    if date_to:
+        sql += " AND date<=?"
+        args.append(date_to)
+    sql += " ORDER BY date ASC"
+    with _lock:
+        rows = _db().execute(sql, args).fetchall()
+    return [_picks_snapshot_row(r) for r in rows]
+
+
+# ---- research hypotheses (falsifiable per-stock claims) ----
+
+HYPOTHESIS_STATUSES = ("open", "confirmed", "refuted",
+                       "inconclusive", "closed")
+
+_HYPOTHESIS_COLS = ("id,symbol,code,hypothesis,confirm_conditions,"
+                    "refute_conditions,outcome,status,evidence_refs,"
+                    "created_at,updated_at")
+
+
+def _evidence_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return [value] if value else []
+        return parsed if isinstance(parsed, list) else [parsed]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _hypothesis_row(r):
+    return {"id": r[0], "symbol": r[1] or "", "code": r[2] or "",
+            "hypothesis": r[3] or "",
+            "confirm_conditions": r[4] or "",
+            "refute_conditions": r[5] or "", "outcome": r[6] or "",
+            "status": r[7] or "open",
+            "evidence_refs": _evidence_list(r[8]),
+            "created_at": r[9], "updated_at": r[10]}
+
+
+def _check_hypothesis_status(status):
+    if status not in HYPOTHESIS_STATUSES:
+        raise ValueError(
+            f"unknown hypothesis status: {status!r}"
+            f" (expected one of {', '.join(HYPOTHESIS_STATUSES)})")
+    return status
+
+
+def create_hypothesis(symbol="", code="", hypothesis="",
+                      confirm_conditions="", refute_conditions="",
+                      outcome="", status="open", evidence_refs=None,
+                      ts=None):
+    _check_hypothesis_status(status)
+    now = int(ts if ts is not None else time.time())
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO research_hypotheses(symbol,code,hypothesis,"
+            "confirm_conditions,refute_conditions,outcome,status,"
+            "evidence_refs,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ((symbol or "").lower(), code or "", hypothesis or "",
+             confirm_conditions or "", refute_conditions or "",
+             outcome or "", status,
+             json.dumps(_evidence_list(evidence_refs),
+                        ensure_ascii=False), now, now))
+        _db().commit()
+        row = _db().execute(
+            f"SELECT {_HYPOTHESIS_COLS} FROM research_hypotheses"
+            " WHERE id=?", (cur.lastrowid,)).fetchone()
+    return _hypothesis_row(row)
+
+
+def get_hypothesis(hypothesis_id):
+    with _lock:
+        row = _db().execute(
+            f"SELECT {_HYPOTHESIS_COLS} FROM research_hypotheses"
+            " WHERE id=?", (hypothesis_id,)).fetchone()
+    return _hypothesis_row(row) if row else None
+
+
+def list_hypotheses(symbol="", code="", status="", limit=100):
+    sql = f"SELECT {_HYPOTHESIS_COLS} FROM research_hypotheses WHERE 1=1"
+    args = []
+    if symbol:
+        sql += " AND symbol=?"
+        args.append(symbol.lower())
+    if code:
+        sql += " AND code=?"
+        args.append(code)
+    if status:
+        sql += " AND status=?"
+        args.append(_check_hypothesis_status(status))
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    with _lock:
+        rows = _db().execute(sql, args).fetchall()
+    return [_hypothesis_row(r) for r in rows]
+
+
+def update_hypothesis(hypothesis_id, symbol=None, code=None,
+                      hypothesis=None, confirm_conditions=None,
+                      refute_conditions=None, outcome=None, status=None,
+                      evidence_refs=None, ts=None):
+    """Partial update; returns the updated row, or None if absent.
+    Fields left as None are untouched (pass '' / [] to clear)."""
+    fields, values = [], []
+    for col, val in (("symbol", symbol.lower() if symbol else symbol),
+                     ("code", code), ("hypothesis", hypothesis),
+                     ("confirm_conditions", confirm_conditions),
+                     ("refute_conditions", refute_conditions),
+                     ("outcome", outcome)):
+        if val is not None:
+            fields.append(f"{col}=?")
+            values.append(val)
+    if status is not None:
+        fields.append("status=?")
+        values.append(_check_hypothesis_status(status))
+    if evidence_refs is not None:
+        fields.append("evidence_refs=?")
+        values.append(json.dumps(_evidence_list(evidence_refs),
+                                 ensure_ascii=False))
+    if not fields:
+        return get_hypothesis(hypothesis_id)
+    fields.append("updated_at=?")
+    values.append(int(ts if ts is not None else time.time()))
+    with _lock:
+        cur = _db().execute(
+            f"UPDATE research_hypotheses SET {','.join(fields)}"
+            " WHERE id=?", (*values, hypothesis_id))
+        _db().commit()
+        if not cur.rowcount:
+            return None
+    return get_hypothesis(hypothesis_id)
+
+
+def delete_hypothesis(hypothesis_id):
+    with _lock:
+        cur = _db().execute(
+            "DELETE FROM research_hypotheses WHERE id=?",
+            (hypothesis_id,))
+        _db().commit()
+        return cur.rowcount > 0
 
 
 # ---- price alerts (turn32 merge; remind only, never place orders) ----
@@ -516,7 +703,7 @@ def table_counts():
     """Row counts for selftest; missing tables report -1."""
     names = ("minute_aggregates", "anomaly_events", "news_events",
              "source_health", "notes", "symbol_cache", "watchlist",
-             "price_alerts", "picks_snapshots")
+             "price_alerts", "picks_snapshots", "research_hypotheses")
     out = {}
     with _lock:
         for name in names:

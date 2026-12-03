@@ -1,8 +1,8 @@
 """AI 自动分析: knowledge-grounded rule scoring for short/long potential.
 
 Transparent rule model distilled from the knowledge base (Livermore key
-points, limit-up ladder, volume-price, Buffett circle of competence /
-margin of safety, Fisher growth stocks, second-level thinking, FOMO and
+points, limit-up ladder, volume-price, Buffett circle of competence,
+Fisher growth stocks, second-level thinking, FOMO and
 disposition-effect risk warnings). Every pick carries its total score
 split into four parts (breakdown), the reasons that produced it,
 related knowledge entries and risk notes:
@@ -21,8 +21,17 @@ Weights are hard-coded in WEIGHTS and echoed in the API payload so the
 page can show them. Any source failing only zeroes its own part and
 marks it missing; the rest of the board still ranks.
 
-Data: Sina hs_a paginated full market + sector tables, 7-source news,
-Eastmoney datacenter billboard/block trades. Cached 60s.
+Data: the collector's validated market snapshot (state.stocks /
+sectors / snapshot, injected by the API layer or a snapshot_provider
+so this module never imports state), 7-source news, Eastmoney
+datacenter billboard/block trades. Only with no usable collector
+snapshot does it pull its own validated batch/paginated quotes, and
+the source is labelled either way. Batch quotes lack turnover/PE/PB/
+market-cap; those fields are filled from the paginated node source
+with per-field provenance (field_provenance: source + observed_at).
+One research_as_of + snapshot_id govern board, card and replay:
+evidence counts only from max(published_at, first_seen_at).
+Cached 60s per snapshot.
 
 Research aid only: not investment advice, never auto-trades.
 """
@@ -47,7 +56,8 @@ DISCLAIMER = ("AI自动分析为知识库规则驱动的透明评分模型，融
               "新闻催化、机构动向与量价信号，仅供研究参考，非投资建议；"
               "不自动下单。传闻未证实只展示不加分，龙虎榜/大宗为盘后披露，"
               "量价信号为推断非真实账户数据。短线榜追高风险大，长线榜"
-              "仅用单日估值与规模粗筛，未核查财报趋势与公司质地。")
+              "仅用单日估值与规模做估值初筛，未核查现金流/盈利质量、"
+              "财报趋势与公司质地，同业/历史估值分位不可得。")
 
 # Transparent fusion weights (shown on the page via the API payload).
 WEIGHTS = {
@@ -78,14 +88,20 @@ WEIGHTS = {
     },
     "volume": {
         "main_entry": 5.0, "dip_buy": 3.0, "main_exit": -7.0,
-        "label": "量价推断：主力进场+5 / 低吸+3 / 主力撤离-7",
+        "baseline_ratio_min": cap.VOLUME_RATIO_MIN,
+        "label": ("量价推断：主力进场+5 / 低吸+3 / 主力撤离-7；"
+                  "有同时间基线时进场/撤离需量比≥1.2倍，"
+                  "无基线为绝对成交额口径、不称真实放量"),
     },
     "market": {
         "label": ("行情分沿用知识库规则：短线=动量+成交额+健康换手+贴近"
                   "日高（扣分歧/20cm追高）；长线=市值+流动性+PE/PB估值"
-                  "+温和上涨（剔ST/负PE/高估值/小市值）"),
+                  "初筛+温和上涨（剔ST/负PE/高估值/小市值；PE<15只是"
+                  "估值初筛，未核查现金流/盈利质量）"),
     },
 }
+
+SCORING_VERSION = "guanlan-scoring-v2-20261203"
 
 SHORT_KNOWLEDGE = ["person-01", "ashare-01", "ashare-05",
                    "behavior-13", "behavior-02"]
@@ -105,6 +121,213 @@ def _f(s, key):
 
 def _is_st(name):
     return "ST" in (name or "").upper()
+
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def parse_research_as_of(value):
+    """Parse an as_of value (datetime / 'YYYY-MM-DD HH:MM:SS' / ISO-T /
+    date) into an aware Asia/Shanghai datetime; None if unparseable."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=TZ)
+    text = str(value).strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[:19], fmt).replace(tzinfo=TZ)
+        except ValueError:
+            continue
+    return ev.parse_time(value)
+
+
+def _research_moment(as_of=None, now=None):
+    return (parse_research_as_of(as_of) or parse_research_as_of(now)
+            or datetime.now(TZ))
+
+
+# Batch quotes (collector fast path) have no turnover/PE/PB/mktcap;
+# those come from the paginated node source (see sina.FIELD_SOURCES).
+SUPPLEMENT_FIELDS = tuple(getattr(sina, "NODE_ONLY_FIELDS",
+                                  ("turnover", "per", "pb", "mktcap",
+                                   "nmc")))
+QUOTE_FIELDS = ("price", "pct", "amount", "high", "low", "open",
+                "prev_close")
+
+
+def _field_missing(row, field):
+    value = row.get(field)
+    if value is None or value == "":
+        return True
+    # 0 is not a valid PE/PB/market-cap/turnover reading here; the
+    # batch shape simply omits these keys, node rows use 0 for n/a.
+    return field in SUPPLEMENT_FIELDS and _f(row, field) == 0
+
+
+def enrich_missing_fields(stocks, supplement_rows=None,
+                          primary_source="collector_snapshot",
+                          supplement_source="sina_node_paginated",
+                          primary_as_of=None, supplement_as_of=None,
+                          snapshot_id=None,
+                          supplement_snapshot_id=None):
+    """Copy rows, fill missing turnover/PE/PB/mktcap from supplement
+    rows (matched by symbol, then code), and stamp field_provenance
+    per field: {source, observed_at, snapshot_id, status}. Primary
+    quote fields keep the primary source/time; filled fields carry
+    the supplement source/time; still-missing fields are labelled
+    missing instead of silently posing as same-tick data."""
+    supplement = {}
+    for r in supplement_rows or []:
+        if r.get("symbol"):
+            supplement[str(r["symbol"])] = r
+        if r.get("code"):
+            supplement.setdefault(str(r["code"]), r)
+    out = []
+    for s in stocks or []:
+        row = dict(s)
+        prov = dict(row.get("field_provenance") or {})
+        sup = supplement.get(str(row.get("symbol") or "")) \
+            or supplement.get(str(row.get("code") or "")) or {}
+        primary_time = (row.get("quote_time") or primary_as_of)
+        for field in QUOTE_FIELDS:
+            if field not in prov:
+                prov[field] = {
+                    "source": primary_source,
+                    "observed_at": str(primary_time) if primary_time
+                    else None,
+                    "snapshot_id": snapshot_id,
+                    "status": "missing" if _field_missing(row, field)
+                    else "ok"}
+        for field in SUPPLEMENT_FIELDS:
+            if _field_missing(row, field) and sup \
+                    and not _field_missing(sup, field):
+                row[field] = sup[field]
+                prov[field] = {
+                    "source": supplement_source,
+                    "observed_at": str(sup.get("quote_time")
+                                       or supplement_as_of)
+                    if (sup.get("quote_time") or supplement_as_of)
+                    else None,
+                    "snapshot_id": supplement_snapshot_id,
+                    "status": "filled"}
+            elif field not in prov:
+                prov[field] = {
+                    "source": primary_source
+                    if not _field_missing(row, field) else None,
+                    "observed_at": str(primary_time)
+                    if primary_time
+                    and not _field_missing(row, field) else None,
+                    "snapshot_id": snapshot_id
+                    if not _field_missing(row, field) else None,
+                    "status": "missing" if _field_missing(row, field)
+                    else "ok"}
+        row["field_provenance"] = prov
+        out.append(row)
+    return out
+
+
+def _provenance_summary(stocks):
+    summary = {}
+    for field in QUOTE_FIELDS + SUPPLEMENT_FIELDS:
+        sources, statuses, observed = set(), {}, set()
+        for s in stocks or []:
+            entry = (s.get("field_provenance") or {}).get(field) or {}
+            if entry.get("source"):
+                sources.add(entry["source"])
+            status = entry.get("status") or "missing"
+            statuses[status] = statuses.get(status, 0) + 1
+            if entry.get("observed_at"):
+                observed.add(str(entry["observed_at"]))
+        summary[field] = {"sources": sorted(sources),
+                          "status_counts": statuses,
+                          "observed_at": sorted(observed)[-1]
+                          if observed else None}
+    return summary
+
+
+# Long-board evidence honesty: the board screens on single-day
+# valuation/size only. Cash-flow and earnings quality are NOT
+# checked here, and peer/history percentiles are unavailable; say so
+# on every long pick instead of implying a quality verdict.
+LONG_MISSING_EVIDENCE = [
+    "现金流质量未核查（经营现金流/自由现金流）",
+    "盈利质量未核查（扣非净利润/应收与存货异常）",
+    "同业估值分位不可得",
+    "历史估值分位不可得",
+]
+
+
+def _long_financial_evidence(stock):
+    provided = stock.get("financial_evidence")
+    if isinstance(provided, dict) and provided.get("status") in (
+            "ok", "已核查"):
+        return ({"status": "ok", "state": "ok",
+                 "detail": provided.get("detail", "已核查"),
+                 "peer_percentile": provided.get(
+                     "peer_percentile", "不可得"),
+                 "history_percentile": provided.get(
+                     "history_percentile", "不可得")},
+                list(provided.get("missing_evidence")
+                     or ["同业估值分位不可得", "历史估值分位不可得"]))
+    return ({"status": "missing", "state": "missing",
+             "detail": ("长线榜仅做估值初筛，未核查现金流/盈利质量；"
+                        "同业/历史估值分位不可得"),
+             "peer_percentile": "不可得",
+             "history_percentile": "不可得"},
+            list(LONG_MISSING_EVIDENCE))
+
+
+# Injectable collector-snapshot provider (API layer registers one
+# reading state; this module never imports state -> no cycle).
+_snapshot_provider = None
+
+
+def set_snapshot_provider(provider):
+    """Register callable -> {stocks, sectors, snapshot} (or state-like
+    object / tuple). Returns the previous provider."""
+    global _snapshot_provider
+    previous, _snapshot_provider = _snapshot_provider, provider
+    return previous
+
+
+def _normalise_bundle(bundle):
+    """-> {stocks: list, sectors: dict, snapshot: report} or None if
+    not a usable validated collector snapshot."""
+    if bundle is None:
+        return None
+    if isinstance(bundle, (list, tuple)) and len(bundle) == 3:
+        stocks, sectors, report = bundle
+    elif isinstance(bundle, dict):
+        stocks = bundle.get("stocks")
+        sectors = bundle.get("sectors") or {}
+        report = bundle.get("snapshot") or bundle.get("report")
+    else:  # state-like object
+        stocks = getattr(bundle, "stocks", None)
+        sectors = getattr(bundle, "sectors", None) or {}
+        report = getattr(bundle, "snapshot", None)
+    if isinstance(stocks, dict):
+        stocks = list(stocks.values())
+    if not stocks or not isinstance(report, dict) \
+            or not report.get("ok") or not report.get("snapshot_id"):
+        return None
+    return {"stocks": [dict(r) for r in stocks],
+            "sectors": dict(sectors or {}),
+            "snapshot": dict(report)}
+
+
+def _collector_bundle(collector_snapshot=None, snapshot_provider=None):
+    bundle = _normalise_bundle(collector_snapshot)
+    if bundle is not None:
+        return bundle
+    provider = snapshot_provider or _snapshot_provider
+    if provider is None:
+        return None
+    try:
+        return _normalise_bundle(provider())
+    except Exception:
+        logger.warning("snapshot provider failed", exc_info=True)
+        return None
 
 
 def short_score(s):
@@ -177,10 +400,11 @@ def long_score(s):
         reasons.append(f"成交{amt / 1e8:.1f}亿")
     if per < 15:
         score += 14
-        reasons.append(f"PE{per:.1f}低估（安全边际）")
+        reasons.append(f"PE{per:.1f}估值初筛（PE<15，未核查现金流/"
+                       "盈利质量）")
     elif per < 25:
         score += 10
-        reasons.append(f"PE{per:.1f}合理")
+        reasons.append(f"PE{per:.1f}估值初筛（未核查现金流/盈利质量）")
     elif per < 40:
         score += 5
         reasons.append(f"PE{per:.1f}偏高需成长兑现")
@@ -197,6 +421,7 @@ def long_score(s):
         score += 4
         reasons.append(f"换手{turn:.1f}%适中")
     risks.append("低PE可能是周期顶部或价值陷阱，需第二层次思维核查")
+    risks.append("现金流/盈利质量未核查，同业/历史估值分位不可得")
     risks.append("长线须在能力圈内核查财报与护城河（费舍十五点）")
     return round(score, 1), reasons, risks
 
@@ -228,16 +453,20 @@ def _news_linked_codes(item, name_to_code):
     return codes
 
 
-def news_scores(news_items, stocks, now=None):
+def news_scores(news_items, stocks, now=None, as_of=None,
+                snapshot_id=None):
     """Per-code news catalyst score + evidence from last-24h items.
 
     Positive items need catalyst score >= min_catalyst_score; points =
     score * 0.5 * credibility multiplier, capped per item and in total;
     rumor_unverified contributions are additionally capped in aggregate
     and labelled 传闻未证实. Clarification denials subtract instead.
+    as_of is the unified research moment: an item counts only from
+    max(published_at, first_seen_at), so a 14:30-stamped item first
+    seen 15:30 cannot score on a 15:00 board/replay.
     """
     w = WEIGHTS["news"]
-    now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+    now = _research_moment(as_of, now)
     cutoff = now - timedelta(hours=w["window_hours"])
     name_to_code = {str(s.get("name") or ""): str(s.get("code") or "")
                     for s in stocks if s.get("name") and s.get("code")}
@@ -282,7 +511,11 @@ def news_scores(news_items, stocks, now=None):
                 slot["rumor"].append(points)
             else:
                 slot["positive"].append(points)
-            slot["evidence"].append(ev.evidence_item(item, points))
+            entry = ev.evidence_item(item, points,
+                                     snapshot_id=snapshot_id)
+            entry["available_at"] = when.isoformat(timespec="seconds")
+            entry["research_as_of"] = now.isoformat(timespec="seconds")
+            slot["evidence"].append(entry)
     out = {}
     for code, slot in per_code.items():
         # Diminishing returns per extra item (×0.6^n) so one event's
@@ -345,9 +578,14 @@ def institution_score(code, capital_maps):
     return round(score, 1), evidence
 
 
-def volume_score_map(stocks):
-    """量价信号分 per code from the snapshot (inference, not accounts)."""
-    signals = cap.volume_signals(stocks, top=100000)
+def volume_score_map(stocks, baseline=None, sectors=None):
+    """量价信号分 per code from the snapshot (inference, not accounts).
+
+    baseline/sectors pass through to capital.volume_signals: with a
+    same-time baseline, 进场/撤离 require volume ratio >= 1.2 (0.5x
+    never scores 进场); relative_strength vs sector rides along."""
+    signals = cap.volume_signals(stocks, top=100000, baseline=baseline,
+                                 sectors=sectors)
     out = {}
     for kind, points in (("main_entry", WEIGHTS["volume"]["main_entry"]),
                          ("dip_buy", WEIGHTS["volume"]["dip_buy"]),
@@ -355,7 +593,20 @@ def volume_score_map(stocks):
         for row in signals[kind]:
             out[row["code"]] = {"score": points, "evidence": [{
                 "kind": kind, "signal": row["signal"],
-                "reason": row["reason"], "points": points}]}
+                "reason": row["reason"], "points": points,
+                "volume_ratio": row.get("volume_ratio"),
+                "volume_ratio_threshold":
+                    row.get("volume_ratio_threshold"),
+                "volume_basis": row.get("volume_basis"),
+                "is_volume_expansion": row.get("is_volume_expansion"),
+                "relative_strength": row.get("relative_strength"),
+                "sector_pct": row.get("sector_pct"),
+                "sector_name": row.get("sector_name"),
+                "near_high": row.get("near_high"),
+                "distance_to_high_pct":
+                    row.get("distance_to_high_pct"),
+                "high_pct": row.get("high_pct"),
+                "fade_pp": row.get("fade_pp")}]}
     return out
 
 
@@ -369,7 +620,8 @@ def _knowledge_refs(ids):
     return refs
 
 
-def _pick(s, scored, knowledge_ids, fusion):
+def _pick(s, scored, knowledge_ids, fusion, board="short",
+          snapshot_id=None, research_as_of=None):
     market_score, reasons, risks = scored
     code = str(s.get("code") or "")
     breakdown = {"market": {"score": market_score, "missing": False,
@@ -381,7 +633,7 @@ def _pick(s, scored, knowledge_ids, fusion):
                            "missing": fusion["missing"][part],
                            "evidence": slot["evidence"]}
         total += slot["score"]
-    return {
+    pick = {
         "symbol": s.get("symbol", ""), "code": code,
         "name": s.get("name", ""), "price": _f(s, "price"),
         "pct": round(_f(s, "pct"), 2), "amount": _f(s, "amount"),
@@ -391,23 +643,45 @@ def _pick(s, scored, knowledge_ids, fusion):
         "score": round(total, 1), "breakdown": breakdown,
         "reasons": reasons, "risks": risks,
         "knowledge": _knowledge_refs(knowledge_ids),
+        "snapshot_id": snapshot_id,
+        "research_as_of": research_as_of,
+        "field_provenance": s.get("field_provenance") or {},
     }
+    if board == "long":
+        financial_evidence, missing = _long_financial_evidence(s)
+        pick["financial_evidence"] = financial_evidence
+        pick["missing_evidence"] = missing
+    return pick
 
 
 def build_picks(stocks, sectors=None, top=15, news_items=None,
-                capital_maps=None, source_status=None, now=None):
+                capital_maps=None, source_status=None, now=None,
+                as_of=None, snapshot_id=None, baseline=None,
+                snapshot_source=None):
     """Ranking over normalised rows (testable, no network).
 
     news_items / capital_maps are the fusion inputs; when a source is
     absent (None) its part scores 0 and is marked missing, never
-    blocking the board. Volume signals derive from the snapshot."""
+    blocking the board. Volume signals derive from the snapshot.
+    as_of/snapshot_id are the unified research moment + quote
+    snapshot shared with card/replay: news scores only evidence
+    available by max(published, first_seen) <= as_of, and both are
+    echoed as research_as_of/snapshot_id (top level and per pick)."""
+    moment = _research_moment(as_of, now)
+    research_as_of = moment.isoformat(timespec="seconds")
     valid = [s for s in stocks
              if _f(s, "price") > 0 and _f(s, "amount") > 0]
+    # Stamp provenance on copies; rows already enriched keep theirs.
+    valid = enrich_missing_fields(
+        valid, primary_source=snapshot_source or "provided_snapshot",
+        primary_as_of=research_as_of, snapshot_id=snapshot_id)
     fusion = {
-        "news": news_scores(news_items, valid, now=now)
+        "news": news_scores(news_items, valid, now=moment,
+                            as_of=moment, snapshot_id=snapshot_id)
         if news_items is not None else {},
         "institution": {},
-        "volume": volume_score_map(valid),
+        "volume": volume_score_map(valid, baseline=baseline,
+                                   sectors=sectors),
         "missing": {"news": news_items is None,
                     "institution": capital_maps is None,
                     "volume": False},
@@ -425,10 +699,14 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
     for s in valid:
         scored = short_score(s)
         if scored and scored[0] > 0:
-            short.append(_pick(s, scored, SHORT_KNOWLEDGE, fusion))
+            short.append(_pick(s, scored, SHORT_KNOWLEDGE, fusion,
+                               board="short", snapshot_id=snapshot_id,
+                               research_as_of=research_as_of))
         scored = long_score(s)
         if scored and scored[0] > 0:
-            long_.append(_pick(s, scored, LONG_KNOWLEDGE, fusion))
+            long_.append(_pick(s, scored, LONG_KNOWLEDGE, fusion,
+                               board="long", snapshot_id=snapshot_id,
+                               research_as_of=research_as_of))
     short.sort(key=lambda x: -x["score"])
     long_.sort(key=lambda x: -x["score"])
     sector_strength = {"industry": [], "concept": []}
@@ -444,6 +722,12 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
         "stock_count": len(valid),
         "short": short[:top], "long": long_[:top],
         "sector_strength": sector_strength,
+        "research_as_of": research_as_of,
+        "as_of": research_as_of,
+        "scoring_version": SCORING_VERSION,
+        "snapshot_id": snapshot_id,
+        "snapshot_source": snapshot_source,
+        "field_provenance": _provenance_summary(valid),
         "weights": WEIGHTS,
         "source_status": source_status or {
             "news": {"ok": news_items is not None, "errors": {}},
@@ -460,15 +744,95 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
     }
 
 
-def fetch_picks():
-    # PR1: picks consume a validated snapshot, never a partial batch.
+def _needs_supplement(stocks):
+    """Batch-shaped rows omit turnover/PE/PB/mktcap keys entirely."""
+    if not stocks:
+        return False
+    missing = sum(1 for s in stocks
+                  if any(f not in s or s.get(f) is None
+                         for f in SUPPLEMENT_FIELDS))
+    return missing > len(stocks) * 0.1
+
+
+def _fetch_supplement(stocks):
+    """Paginated node rows to fill batch-missing fields, or (None,
+    status). Failure degrades to labelled-missing fields, never to
+    fabricated values and never blocks the board."""
+    if not _needs_supplement(stocks):
+        return None, {"ok": True, "needed": False, "errors": {}}
+    try:
+        rows, _total = sina.fetch_symbol_list_checked("hs_a")
+        return rows, {"ok": True, "needed": True, "count": len(rows),
+                      "source": "sina_node_paginated", "errors": {}}
+    except Exception as e:
+        logger.warning("supplement fetch failed in picks",
+                       exc_info=True)
+        return None, {"ok": False, "needed": True,
+                      "source": "sina_node_paginated",
+                      "errors": {"supplement":
+                                 f"{type(e).__name__}: {e}"}}
+
+
+def _own_validated_snapshot():
+    """No usable collector snapshot: own validated batch quotes when
+    a symbol cache exists, else validated paginated listing.
+    Returns (stocks, report, snapshot_source); a partial/rejected
+    batch never poses as the full market (PR1)."""
+    symbols = None
+    try:
+        from .. import database as _db
+        symbols, _cache_ts = _db.load_symbols()
+    except Exception:
+        logger.warning("symbol cache load failed in picks",
+                       exc_info=True)
+    if symbols:
+        try:
+            rows = sina.fetch_quotes_batch(symbols)
+            report = snap.validate_snapshot(
+                rows, expected_symbols=symbols,
+                collected_at=datetime.now(TZ))
+            if report["ok"]:
+                return (snap.dedupe_rows(rows), report,
+                        "sina_hq_batch_validated")
+            logger.warning("picks batch snapshot rejected %s, "
+                           "paginated fallback", report["reasons"])
+        except Exception:
+            logger.warning("picks batch quotes failed, paginated "
+                           "fallback", exc_info=True)
     raw, total = sina.fetch_symbol_list_checked("hs_a")
     report = snap.validate_snapshot(raw, expected_total=total)
     if not report["ok"]:
         raise RuntimeError(
             f"snapshot rejected {report['reasons']} "
             f"received={report['received']} expected={total}")
-    stocks = snap.dedupe_rows(raw)
+    return (snap.dedupe_rows(raw), report,
+            "sina_node_paginated_validated")
+
+
+def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
+                collector_snapshot=None, baseline=None):
+    """Board over one quote snapshot at one research moment.
+
+    Prefers the collector's validated snapshot (collector_snapshot
+    bundle from the API layer, or the injected snapshot_provider):
+    the board no longer re-pulls paginated quotes when the collector
+    already holds a validated full market. Only with no usable
+    collector snapshot does it pull its own validated batch/paginated
+    quotes. Either way snapshot_source labels the origin, missing
+    turnover/PE/PB/mktcap are filled from the paginated node source
+    with per-field provenance, and news evidence counts only from
+    max(published, first_seen) <= research_as_of."""
+    moment = _research_moment(as_of)
+    bundle = _collector_bundle(collector_snapshot, snapshot_provider)
+    if bundle is not None:
+        stocks_raw = bundle["stocks"]
+        sectors_bundle = bundle["sectors"]
+        report = bundle["snapshot"]
+        snapshot_source = "collector_snapshot"
+    else:
+        stocks_raw, report, snapshot_source = _own_validated_snapshot()
+        sectors_bundle = {}
+    actual_snapshot_id = report.get("snapshot_id")
 
     def _sectors():
         industry, concept = sina.fetch_sectors()
@@ -477,15 +841,33 @@ def fetch_picks():
     # Fusion inputs in parallel; each fails independently into a
     # missing part instead of failing the whole board. News uses
     # min_score=0 so clarification denials (vetoed to 0) still count.
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_sectors = ex.submit(_sectors)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_sectors = None if sectors_bundle else ex.submit(_sectors)
         f_news = ex.submit(news_src.fetch_all_news, 0)
-        f_capital = ex.submit(cap.get_capital_maps, stocks)
+        f_capital = ex.submit(cap.get_capital_maps, stocks_raw)
+        f_supplement = ex.submit(_fetch_supplement, stocks_raw)
+        sectors, sector_source = sectors_bundle, "collector_snapshot"
+        if f_sectors is not None:
+            try:
+                sectors = f_sectors.result(timeout=30)
+                sector_source = "sina_sector_tables"
+            except Exception:
+                logger.warning("sector fetch failed in picks",
+                               exc_info=True)
+                sectors, sector_source = {}, "unavailable"
         try:
-            sectors = f_sectors.result(timeout=30)
-        except Exception:
-            logger.warning("sector fetch failed in picks", exc_info=True)
-            sectors = {}
+            supplement_rows, supplement_status = f_supplement.result(
+                timeout=60)
+        except Exception as e:
+            logger.warning("supplement fetch timed out in picks",
+                           exc_info=True)
+            supplement_rows = None
+            supplement_status = {
+                "ok": False, "needed": True,
+                "source": "sina_node_paginated",
+                "errors": {"supplement": f"{type(e).__name__}: {e}"}}
+        supplement_as_of = datetime.now(TZ).isoformat(
+            timespec="seconds")
         news_items, news_status = None, {"ok": False, "errors": {}}
         try:
             items, errors = f_news.result(timeout=40)
@@ -496,8 +878,7 @@ def fetch_picks():
                 # wins) so scoring cannot use items before the
                 # system actually saw them.
                 from .. import database as _db
-                _now = datetime.now(ZoneInfo("Asia/Shanghai")).strftime(
-                    "%Y-%m-%d %H:%M:%S")
+                _now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
                 for _it in items:
                     try:
                         _seen = _db.news_first_seen(_it.get("hash"))
@@ -519,29 +900,83 @@ def fetch_picks():
             capital_maps = maps if inst_status["ok"] else None
         except Exception as e:
             inst_status["errors"] = {"all": f"{type(e).__name__}: {e}"}
+    stocks = enrich_missing_fields(
+        stocks_raw, supplement_rows,
+        primary_source=snapshot_source,
+        supplement_source="sina_node_paginated",
+        primary_as_of=report.get("quote_time")
+        or report.get("collected_at"),
+        supplement_as_of=supplement_as_of,
+        snapshot_id=actual_snapshot_id)
     data = build_picks(
-        stocks, sectors, news_items=news_items, capital_maps=capital_maps,
-        source_status={"news": news_status, "institution": inst_status,
-                       "volume": {"ok": True, "errors": {}}})
+        stocks, sectors, news_items=news_items,
+        capital_maps=capital_maps,
+        source_status={"news": news_status,
+                       "institution": inst_status,
+                       "volume": {"ok": True, "errors": {}},
+                       "supplement": supplement_status,
+                       "sector": {"ok": bool(sectors),
+                                  "source": sector_source,
+                                  "errors": {}}},
+        now=moment, as_of=moment, snapshot_id=actual_snapshot_id,
+        baseline=baseline, snapshot_source=snapshot_source)
     data["snapshot"] = report
-    data["updated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
-        timespec="seconds")
+    data["snapshot_source"] = snapshot_source
+    data["sector_source"] = sector_source
+    data["supplement_status"] = supplement_status
+    data["requested_snapshot_id"] = snapshot_id
+    data["snapshot_id_match"] = (snapshot_id is None
+                                 or snapshot_id == actual_snapshot_id)
+    if not data["snapshot_id_match"]:
+        data["snapshot_id_warning"] = (
+            f"请求快照{snapshot_id}与实际使用快照"
+            f"{actual_snapshot_id}不一致，以实际快照为准")
+    quote_moment = parse_research_as_of(report.get("quote_time"))
+    if quote_moment and quote_moment > moment:
+        data["snapshot_as_of_warning"] = (
+            "行情快照时间晚于research_as_of，回放口径下行情非当时"
+            "可见，仅新闻证据按as_of过滤")
+    data["updated_at"] = datetime.now(TZ).isoformat(timespec="seconds")
     data["stale"] = False
     return data
 
 
-def get_picks(force=False):
-    """Cached picks; on fetch failure serve stale cache if available."""
+def _bundle_snapshot_id(bundle):
+    if isinstance(bundle, dict):
+        report = bundle.get("snapshot") or bundle.get("report") or {}
+        return report.get("snapshot_id")
+    report = getattr(bundle, "snapshot", None) or {}
+    return report.get("snapshot_id") if isinstance(report, dict) \
+        else None
+
+
+def get_picks(force=False, as_of=None, snapshot_id=None,
+              snapshot_provider=None, collector_snapshot=None,
+              baseline=None):
+    """Cached picks (60s, same snapshot); on fetch failure serve
+    stale cache if available. An explicit as_of replay never reads
+    or poisons the live cache, and a newer collector snapshot_id
+    bypasses a cache built on an older snapshot."""
+    requested_id = snapshot_id or _bundle_snapshot_id(
+        collector_snapshot)
     with _lock:
         fresh = _cache["data"] and time.time() - _cache["ts"] < CACHE_TTL
-        if fresh and not force:
+        if fresh and not force and as_of is None and baseline is None \
+                and (requested_id is None
+                     or _cache["data"].get("snapshot_id")
+                     == requested_id):
             return _cache["data"]
         try:
-            data = fetch_picks()
+            data = fetch_picks(
+                as_of=as_of, snapshot_id=snapshot_id,
+                snapshot_provider=snapshot_provider,
+                collector_snapshot=collector_snapshot,
+                baseline=baseline)
         except Exception:
             logger.warning("picks fetch failed", exc_info=True)
-            if _cache["data"]:
+            if _cache["data"] and as_of is None:
                 return {**_cache["data"], "stale": True}
             raise
-        _cache.update(ts=time.time(), data=data)
+        if as_of is None:
+            _cache.update(ts=time.time(), data=data)
         return data

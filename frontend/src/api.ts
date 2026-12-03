@@ -178,14 +178,25 @@ export interface CapitalSignals {
   stock_count: number; errors: Record<string, string>; disclaimer: string;
 }
 
+// Canonical financial entry: checks and items are the same list.
+// label is 健康/关注/异常/无数据, status ok/warn/bad/missing, value
+// mirrors label (legacy items carried {label: name, value: 健康}).
 export interface FinancialCheckItem {
-  name: string; label: string; detail: string; kb: string;
+  name: string; label: string; detail: string;
+  status: "ok" | "warn" | "bad" | "missing" | string;
+  value: string; kb: string; report_period: string | null;
+}
+export interface FinancialCounts {
+  ok: number; warn: number; bad: number; missing: number;
 }
 export interface FinancialCheck {
   code: string; name: string; report_period: string;
+  reportName: string; report?: string;
   report_date: string; notice_date: string;
   summary: Record<string, number | null>;
   checks: FinancialCheckItem[];
+  items: FinancialCheckItem[];
+  counts: FinancialCounts;
   errors: Record<string, string>;
   source: string; updated_at: string; disclaimer: string;
 }
@@ -243,7 +254,11 @@ export interface AnalysisCard {
   knowledge: { tags: string[];
     related: { id: string; title: string; category: string;
       core: string }[] };
-  sections: { financial: { status: string };
+  sections: { financial: { status: string; state?: string;
+      counts?: FinancialCounts; report?: string | null;
+      reportName?: string | null; report_period?: string | null;
+      items?: FinancialCheckItem[]; checks?: FinancialCheckItem[];
+      summary?: Record<string, number | null> | null };
     news: (NewsItem & { label: string })[];
     capital: { status: string; institution_net_yi?: number } };
 }

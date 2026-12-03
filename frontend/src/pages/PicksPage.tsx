@@ -61,7 +61,7 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                 </section>
                 <section className="two-col">
                   {([["短线潜力榜 Top15（动量/量价/梯队）", picks?.short ?? []],
-                     ["长线潜力榜 Top15（规模/估值/安全边际）", picks?.long ?? []]
+                     ["长线潜力榜 Top15（规模/估值初筛（未核查现金流/盈利质量））", picks?.long ?? []]
                     ] as [string, Pick[]][]).map(([title, items]) => (
                     <div className="card" key={title}>
                       <h3>{title}</h3>

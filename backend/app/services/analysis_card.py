@@ -27,6 +27,7 @@ Persona (analysis-persona.md): 百年金融史视角落地A股的老派实战策
 不编价位。
 """
 from . import evidence as evidence_mod
+from . import financial as financial_mod
 from . import knowledge as kb
 
 CLARIFY_WORDS = ("澄清", "否认", "不实", "未涉及", "无相关")
@@ -158,22 +159,59 @@ def build_card(quote, financial=None, news=None, anomalies=None,
     elif amount_yi < 0.5:
         score -= 5
 
-    fin_section = {**evidence_mod.availability(financial_state or "missing"),
-                   "items": []}
-    if financial and financial.get("items"):
-        counts = financial.get("counts") or {}
-        fin_section = {"status": "已核查", "counts": counts,
-                       "report": financial.get("reportName"),
-                       "items": financial["items"]}
+    # Unified financial wiring: get_financial_check returns checks
+    # (== items) + counts + report_period/reportName; legacy payloads
+    # carry only items/counts/reportName with {label: name,
+    # value: 健康} entries. Both normalize to the same entry shape
+    # {name, label, detail, status, value, kb, report_period} and
+    # every entry lands in the card (display, score, evidence).
+    financial = financial or {}
+    raw_checks = financial.get("checks") or []
+    raw_items = raw_checks or financial.get("items") or []
+    report_period = (financial.get("report_period")
+                     or financial.get("reportName")
+                     or financial.get("report")
+                     or next((i.get("report_period") for i in raw_items
+                              if isinstance(i, dict)
+                              and i.get("report_period")), None))
+    fin_items = financial_mod.normalize_checks(raw_items, report_period)
+    if fin_items:
+        counts = financial_mod.count_checks(fin_items)
+        if not raw_checks and isinstance(financial.get("counts"), dict):
+            # Legacy items payload: its counts are authoritative
+            # (they may cover more checks than the sample items).
+            for key in counts:
+                provided = financial["counts"].get(key)
+                if isinstance(provided, (int, float)):
+                    counts[key] = int(provided)
+        fin_section = {"status": "已核查", "state": "ok",
+                       "counts": counts,
+                       "report": report_period,
+                       "reportName": report_period,
+                       "report_period": report_period,
+                       "items": fin_items, "checks": fin_items}
+        if financial.get("summary") is not None:
+            fin_section["summary"] = financial["summary"]
         score += (counts.get("ok", 0) * 2 - counts.get("bad", 0) * 3
                   - counts.get("warn", 0))
-        bad = [i for i in financial["items"] if i.get("status") == "bad"]
+        bad = [i for i in fin_items if i.get("status") == "bad"]
         ev("financial",
-           f"财报核查{financial.get('reportName') or ''}："
+           f"财报核查{report_period or ''}："
            f"健康{counts.get('ok', 0)}/关注{counts.get('warn', 0)}/"
-           f"异常{counts.get('bad', 0)}"
+           f"异常{counts.get('bad', 0)}/无数据{counts.get('missing', 0)}"
            + ("；异常项：" + "、".join(
-               f"{i['label']}={i['value']}" for i in bad[:4]) if bad else ""))
+               f"{i['name']}={i['label']}" for i in bad[:4]) if bad else ""))
+    else:
+        # No entries -> never claim 已核查 with an empty list.
+        state = financial_state if financial_state not in (None, "ok") \
+            else "missing"
+        fin_section = {**evidence_mod.availability(state),
+                       "counts": {"ok": 0, "warn": 0, "bad": 0,
+                                  "missing": 0},
+                       "report": report_period,
+                       "reportName": report_period,
+                       "report_period": report_period,
+                       "items": [], "checks": []}
 
     news_section = []
     for item in news[:8]:
@@ -266,15 +304,21 @@ def build_report(card):
             "非真实账户数据。")
 
     # 2 先排雷：财报核查是排雷主证据，缺失即明说未排雷。
-    if fin["status"] == "已核查":
-        counts = fin.get("counts") or {}
-        bad = [i for i in fin.get("items") or []
-               if i.get("status") == "bad"]
-        dim2 = (f"财报核查{fin.get('report') or ''}：健康"
+    fin_items = financial_mod.normalize_checks(
+        fin.get("items") or fin.get("checks") or [],
+        fin.get("report_period") or fin.get("reportName")
+        or fin.get("report"))
+    if fin["status"] == "已核查" and fin_items:
+        counts = fin.get("counts") or financial_mod.count_checks(fin_items)
+        bad = [i for i in fin_items if i.get("status") == "bad"]
+        report_period = (fin.get("report_period") or fin.get("reportName")
+                         or fin.get("report") or "")
+        dim2 = (f"财报核查{report_period}：健康"
                 f"{counts.get('ok', 0)}/关注{counts.get('warn', 0)}/"
-                f"异常{counts.get('bad', 0)}。{cite(*fin_ids)}"
+                f"异常{counts.get('bad', 0)}/"
+                f"无数据{counts.get('missing', 0)}。{cite(*fin_ids)}"
                 + ("异常项：" + "、".join(
-                    f"{i['label']}={i['value']}" for i in bad[:4])
+                    f"{i['name']}={i['label']}" for i in bad[:4])
                    + "。排雷未过，不谈潜力。" if bad
                    else "未见异常项，排雷初过，仍看现金流与分红融资比。"))
     else:

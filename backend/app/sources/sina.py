@@ -28,6 +28,34 @@ CONCEPT_URL = "https://vip.stock.finance.sina.com.cn/q/view/newFLJK.php?param=cl
 INDEX_SYMBOLS = ["sh000001", "sz399001", "sz399006", "sh000688",
                  "sh000300", "sh000016", "sh000905", "bj899050"]
 
+# Field provenance (annotation only; row shapes are unchanged).
+# hq.sinajs.cn batch quotes carry price/amount/high/low/open/
+# prev_close/quote_time but NOT turnover/PE/PB/market-cap: those
+# fields exist only on the paginated node source, so consumers that
+# need them must fill them from there and label each field's source
+# and observation time instead of presenting a mixed row as one tick.
+HQ_BATCH_FIELDS = ("symbol", "code", "name", "price", "pct", "amount",
+                   "high", "low", "open", "prev_close", "quote_time")
+NODE_ONLY_FIELDS = ("turnover", "per", "pb", "mktcap", "nmc")
+FIELD_SOURCES = {
+    "price": {"hq_batch": "parts[3]", "node_paginated": "trade"},
+    "pct": {"hq_batch": "derived:price/prev_close-1",
+            "node_paginated": "changepercent"},
+    "amount": {"hq_batch": "parts[9]", "node_paginated": "amount"},
+    "high": {"hq_batch": "parts[4]", "node_paginated": "high"},
+    "low": {"hq_batch": "parts[5]", "node_paginated": "low"},
+    "open": {"hq_batch": "parts[1]", "node_paginated": "open"},
+    "prev_close": {"hq_batch": "parts[2]",
+                   "node_paginated": "settlement"},
+    "quote_time": {"hq_batch": "parts[30]+parts[31]",
+                   "node_paginated": None},
+    "turnover": {"hq_batch": None, "node_paginated": "turnoverratio"},
+    "per": {"hq_batch": None, "node_paginated": "per"},
+    "pb": {"hq_batch": None, "node_paginated": "pb"},
+    "mktcap": {"hq_batch": None, "node_paginated": "mktcap"},
+    "nmc": {"hq_batch": None, "node_paginated": "nmc"},
+}
+
 
 def fetch_text(url, timeout=12, encoding="gbk"):
     req = urllib.request.Request(url, headers=HEADERS)

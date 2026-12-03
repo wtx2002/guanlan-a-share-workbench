@@ -11,8 +11,11 @@ Sources (verified 2026-12-03):
 - 量价信号: inferred from the full-market snapshot only (not real
   account data), rules aligned with the a-share-anomaly hook's
   main_entry / dip_buy / main_exit, adapted to a single snapshot:
-  进场=涨2-7%放量贴近日高; 低吸=强势回踩企稳/探底回升;
-  撤离=放量冲高回落/长上影放量滞涨.
+  进场=涨2-7%贴近日高; 低吸=强势回踩企稳/探底回升;
+  撤离=冲高回落/长上影滞涨. When a same-time-of-day baseline amount
+  is supplied, 进场/撤离 additionally require volume ratio
+  (amount/baseline) >= 1.2; without a baseline the basis is labelled
+  绝对成交额口径 and no real volume-expansion claim is made.
 
 Research aid only: not investment advice, never auto-trades.
 """
@@ -170,12 +173,56 @@ def parse_northbound(data):
     return out
 
 
-def volume_signals(stocks, top=15, baseline=None):
+# Same-time baseline volume-ratio gate for 进场/撤离: below this the
+# amount is not expansion vs the same time of day, however large it
+# looks in absolute terms (0.5x must never trigger 主力进场).
+VOLUME_RATIO_MIN = 1.2
+
+
+def _sector_pct_for(stock, sectors):
+    """(sector_pct, sector_name, basis) from stock field or sectors.
+
+    sectors may be {code: sector row} (collector shape) or a list of
+    sector rows; the stock links via sector_pct directly, or via
+    sector_code/sector/industry_code/sector_name keys."""
+    if stock.get("sector_pct") is not None:
+        return (_f(stock.get("sector_pct")),
+                str(stock.get("sector_name") or ""), "stock.sector_pct")
+    if not sectors:
+        return None, "", "缺板块涨幅，未计算相对强弱"
+    rows = sectors.values() if isinstance(sectors, dict) else sectors
+    by_key = {}
+    if isinstance(sectors, dict):
+        by_key.update({str(k): v for k, v in sectors.items()})
+    for v in rows or []:
+        if not isinstance(v, dict):
+            continue
+        for key in (v.get("code"), v.get("name")):
+            if key:
+                by_key.setdefault(str(key), v)
+    for field in ("sector_code", "sector", "industry_code",
+                  "sector_name", "industry"):
+        key = stock.get(field)
+        if key and str(key) in by_key:
+            sec = by_key[str(key)]
+            return (_f(sec.get("pct")), str(sec.get("name") or ""),
+                    f"sectors[{key}]")
+    return None, "", "缺板块涨幅，未计算相对强弱"
+
+
+def volume_signals(stocks, top=15, baseline=None, sectors=None):
     """量价推断三榜 from one full-market snapshot (not account data).
 
-    baseline: optional {code: same-time-of-day average amount}; when
-    present reasons cite the 放量倍数 vs baseline, otherwise they are
-    explicitly labelled 绝对成交额口径 (not a same-time comparison)."""
+    baseline: optional {code: same-time-of-day average amount}. When
+    a baseline exists for a stock, its volume ratio amount/baseline
+    participates in the decision: 主力进场/主力撤离 require ratio
+    >= VOLUME_RATIO_MIN (1.2); a 0.5x stock never triggers 进场.
+    Without a baseline the row is labelled 绝对成交额口径 and the
+    reason makes no volume-expansion claim. sectors (collector dict
+    or list) or a stock-level sector_pct yields relative_strength
+    (stock pct - sector pct, percentage points). Every row carries
+    checkable fields: volume_ratio, near_high, distance_to_high_pct,
+    high_pct, fade_pp (high_pct - pct), relative_strength."""
     entry, dip, exit_ = [], [], []
     for s in stocks:
         name = str(s.get("name") or "")
@@ -186,31 +233,69 @@ def volume_signals(stocks, top=15, baseline=None):
         prev = _f(s.get("prev_close"))
         if price <= 0 or amt < 1e8 or high <= 0:
             continue
-        base = (baseline or {}).get(str(s.get("code") or ""))
-        vol_note = (f"同时间基线{amt / base:.1f}倍" if base
+        code = str(s.get("code") or "")
+        base = _f((baseline or {}).get(code)) or None
+        ratio = amt / base if base else None
+        # Expansion is only claimable against a same-time baseline.
+        expansion = (ratio >= VOLUME_RATIO_MIN) if ratio is not None \
+            else None
+        vol_note = (f"同时间基线量比{ratio:.2f}倍"
+                    f"（进场/撤离阈值≥{VOLUME_RATIO_MIN}倍）"
+                    if ratio is not None
                     else "绝对成交额口径，未做同时间基线对照")
-        row = {"code": str(s.get("code") or ""), "name": name,
+        sector_pct, sector_name, rs_basis = _sector_pct_for(s, sectors)
+        high_pct = (high / prev - 1) * 100 if prev > 0 else pct
+        distance_to_high = (1 - price / high) * 100
+        row = {"code": code, "name": name,
                "price": price, "pct": round(pct, 2),
                "amount_yi": round(amt / 1e8, 1),
-               "volume_basis": vol_note}
-        high_pct = (high / prev - 1) * 100 if prev > 0 else pct
+               "volume_basis": vol_note,
+               "volume_ratio": round(ratio, 3) if ratio is not None
+               else None,
+               "volume_ratio_threshold": VOLUME_RATIO_MIN,
+               "baseline_amount_yi": round(base / 1e8, 2) if base
+               else None,
+               "is_volume_expansion": expansion,
+               "sector_pct": round(sector_pct, 2)
+               if sector_pct is not None else None,
+               "sector_name": sector_name,
+               "relative_strength": round(pct - sector_pct, 2)
+               if sector_pct is not None else None,
+               "relative_strength_basis": (
+                   "个股涨幅-板块涨幅（百分点）"
+                   if sector_pct is not None else rs_basis),
+               "near_high": price >= high * 0.99,
+               "distance_to_high_pct": round(distance_to_high, 2),
+               "high_pct": round(high_pct, 2),
+               "fade_pp": round(high_pct - pct, 2)}
+        # Shape first, baseline gate second: a shape that fails the
+        # ratio gate is dropped, never reclassified into another list.
         if 2 <= pct <= 7 and amt >= 2e8 and price >= high * 0.99:
+            if expansion is False:
+                continue
             entry.append({**row, "signal": "主力进场（推断）",
-                          "reason": f"涨{pct:.1f}%成交{amt/1e8:.0f}亿贴近日高（{vol_note}）"})
+                          "reason": f"涨{pct:.1f}%成交{amt/1e8:.0f}亿"
+                                    f"贴近日高（{vol_note}）"})
         elif pct >= 3 and price <= high * 0.97 and amt >= 2e8:
+            if expansion is False:
+                continue
             exit_.append({**row, "signal": "主力撤离（推断）",
-                          "reason": f"长上影放量滞涨，收盘低于日高"
-                                    f"{(1-price/high)*100:.1f}%"})
+                          "reason": f"长上影滞涨，距日高"
+                                    f"{distance_to_high:.1f}%（{vol_note}）"})
         elif high_pct >= 7 and pct <= high_pct - 3 and amt >= 1e8:
+            if expansion is False:
+                continue
             exit_.append({**row, "signal": "主力撤离（推断）",
-                          "reason": f"盘中冲高{high_pct:.1f}%回落至{pct:.1f}%放量"})
+                          "reason": f"盘中冲高{high_pct:.1f}%回落至"
+                                    f"{pct:.1f}%（{vol_note}）"})
         elif -3 <= pct <= 1 and open_ > 0 and low < open_ * 0.98 \
                 and price >= open_ and amt >= 2e8:
             dip.append({**row, "signal": "低吸（推断）",
-                        "reason": "探底回升企稳，收复开盘价"})
+                        "reason": f"探底回升企稳，收复开盘价（{vol_note}）"})
         elif pct >= 3 and high * 0.96 <= price <= high * 0.985 and amt >= 2e8:
             dip.append({**row, "signal": "低吸（推断）",
-                        "reason": f"强势股回踩企稳，距日高{(1-price/high)*100:.1f}%"})
+                        "reason": f"强势股回踩企稳，距日高"
+                                  f"{distance_to_high:.1f}%（{vol_note}）"})
     for rows in (entry, dip, exit_):
         rows.sort(key=lambda x: -x["amount_yi"])
     return {"main_entry": entry[:top], "dip_buy": dip[:top],

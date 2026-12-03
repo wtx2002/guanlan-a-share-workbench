@@ -17,14 +17,41 @@ def today_str():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 
+def _meta_value(value):
+    value = str(value).strip() if value is not None else ""
+    return value or "unknown"
+
+
+def picks_metadata(picks):
+    """Scoring provenance of a picks payload.
+
+    Reads top-level scoring_version / snapshot_id / as_of first (the
+    contract for new payloads), then the nested snapshot report /
+    updated_at that current payloads carry. Anything absent is
+    'unknown', never inferred from the date or board contents."""
+    picks = picks or {}
+    snapshot = picks.get("snapshot") or {}
+    return {
+        "score_version": _meta_value(
+            picks.get("scoring_version") or picks.get("score_version")),
+        "snapshot_id": _meta_value(
+            picks.get("snapshot_id") or snapshot.get("snapshot_id")),
+        "research_as_of": _meta_value(
+            picks.get("as_of") or picks.get("research_as_of")
+            or picks.get("updated_at")
+            or snapshot.get("quote_time")),
+    }
+
+
 def save_all(picks, date=None):
     date = date or today_str()
+    meta = picks_metadata(picks)
     saved = {}
     for board in BOARDS:
         items = picks.get(board) or []
-        database.save_picks_snapshot(date, board, items)
+        database.save_picks_snapshot(date, board, items, **meta)
         saved[board] = len(items)
-    return {"date": date, "saved": saved}
+    return {"date": date, "saved": saved, **meta}
 
 
 def _ranked(items):
@@ -99,3 +126,153 @@ def bulletin(date=None):
                  "澄清否认不作利好。")
     return {"date": date, "prev_date": prev, "text": "\n".join(lines),
             "boards": boards, "generated_at": int(time.time())}
+
+
+# ---- board performance: 1/5/20 trading-day return vs benchmark ----
+
+PERFORMANCE_HORIZONS = (1, 5, 20)
+PERFORMANCE_METHOD = (
+    "entry price = price recorded on the board (entry day); "
+    "prices[i] = close i+1 trading days after entry (entry day not "
+    "included); return_pct = price/entry-1; relative_return_pct = "
+    "return_pct - benchmark_return_pct (percentage points, arithmetic "
+    "excess, not a ratio); a horizon with a missing/non-positive "
+    "price or benchmark leg is insufficient_data, never interpolated "
+    "or carried forward")
+
+
+def _positive(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _series(values):
+    """Normalise a price series to floats/None, preserving positions
+    (a gap stays a gap so trading-day alignment is not shifted)."""
+    out = []
+    for v in values or []:
+        if isinstance(v, dict):
+            v = v.get("price", v.get("close"))
+        out.append(_positive(v))
+    return out
+
+
+def compute_performance(entry_price, prices, benchmark_entry_price=None,
+                        benchmark_prices=None,
+                        horizons=PERFORMANCE_HORIZONS):
+    """1/5/20 trading-day absolute + benchmark-relative return.
+
+    prices / benchmark_prices are subsequent trading-day closes in
+    order (first element = entry day +1). Returns per-horizon dicts
+    keyed by str(horizon); insufficient legs are explicit."""
+    entry = _positive(entry_price)
+    series = _series(prices)
+    bench_entry = _positive(benchmark_entry_price)
+    bench = _series(benchmark_prices)
+    out = {}
+    for h in horizons:
+        row = {"horizon_days": h, "status": "insufficient_data",
+               "price": None, "return_pct": None,
+               "benchmark_price": None, "benchmark_return_pct": None,
+               "relative_return_pct": None, "reason": None}
+        price = series[h - 1] if len(series) >= h else None
+        bench_price = bench[h - 1] if len(bench) >= h else None
+        if entry is None:
+            row["reason"] = "invalid_entry_price"
+        elif price is None:
+            row["reason"] = (f"need {h} subsequent trading-day prices,"
+                             f" have {len(series)} usable positions")
+        elif bench_entry is None or bench_price is None:
+            row["price"] = price
+            row["return_pct"] = round((price / entry - 1) * 100, 4)
+            row["reason"] = "benchmark_missing"
+        else:
+            row["status"] = "ok"
+            row["price"] = price
+            row["return_pct"] = round((price / entry - 1) * 100, 4)
+            row["benchmark_price"] = bench_price
+            row["benchmark_return_pct"] = round(
+                (bench_price / bench_entry - 1) * 100, 4)
+            row["relative_return_pct"] = round(
+                row["return_pct"] - row["benchmark_return_pct"], 4)
+        out[str(h)] = row
+    return {"entry_price": entry, "horizons": out,
+            "method": PERFORMANCE_METHOD}
+
+
+def _stored_price_series(board, date, codes):
+    """Post-entry prices derived from later stored snapshots of the
+    same board: one position per later snapshot date (assumed trading
+    days), None where the stock was not on that day's board. A stock
+    dropping off the board therefore yields insufficient_data rather
+    than a silently shortened series."""
+    later = [s for s in database.list_picks_snapshots(board)
+             if s["date"] > date]
+    series = {c: [] for c in codes}
+    for snap in later:
+        by_code = {it.get("code"): it for it in snap["items"]}
+        for code in codes:
+            item = by_code.get(code) or {}
+            series[code].append(_positive(item.get("price")))
+    return series, [s["date"] for s in later]
+
+
+def board_performance(board, date, prices_by_code=None,
+                      benchmark_entry_price=None, benchmark_prices=None):
+    """Performance of one stored board (date+board), or None if absent.
+
+    prices_by_code: optional {code: [subsequent closes]} supplied by
+    the caller; when omitted, prices are derived from later stored
+    snapshots of the same board (see _stored_price_series) and the
+    benchmark must still be supplied explicitly -- no benchmark series
+    is stored, so without one relative returns are insufficient_data
+    with reason benchmark_missing."""
+    snap = database.get_picks_snapshot_meta(date, board)
+    if snap is None:
+        return None
+    items = snap["items"]
+    codes = [it.get("code") for it in items]
+    if prices_by_code is not None:
+        series = {c: (prices_by_code.get(c) or []) for c in codes}
+        source, later_dates = "provided_prices", []
+    else:
+        series, later_dates = _stored_price_series(board, date, codes)
+        source = "stored_snapshots"
+    rows = []
+    for rank, item in enumerate(items, 1):
+        perf = compute_performance(
+            item.get("price"), series.get(item.get("code")),
+            benchmark_entry_price=benchmark_entry_price,
+            benchmark_prices=benchmark_prices)
+        rows.append({"rank": rank, "code": item.get("code"),
+                     "symbol": item.get("symbol", ""),
+                     "name": item.get("name", ""),
+                     "score": item.get("score"),
+                     "entry_price": perf["entry_price"],
+                     "horizons": perf["horizons"]})
+    summary = {}
+    for h in PERFORMANCE_HORIZONS:
+        ok = [r["horizons"][str(h)] for r in rows
+              if r["horizons"][str(h)]["status"] == "ok"]
+        summary[str(h)] = {
+            "horizon_days": h,
+            "status": "ok" if ok else "insufficient_data",
+            "count_ok": len(ok), "count_total": len(rows),
+            "avg_return_pct": (round(sum(r["return_pct"] for r in ok)
+                                     / len(ok), 4) if ok else None),
+            "avg_relative_return_pct": (
+                round(sum(r["relative_return_pct"] for r in ok)
+                      / len(ok), 4) if ok else None),
+        }
+    return {"date": date, "board": board,
+            "score_version": snap["score_version"],
+            "snapshot_id": snap["snapshot_id"],
+            "research_as_of": snap["research_as_of"],
+            "price_source": source, "later_snapshot_dates": later_dates,
+            "benchmark_provided": bool(
+                _positive(benchmark_entry_price) and benchmark_prices),
+            "method": PERFORMANCE_METHOD,
+            "items": rows, "summary": summary}

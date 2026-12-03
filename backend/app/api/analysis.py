@@ -1,5 +1,14 @@
-"""AI picks, analysis card and research-report routes."""
+"""AI picks, analysis card and research-report routes.
+
+Board, card and report share one research moment + quote snapshot:
+picks consume the collector's validated snapshot bundle captured
+atomically here (ai_analysis never imports state), and all three
+routes accept ?as_of= so evidence counts only from
+max(published_at, first_seen_at) <= as_of under the same
+snapshot_id."""
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -16,10 +25,53 @@ from ..state import state
 router = APIRouter()
 
 
-@router.get("/api/v1/analysis/picks")
-def analysis_picks(force: bool = False):
-    try:
+def _collector_bundle():
+    """Atomic copy of the collector's validated snapshot, or None
+    when the collector holds no usable snapshot yet."""
+    with state.lock:
+        report = state.snapshot
+        if not state.stocks or not report or not report.get("ok") \
+                or not report.get("snapshot_id"):
+            return None
+        return {"stocks": [dict(r) for r in state.stocks.values()],
+                "sectors": {k: dict(v)
+                            for k, v in state.sectors.items()},
+                "snapshot": dict(report)}
+
+
+# Other get_picks callers (save/daily, jobs) share the collector
+# snapshot too, without ai_analysis importing state (no cycle).
+ai.set_snapshot_provider(_collector_bundle)
+
+
+def _parse_as_of(as_of):
+    if as_of is None or as_of == "":
+        return None
+    moment = ai.parse_research_as_of(as_of)
+    if moment is None:
+        raise HTTPException(400, f"invalid as_of: {as_of!r}")
+    return moment
+
+
+def _get_picks(force=False, as_of=None):
+    moment = _parse_as_of(as_of)
+    bundle = _collector_bundle()
+    if bundle is None and moment is None:
         return ai.get_picks(force=force)
+    return ai.get_picks(
+        force=force, as_of=moment,
+        snapshot_id=(bundle or {}).get("snapshot", {})
+        .get("snapshot_id"),
+        collector_snapshot=bundle)
+
+
+@router.get("/api/v1/analysis/picks")
+def analysis_picks(force: bool = False,
+                   as_of: str = Query(default=None)):
+    try:
+        return _get_picks(force=force, as_of=as_of)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"analysis data failed: {e}")
 
@@ -27,7 +79,7 @@ def analysis_picks(force: bool = False):
 @router.post("/api/v1/analysis/picks/save")
 def picks_save():
     try:
-        return picks_history.save_all(ai.get_picks())
+        return picks_history.save_all(_get_picks())
     except Exception as e:
         raise HTTPException(502, f"analysis data failed: {e}")
 
@@ -65,7 +117,7 @@ def picks_compare(board: str = "short", date_from: str = "",
 @router.post("/api/v1/analysis/picks/daily")
 def picks_daily():
     try:
-        picks_history.save_all(ai.get_picks())
+        picks_history.save_all(_get_picks())
     except Exception as e:
         raise HTTPException(502, f"analysis data failed: {e}")
     return picks_history.bulletin()
@@ -79,7 +131,8 @@ def picks_bulletin(date: str = ""):
     return result
 
 
-def _build_card(symbol):
+def _build_card(symbol, as_of=None):
+    moment = _parse_as_of(as_of)
     try:
         row = stock_search.resolve_stock(state, symbol)
     except Exception as e:
@@ -88,13 +141,20 @@ def _build_card(symbol):
         raise HTTPException(404, "stock not found in full-market listing")
     code = row["code"]
     with state.lock:
-        anomalies = [a for a in state.anomalies if a.get("code") == code]
+        # Quote row + snapshot_id from the same collector snapshot,
+        # so the card cites the snapshot the board ranked on.
+        snapshot_id = (state.snapshot or {}).get("snapshot_id")
+        if code in state.stocks:
+            row = dict(state.stocks[code])
+        anomalies = [a for a in state.anomalies if a.get("code") == code
+                     and (moment is None
+                          or not a.get("ts")
+                          or a["ts"] <= moment.timestamp())]
         news = [n for n in state.news
                 if any(s.get("symbol", "").endswith(code)
                        for s in n.get("stocks") or [])
                 or (row.get("name") and len(row["name"]) >= 3
                     and row["name"] in (n.get("text") or ""))]
-        stocks = list(state.stocks.values())
     financial, financial_state = None, "missing"
     try:
         financial = fin.get_financial_check(code, quote=row)
@@ -116,19 +176,35 @@ def _build_card(symbol):
             capital_state = "source_down"
         else:
             capital_state = "no_match"
-    return card_svc.build_card(
-        row, financial, news, anomalies, capital,
+    # News evidence is as-of filtered inside build_card by
+    # max(published, first_seen); same snapshot_id as the board.
+    card = card_svc.build_card(
+        row, financial, news, anomalies, capital, as_of=moment,
         capital_state=capital_state, financial_state=financial_state,
-        snapshot_id=(state.snapshot or {}).get("snapshot_id"))
+        snapshot_id=snapshot_id)
+    research_as_of = (moment or datetime.now(
+        ZoneInfo("Asia/Shanghai"))).isoformat(timespec="seconds")
+    card["research_as_of"] = research_as_of
+    card["snapshot_id"] = snapshot_id
+    if moment is not None:
+        card["as_of_note"] = ("新闻/异动按as_of过滤（可用时间="
+                              "max(发布时间,首次见到)）；财报/机构为"
+                              "当前披露口径，非as_of当时快照")
+    return card
 
 
 @router.get("/api/v1/stocks/{symbol}/analysis-card")
-def analysis_card(symbol: str):
-    return _build_card(symbol)
+def analysis_card(symbol: str, as_of: str = Query(default=None)):
+    return _build_card(symbol, as_of=as_of)
 
 
 @router.get("/api/v1/stocks/{symbol}/research-report")
-def research_report(symbol: str):
+def research_report(symbol: str, as_of: str = Query(default=None)):
     # Rule engine by default; LLM only when explicitly configured
     # (see services/llm_report.py and README outbound-scope note).
-    return llm_report.build_report(_build_card(symbol))
+    card = _build_card(symbol, as_of=as_of)
+    report = llm_report.build_report(card)
+    report["research_as_of"] = card["research_as_of"]
+    report["as_of"] = card.get("as_of")
+    report["snapshot_id"] = card["snapshot_id"]
+    return report

@@ -76,6 +76,13 @@ export default function App() {
   const [alertMsg, setAlertMsg] = useState("");
   const ov: Overview | null = overview.data;
   const stockReq = useRef(0);
+  // Financial wiring: checks and items are the same canonical list;
+  // read whichever the payload carries so the list is never blank.
+  const cardFin = card?.sections.financial;
+  const cardFinItems = cardFin?.items?.length
+    ? cardFin.items : cardFin?.checks ?? [];
+  const finCheckItems = finCheck?.checks?.length
+    ? finCheck.checks : finCheck?.items ?? [];
 
   // SSE realtime push (supplements polling; EventSource auto-reconnects)
   useEffect(() => {
@@ -339,10 +346,32 @@ export default function App() {
                   <div className="mt-12">
                     <b>分析卡：综合分{card.score} · {card.verdict}</b>
                     <div className="muted">财报{card.sections.financial.status}
+                      {(cardFin?.report_period || cardFin?.reportName) &&
+                        ` · ${cardFin.report_period || cardFin.reportName}`}
+                      {cardFin?.counts &&
+                        ` · 健康${cardFin.counts.ok}/关注${cardFin.counts.warn}` +
+                        `/异常${cardFin.counts.bad}/无数据${cardFin.counts.missing}`}
                       · 机构{card.sections.capital.status}
                       {card.sections.capital.institution_net_yi != null &&
                         ` 净额${card.sections.capital.institution_net_yi}亿`}
                     </div>
+                    {cardFinItems.length > 0 ? (
+                      <table><tbody>
+                        {cardFinItems.map((c) => (
+                          <tr key={c.name}>
+                            <td>{c.name}</td>
+                            <td className={c.label === "健康" ? "up"
+                              : c.label === "异常" ? "down" : ""}>
+                              <b>{c.label}</b></td>
+                            <td>{c.detail}
+                              {c.kb && <span className="muted"> [{c.kb}]</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody></table>
+                    ) : card.sections.financial.status === "已核查" && (
+                      <div className="muted">财报核查无条目（数据缺失，未编造）</div>
+                    )}
                     {card.sections.news.map((n, i) => (
                       <div className="news-item" key={i}>
                         <span className="tag">{n.label}</span>{n.text}
@@ -371,7 +400,11 @@ export default function App() {
                 </tbody></table>
                 <h4 className="mt-20">财报核查
                   {finCheck && <span className="muted">
-                    {" "}· {finCheck.report_period}（披露 {finCheck.notice_date}）
+                    {" "}· {finCheck.report_period || finCheck.reportName}
+                    （披露 {finCheck.notice_date}）
+                    {finCheck.counts &&
+                      ` · 健康${finCheck.counts.ok}/关注${finCheck.counts.warn}` +
+                      `/异常${finCheck.counts.bad}/无数据${finCheck.counts.missing}`}
                   </span>}</h4>
                 {finError && <div className="muted">
                   财报数据源失败，未编造数据：{finError}</div>}
@@ -379,18 +412,23 @@ export default function App() {
                   <div className="muted">财报核查加载中…</div>}
                 {finCheck && (
                   <>
+                    {finCheckItems.length > 0 ? (
                     <table><tbody>
-                      {finCheck.checks.map((c) => (
+                      {finCheckItems.map((c) => (
                         <tr key={c.name}>
                           <td>{c.name}</td>
                           <td className={c.label === "健康" ? "up"
                             : c.label === "异常" ? "down" : ""}>
                             <b>{c.label}</b></td>
                           <td>{c.detail}
-                            <span className="muted"> [{c.kb}]</span></td>
+                            {c.kb && <span className="muted"> [{c.kb}]</span>}
+                          </td>
                         </tr>
                       ))}
                     </tbody></table>
+                    ) : (
+                      <div className="muted">财报核查无条目（数据缺失，未编造）</div>
+                    )}
                     <div className="muted mt-8">
                       {finCheck.source} · 更新 {finCheck.updated_at} ·
                       {finCheck.disclaimer}</div>
