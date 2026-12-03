@@ -500,6 +500,77 @@ def fetch_sina_minute_bars(symbol, scale=15, datalen=128):
     return parse_sina_minute_bars(text)
 
 
+def parse_ths_time(text):
+    """THS public intraday (quotebridge JSONP) -> minute points.
+
+    Payload: quotebridge_v6_time_hs_002439_last({"hs_002439":
+    {date: "20261203", pre: "14.71", data: "0930,14.49,金额,
+    均价,量;0931,...", dotsCount: 242}}) — one point per minute
+    for the latest session only (no historical minute bars, no
+    per-minute high/low; price is the minute's last price).
+    This is the public web endpoint, not the iFind connector
+    (no account/key involved). Garbage -> []."""
+    raw = str(text or "").strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        payload = json.loads(raw[start:end + 1])
+    except ValueError:
+        return []
+    node = next((v for v in payload.values()
+                 if isinstance(v, dict)), None) \
+        if isinstance(payload, dict) else None
+    if not node:
+        return []
+    day = str(node.get("date") or "")
+    if len(day) != 8 or not day.isdigit():
+        return []
+    date = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    points = []
+    for row in str(node.get("data") or "").split(";"):
+        f = row.split(",")
+        if len(f) < 2 or len(f[0]) != 4 or not f[0].isdigit():
+            continue
+        price = _f(f[1])
+        if not price:
+            continue
+        points.append({
+            "time": f"{date} {f[0][:2]}:{f[0][2:]}:00",
+            "price": price, "close": price,
+            "amount": _f(f[2]) if len(f) > 2 else None,
+            "avg_price": _f(f[3]) if len(f) > 3 else None,
+            "volume": _f(f[4]) if len(f) > 4 else None})
+    points.sort(key=lambda x: x["time"])
+    return points
+
+
+def fetch_ths_time(symbol):
+    """Public THS intraday series for one stock (per-stock only,
+    no batch endpoint; ~1.7-2.3s per request measured
+    2026-12-03). Latest session only."""
+    code = str(symbol or "")[-6:]
+    url = f"https://d.10jqka.com.cn/v6/time/hs_{code}/last.js"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://stockpage.10jqka.com.cn/"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        text = resp.read().decode("utf-8", "replace")
+    return parse_ths_time(text)
+
+
+def _cached_ths(symbol, fetcher):
+    key = ("ths_time", symbol)
+    with _lock:
+        hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
+    result = fetcher(symbol)
+    with _lock:
+        _cache[key] = (time.time(), result)
+    return result
+
+
 def _cached_minute(symbol, fetcher, scale=15, datalen=128):
     key = ("minute", symbol, scale, datalen)
     with _lock:
@@ -515,7 +586,7 @@ def _cached_minute(symbol, fetcher, scale=15, datalen=128):
 def fetch_trend_context(quote, moment=None, sector=None,
                         index_quote=None, daily_fetcher=None,
                         intraday_fetcher=None, baseline_amount=None,
-                        minute_fetcher=None):
+                        minute_fetcher=None, ths_fetcher=None):
     """Gather daily/intraday/sector/index inputs, then compute.
 
     Every leg fails independently into labelled missing data; the
@@ -534,9 +605,11 @@ def fetch_trend_context(quote, moment=None, sector=None,
         return bars, source
 
     def intraday():
-        """Persisted snapshots first; Sina 15-min bars only when
-        no snapshot covers the segment. Returns
-        (points, source, interval_minutes)."""
+        """Chain: persisted snapshots -> THS public 1-min series
+        (latest session only, so only when its date is the
+        moment's date) -> Sina 15-min bars (~8 sessions, covers
+        recent replays). Each leg fails independently into the
+        next. Returns (points, source, interval_minutes)."""
         if intraday_fetcher is not None:
             got = intraday_fetcher(code, moment)
             if isinstance(got, tuple):
@@ -548,6 +621,16 @@ def fetch_trend_context(quote, moment=None, sector=None,
             return points, "persisted_snapshot", None
         if not symbol:
             return [], None, None
+        try:
+            ths = _cached_ths(symbol, ths_fetcher or fetch_ths_time)
+        except Exception:
+            logger.warning("ths intraday failed, trying sina",
+                           exc_info=True)
+            ths = []
+        today = moment.date().isoformat()
+        if ths and any(str(p.get("time") or "")[:10] == today
+                       for p in ths):
+            return ths, "ths_time", 1
         fetcher_m = minute_fetcher or fetch_sina_minute_bars
         bars = _cached_minute(symbol, fetcher_m)
         return bars, "sina_15min" if bars else None, 15

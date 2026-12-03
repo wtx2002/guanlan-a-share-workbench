@@ -272,6 +272,7 @@ def test_fetch_trend_falls_back_to_sina_minute(monkeypatch):
     ctx = trend_svc.fetch_trend_context(
         q, moment=MOMENT,
         daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        ths_fetcher=lambda sym: [],
         minute_fetcher=lambda sym, scale, datalen: bars)
     assert ctx["intraday"]["source"] == "sina_15min"
     assert ctx["intraday"]["high"] == 15.98
@@ -294,6 +295,85 @@ def test_fetch_trend_prefers_persisted_snapshot(monkeypatch):
     ctx = trend_svc.fetch_trend_context(
         q, moment=MOMENT,
         daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        ths_fetcher=lambda sym: (_ for _ in ()).throw(
+            AssertionError("ths fetch must not run")),
         minute_fetcher=_boom)
     assert ctx["intraday"]["source"] == "persisted_snapshot"
     assert ctx["intraday"]["count"] == 1
+
+
+THS_SAMPLE = (
+    'quotebridge_v6_time_hs_002439_last({"hs_002439":'
+    '{"name":"x","pre":"14.71","date":"20261203",'
+    '"data":"0930,14.49,30440592,14.490,2100800;'
+    '1330,15.98,50000000,15.200,3200000;'
+    '1500,15.66,18608800,15.244,1188300",'
+    '"dotsCount":242}})')
+
+
+def test_ths_time_parse_and_cutoff():
+    points = trend_svc.parse_ths_time(THS_SAMPLE)
+    assert len(points) == 3
+    assert points[0]["time"] == "2026-12-03 09:30:00"
+    assert points[1]["price"] == 15.98
+    assert points[-1]["price"] == 15.66
+    assert trend_svc.parse_ths_time("garbage") == []
+    assert trend_svc.parse_ths_time("") == []
+    q, daily = _breakout()
+    q = dict(q, price=15.9, prev_close=14.71, pct=8.09)
+    ctx = trend_svc.compute_trend_context(
+        q, daily_bars=daily, intraday_points=points,
+        intraday_source="ths_time", intraday_interval_minutes=1,
+        moment="2026-12-03 14:00:00")
+    # 15:00 point is after the cutoff.
+    assert ctx["intraday"]["count"] == 2
+    assert ctx["intraday"]["high"] == 15.98
+    assert ctx["intraday"]["source"] == "ths_time"
+    assert "ths_time" in ctx["text"]
+
+
+def test_fetch_trend_ths_before_sina_and_date_gate(monkeypatch):
+    from app import database
+    monkeypatch.setattr(database, "intraday_stock_series",
+                        lambda code, moment: [])
+    monkeypatch.setattr(database, "same_time_amount_baseline",
+                        lambda moment: ({}, {}))
+    trend_svc._cache.clear()
+    q, daily = _breakout()
+    q = dict(q, symbol="sz002439", code="002439")
+    ths_points = trend_svc.parse_ths_time(THS_SAMPLE)
+    ctx = trend_svc.fetch_trend_context(
+        q, moment=MOMENT,
+        daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        ths_fetcher=lambda sym: ths_points,
+        minute_fetcher=lambda sym, scale, datalen: (_ for _ in ())
+        .throw(AssertionError("sina must not run")))
+    assert ctx["intraday"]["source"] == "ths_time"
+    assert ctx["intraday"]["interval_minutes"] == 1
+    assert ctx["sources"]["intraday"] == "ths_time"
+    # THS latest-session date != moment date (replay): fall
+    # through to Sina instead of using the wrong day.
+    trend_svc._cache.clear()
+    bars = [{"time": "2026-12-03 13:30:00", "price": 15.9,
+             "high": 15.98, "low": 15.7, "close": 15.9}]
+    stale = [dict(p, time=p["time"].replace("2026-12-03",
+                                             "2026-12-02"))
+             for p in ths_points]
+    ctx = trend_svc.fetch_trend_context(
+        q, moment=MOMENT,
+        daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        ths_fetcher=lambda sym: stale,
+        minute_fetcher=lambda sym, scale, datalen: bars)
+    assert ctx["intraday"]["source"] == "sina_15min"
+    # THS failure degrades independently to Sina.
+    trend_svc._cache.clear()
+
+    def _ths_boom(sym):
+        raise OSError("ths down")
+
+    ctx = trend_svc.fetch_trend_context(
+        q, moment=MOMENT,
+        daily_fetcher=lambda sym, count=80: (sym, daily, "test"),
+        ths_fetcher=_ths_boom,
+        minute_fetcher=lambda sym, scale, datalen: bars)
+    assert ctx["intraday"]["source"] == "sina_15min"
