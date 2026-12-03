@@ -158,6 +158,11 @@ def delete_hypothesis(hypothesis_id: int):
 
 # ---- picks board performance (1/5/20d vs benchmark) ----
 
+# Injectable daily-bar fetcher seam (tests): None -> picks_history
+# defaults to backtest.fetch_daily. Signature mirrors fetch_daily:
+# fetcher(symbol, count) -> (symbol, bars, source).
+DAILY_FETCHER = None
+
 def _parse_prices_param(raw):
     """prices query param: JSON object {code: [closes...]}."""
     if not raw:
@@ -191,14 +196,21 @@ def _parse_benchmark_param(raw):
 
 
 def _board_performance(board, date, prices_by_code,
-                       benchmark_entry_price, benchmark_prices):
+                       benchmark_entry_price, benchmark_prices,
+                       benchmark_symbol=(
+                           picks_history.DEFAULT_BENCHMARK_SYMBOL)):
     if board not in picks_history.BOARDS:
         raise HTTPException(400, "unknown board")
     date = date or (database.picks_dates(limit=1) or [""])[0]
-    result = picks_history.board_performance(
-        board, date, prices_by_code=prices_by_code,
-        benchmark_entry_price=benchmark_entry_price,
-        benchmark_prices=benchmark_prices)
+    try:
+        result = picks_history.board_performance(
+            board, date, prices_by_code=prices_by_code,
+            benchmark_entry_price=benchmark_entry_price,
+            benchmark_prices=benchmark_prices,
+            daily_fetcher=DAILY_FETCHER,
+            benchmark_symbol=benchmark_symbol)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if result is None:
         raise HTTPException(404, "no snapshot for date/board")
     return result
@@ -207,22 +219,33 @@ def _board_performance(board, date, prices_by_code,
 @router.get("/api/v1/research/picks/performance")
 def picks_performance(board: str = "short", date: str = "",
                       prices: str = "", benchmark_prices: str = "",
-                      benchmark_entry_price: float = None):
-    """Without prices, post-entry prices are derived from later stored
-    snapshots of the same board; relative returns additionally need
-    benchmark_entry_price + benchmark_prices (no benchmark series is
-    stored). See the method field in the response for exact口径."""
+                      benchmark_entry_price: float = None,
+                      benchmark_symbol: str = (
+                          picks_history.DEFAULT_BENCHMARK_SYMBOL)):
+    """Without prices, each entry stock is tracked by independent
+    daily bars (backtest.fetch_daily) matched to trading-calendar
+    target dates (weekdays minus known holidays; calendar limits
+    are stated in the response), falling back per stock to
+    calendar-aligned stored snapshots with missing dates as None
+    gaps, never shifted. Caller prices keep the positional
+    contract. Benchmark: supplied entry+prices keep the original
+    basis; when neither is supplied, index daily bars for
+    benchmark_symbol (default sh000001) are used and named in
+    benchmark_source. See method/calendar in the response."""
     return _board_performance(
         board, date, _parse_prices_param(prices),
-        benchmark_entry_price, _parse_benchmark_param(benchmark_prices))
+        benchmark_entry_price, _parse_benchmark_param(benchmark_prices),
+        benchmark_symbol)
 
 
 @router.post("/api/v1/research/picks/performance")
 def picks_performance_with_prices(payload: dict = Body(...)):
     """Body variant for caller-supplied series: {board?, date?,
     prices?: {code: [closes]}, benchmark_entry_price?,
-    benchmark_prices?: [closes]}. prices omitted = derive from later
-    stored snapshots."""
+    benchmark_prices?: [closes], benchmark_symbol?}. prices omitted
+    = independent daily bars with calendar-aligned stored-snapshot
+    fallback; benchmark omitted = index daily bars (source named
+    in the response)."""
     prices = payload.get("prices")
     if prices is not None and not isinstance(prices, dict):
         raise HTTPException(400, "prices must be an object by code")
@@ -233,4 +256,6 @@ def picks_performance_with_prices(payload: dict = Body(...)):
     return _board_performance(
         str(payload.get("board") or "short"),
         str(payload.get("date") or ""), prices,
-        payload.get("benchmark_entry_price"), benchmark_prices)
+        payload.get("benchmark_entry_price"), benchmark_prices,
+        str(payload.get("benchmark_symbol")
+            or picks_history.DEFAULT_BENCHMARK_SYMBOL))

@@ -2,9 +2,11 @@
 
 Persisted: 1-minute aggregates, anomaly/news events, source health,
 symbol cache, notes, settings, app state (snapshot summary), alert
-cooldowns and watchlist. The full 15-second quote snapshot itself stays
-in memory (5581 stocks x 4/min would be millions of rows/day), but its
-summary and all control state survive restarts.
+cooldowns and watchlist. The collector's validated full-market quote
+snapshot is also persisted throttled to ~1/minute (market_snapshots,
+zlib-compressed bundle, 7-day retention) so as_of replay reads the
+nearest snapshot at/before the cutoff instead of current quotes;
+the 15-second live snapshot itself stays in memory.
 """
 import json
 import logging
@@ -462,6 +464,146 @@ def list_picks_snapshots(board, date_from="", date_to=""):
     with _lock:
         rows = _db().execute(sql, args).fetchall()
     return [_picks_snapshot_row(r) for r in rows]
+
+
+# ---- market snapshots (historical replay; ~1/min, 7-day retention) ----
+
+# One compressed full-market bundle per minute is ~240 rows/trading
+# day; keep 7 calendar days of market data (relative to the newest
+# saved snapshot's as_of, so pruning follows data time, not wall
+# clock) and prune older rows on each save. Daily picks_snapshots
+# remain the long-term board record; this table is for intraday
+# as_of replay of board / card / report quotes.
+MARKET_SNAPSHOT_RETENTION_DAYS = 7
+
+
+def _snapshot_time_str(value):
+    """Normalise a time value to 'YYYY-MM-DD HH:MM:SS' Asia/Shanghai
+    (lexicographically comparable), or None if unparseable."""
+    if value is None or value == "":
+        return None
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Asia/Shanghai")
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=tz)
+        return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+    text = str(value).strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        moment = None
+    if moment is not None:
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=tz)
+        return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[:19], fmt).strftime(
+                "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def save_market_snapshot(snapshot_id, quote_time, stocks, sectors=None,
+                         snapshot=None, indices=None, collected_at=None,
+                         trading_phase="",
+                         retention_days=MARKET_SNAPSHOT_RETENTION_DAYS):
+    """Persist one validated snapshot bundle for as_of replay.
+
+    as_of = quote_time (the market moment the quotes describe), so
+    get_market_snapshot_as_of(cutoff) can only return quotes that
+    existed at/before the cutoff. Payload is zlib-compressed JSON
+    {stocks, sectors, indices, snapshot}. Rows older than
+    retention_days before this snapshot's as_of are pruned.
+    Returns True when stored, False when snapshot_id/quote_time
+    are unusable (never guesses a time)."""
+    as_of = _snapshot_time_str(quote_time)
+    if not snapshot_id or as_of is None:
+        return False
+    import zlib
+    from datetime import datetime, timedelta
+    stock_rows = [dict(r) for r in (stocks or [])]
+    payload = zlib.compress(json.dumps(
+        {"stocks": stock_rows, "sectors": sectors or {},
+         "indices": indices or [], "snapshot": snapshot or {}},
+        ensure_ascii=False).encode("utf-8"))
+    cutoff = (datetime.strptime(as_of, "%Y-%m-%d %H:%M:%S")
+              - timedelta(days=retention_days)).strftime(
+                  "%Y-%m-%d %H:%M:%S")
+    with _lock:
+        _db().execute(
+            "INSERT INTO market_snapshots(snapshot_id,as_of,quote_time,"
+            "collected_at,trading_phase,stock_count,payload,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(snapshot_id) DO UPDATE SET"
+            " as_of=excluded.as_of, quote_time=excluded.quote_time,"
+            " collected_at=excluded.collected_at,"
+            " trading_phase=excluded.trading_phase,"
+            " stock_count=excluded.stock_count,"
+            " payload=excluded.payload, created_at=excluded.created_at",
+            (str(snapshot_id), as_of, as_of,
+             _snapshot_time_str(collected_at), trading_phase or "",
+             len(stock_rows), payload, int(time.time())))
+        _db().execute("DELETE FROM market_snapshots WHERE as_of<?",
+                      (cutoff,))
+        _db().commit()
+    return True
+
+
+def get_market_snapshot_as_of(as_of):
+    """Nearest persisted snapshot with as_of <= cutoff, or None.
+
+    Returns a collector-bundle-shaped dict {stocks, sectors, indices,
+    snapshot:{ok, snapshot_id, quote_time, collected_at, as_of,
+    snapshot_source:'market_snapshots_db'}, snapshot_id, as_of,
+    quote_time, collected_at}. A snapshot after the cutoff is never
+    returned: no historical snapshot means None (insufficient_data
+    upstream), not current quotes in disguise."""
+    cutoff = _snapshot_time_str(as_of)
+    if cutoff is None:
+        return None
+    with _lock:
+        row = _db().execute(
+            "SELECT snapshot_id,as_of,quote_time,collected_at,"
+            "trading_phase,payload FROM market_snapshots"
+            " WHERE as_of<=? ORDER BY as_of DESC, id DESC LIMIT 1",
+            (cutoff,)).fetchone()
+    if not row:
+        return None
+    import zlib
+    raw = row[5]
+    try:
+        text = zlib.decompress(raw).decode("utf-8") \
+            if isinstance(raw, (bytes, bytearray)) else raw
+        bundle = json.loads(text)
+    except (ValueError, zlib.error):
+        logger.warning("market snapshot %s payload unreadable", row[0],
+                       exc_info=True)
+        return None
+    report = dict(bundle.get("snapshot") or {})
+    report.update({"ok": True, "snapshot_id": row[0],
+                   "quote_time": row[2], "collected_at": row[3],
+                   "trading_phase": row[4] or report.get(
+                       "trading_phase", ""),
+                   "as_of": row[1],
+                   "snapshot_source": "market_snapshots_db"})
+    return {"stocks": bundle.get("stocks") or [],
+            "sectors": bundle.get("sectors") or {},
+            "indices": bundle.get("indices") or [],
+            "snapshot": report, "snapshot_id": row[0],
+            "as_of": row[1], "quote_time": row[2],
+            "collected_at": row[3]}
+
+
+def delete_market_snapshot(snapshot_id):
+    with _lock:
+        cur = _db().execute(
+            "DELETE FROM market_snapshots WHERE snapshot_id=?",
+            (str(snapshot_id),))
+        _db().commit()
+        return cur.rowcount > 0
 
 
 # ---- research hypotheses (falsifiable per-stock claims) ----

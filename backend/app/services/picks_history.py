@@ -129,16 +129,67 @@ def bulletin(date=None):
 
 
 # ---- board performance: 1/5/20 trading-day return vs benchmark ----
+#
+# Alignment contract (fix for missing-snapshot shifting / dropouts):
+# * Trading calendar = Mon-Fri weekdays minus KNOWN_HOLIDAYS. No
+#   authoritative A-share holiday table is bundled, so KNOWN_HOLIDAYS
+#   is empty unless the caller injects known_holidays; holidays are
+#   never fabricated. This limitation is stated in every response
+#   (method + calendar fields).
+# * Primary prices are independent daily bars (default
+#   backtest.fetch_daily, injectable via daily_fetcher). A bar's date
+#   is the actual trading day: the horizon price is the bar dated
+#   exactly entry+h trading days, so a stock that dropped off the
+#   board keeps being tracked and a missing board snapshot cannot
+#   shift the series.
+# * If daily bars are unavailable for a stock (fetch error, or no bar
+#   on any target date), fall back to stored snapshots aligned to the
+#   same calendar target dates: a missing snapshot date is a None
+#   placeholder marked gap / missing_snapshot_dates, never shifted
+#   to the next stored snapshot.
+# * Caller-provided prices keep the legacy positional contract
+#   (prices[i] = close i+1 trading days after entry).
+# * Benchmark: caller-provided entry+prices keep the originalbasis;
+#   when neither is provided, index daily bars (default sh000001
+#   上证指数) are used and the source is named in the response.
+
+import re as _re
+from datetime import date as _date_cls
+from datetime import timedelta as _timedelta
 
 PERFORMANCE_HORIZONS = (1, 5, 20)
+KNOWN_HOLIDAYS = frozenset()
+KNOWN_HOLIDAYS_COVERAGE = (
+    "none bundled: no authoritative A-share holiday table is "
+    "included, so known_holidays is empty unless injected by the "
+    "caller; weekday public holidays are not excluded by the "
+    "calendar alone and are never fabricated")
+DEFAULT_BENCHMARK_SYMBOL = "sh000001"
+_BENCHMARK_SYMBOL_RE = _re.compile(r"^(sh|sz|bj)\d{6}$")
 PERFORMANCE_METHOD = (
     "entry price = price recorded on the board (entry day); "
-    "prices[i] = close i+1 trading days after entry (entry day not "
-    "included); return_pct = price/entry-1; relative_return_pct = "
-    "return_pct - benchmark_return_pct (percentage points, arithmetic "
-    "excess, not a ratio); a horizon with a missing/non-positive "
-    "price or benchmark leg is insufficient_data, never interpolated "
-    "or carried forward")
+    "horizon h price = close on the h-th trading day after entry "
+    "(entry day not included), where trading days are Mon-Fri "
+    "weekdays minus known_holidays (calendar limitation: "
+    + KNOWN_HOLIDAYS_COVERAGE + "; a weekday holiday absent from "
+    "known_holidays counts as a calendar trading day, but "
+    "exact-date matching then yields a gap/insufficient_data for "
+    "that date instead of shifting to a later price); "
+    "primary price source is independent daily bars "
+    "(backtest.fetch_daily by default, bar date = actual trading "
+    "day, exact-date match, dropped-off-board stocks still "
+    "tracked); if daily bars are unavailable for a stock, stored "
+    "board snapshots aligned to the same calendar dates are the "
+    "fallback, with a missing snapshot date left as a None gap "
+    "(gap/missing_snapshot_dates), never shifted to the next "
+    "snapshot; caller-provided prices keep the positional contract "
+    "prices[i] = close i+1 trading days after entry; "
+    "return_pct = price/entry-1; relative_return_pct = return_pct "
+    "- benchmark_return_pct (percentage points, arithmetic excess, "
+    "not a ratio); benchmark is caller-provided when supplied, "
+    "otherwise index daily bars (see benchmark_source); a horizon "
+    "with a missing/non-positive price or benchmark leg is "
+    "insufficient_data, never interpolated or carried forward")
 
 
 def _positive(value):
@@ -160,31 +211,91 @@ def _series(values):
     return out
 
 
+def _parse_date(value):
+    try:
+        return _date_cls.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _holiday_set(known_holidays):
+    if known_holidays is None:
+        return set(KNOWN_HOLIDAYS)
+    return {str(h)[:10] for h in known_holidays}
+
+
+def is_trading_day(value, known_holidays=None):
+    """Weekday (Mon-Fri) and not a known holiday. Weekends are never
+    trading days; unknown weekday holidays are not guessed."""
+    d = _parse_date(value)
+    return bool(d and d.weekday() < 5
+                and d.isoformat() not in _holiday_set(known_holidays))
+
+
+def trading_days_after(entry_date, count=max(PERFORMANCE_HORIZONS),
+                       known_holidays=None):
+    """Next `count` calendar trading-day dates (ISO strings) after
+    entry_date, skipping weekends and known holidays."""
+    d = _parse_date(entry_date)
+    if d is None:
+        return []
+    holidays = _holiday_set(known_holidays)
+    out, cur = [], d
+    while len(out) < count:
+        cur += _timedelta(days=1)
+        if cur.weekday() < 5 and cur.isoformat() not in holidays:
+            out.append(cur.isoformat())
+    return out
+
+
 def compute_performance(entry_price, prices, benchmark_entry_price=None,
                         benchmark_prices=None,
-                        horizons=PERFORMANCE_HORIZONS):
+                        horizons=PERFORMANCE_HORIZONS,
+                        target_dates=None, gap_dates=None):
     """1/5/20 trading-day absolute + benchmark-relative return.
 
     prices / benchmark_prices are subsequent trading-day closes in
-    order (first element = entry day +1). Returns per-horizon dicts
-    keyed by str(horizon); insufficient legs are explicit."""
+    order (first element = entry day +1); a None position is a gap
+    for that trading day and is never shifted. target_dates, when
+    given, labels each position with its calendar trading date;
+    gap_dates marks positions whose None is a missing-snapshot gap.
+    Insufficient legs are explicit."""
     entry = _positive(entry_price)
     series = _series(prices)
     bench_entry = _positive(benchmark_entry_price)
     bench = _series(benchmark_prices)
+    gaps = {str(g)[:10] for g in (gap_dates or [])}
     out = {}
     for h in horizons:
-        row = {"horizon_days": h, "status": "insufficient_data",
-               "price": None, "return_pct": None,
-               "benchmark_price": None, "benchmark_return_pct": None,
-               "relative_return_pct": None, "reason": None}
+        target = (target_dates[h - 1]
+                  if target_dates and len(target_dates) >= h else None)
         price = series[h - 1] if len(series) >= h else None
         bench_price = bench[h - 1] if len(bench) >= h else None
+        row = {"horizon_days": h, "status": "insufficient_data",
+               "date": target, "gap": bool(target and target in gaps
+                                            and price is None),
+               "price": None, "return_pct": None,
+               "benchmark_date": target,
+               "benchmark_price": None, "benchmark_return_pct": None,
+               "relative_return_pct": None, "reason": None}
         if entry is None:
             row["reason"] = "invalid_entry_price"
         elif price is None:
-            row["reason"] = (f"need {h} subsequent trading-day prices,"
-                             f" have {len(series)} usable positions")
+            if row["gap"]:
+                row["reason"] = (
+                    f"missing_snapshot_gap: no stored snapshot for "
+                    f"{target}; None placeholder, not shifted to the "
+                    f"next snapshot")
+            elif len(series) < h:
+                row["reason"] = (
+                    f"need {h} subsequent trading-day prices, "
+                    f"have {len(series)} usable positions")
+            elif target:
+                row["reason"] = (
+                    f"price_missing_on_{target}: no price on that "
+                    f"trading day, not shifted or interpolated")
+            else:
+                row["reason"] = "price_missing"
         elif bench_entry is None or bench_price is None:
             row["price"] = price
             row["return_pct"] = round((price / entry - 1) * 100, 4)
@@ -203,55 +314,203 @@ def compute_performance(entry_price, prices, benchmark_entry_price=None,
             "method": PERFORMANCE_METHOD}
 
 
-def _stored_price_series(board, date, codes):
-    """Post-entry prices derived from later stored snapshots of the
-    same board: one position per later snapshot date (assumed trading
-    days), None where the stock was not on that day's board. A stock
-    dropping off the board therefore yields insufficient_data rather
-    than a silently shortened series."""
+def _default_daily_fetcher(symbol, count):
+    from . import backtest
+    return backtest.fetch_daily(symbol, count)
+
+
+def _daily_count(entry_date):
+    """Bars to request so the window reaches back to entry: the
+    daily feed returns the latest `count` bars, so an entry older
+    than the window yields no target-date bars and the caller falls
+    back / reports gaps instead of shifting."""
+    entry = _parse_date(entry_date)
+    today = _parse_date(today_str())
+    if entry is None or today is None:
+        return 320
+    return min(2000, max(60, (today - entry).days + 60))
+
+
+def _fetch_daily_by_date(fetcher, symbol, count):
+    """fetcher(symbol, count) -> (symbol, bars, source) like
+    backtest.fetch_daily, or a bare bars list. Returns
+    ({date: close}, source). raw_close (unadjusted, comparable to
+    the board entry price) is preferred over close (qfq-adjusted
+    when the feed supplies it)."""
+    result = fetcher(symbol, count)
+    if isinstance(result, (tuple, list)) and len(result) == 3 \
+            and isinstance(result[1], (list, tuple)):
+        bars, source = result[1], str(result[2])
+    elif isinstance(result, (list, tuple)):
+        bars, source = result, "injected_daily_fetcher"
+    elif isinstance(result, dict) and isinstance(
+            result.get("bars"), (list, tuple)):
+        bars = result["bars"]
+        source = str(result.get("source") or "injected_daily_fetcher")
+    else:
+        raise ValueError(f"daily fetcher returned no bars for {symbol}")
+    by_date = {}
+    for bar in bars or []:
+        if not isinstance(bar, dict):
+            continue
+        day = str(bar.get("date") or bar.get("day") or "")[:10]
+        if _parse_date(day) is None:
+            continue
+        price = _positive(bar.get("raw_close")) \
+            or _positive(bar.get("close"))
+        if price is not None:
+            by_date[day] = price
+    return by_date, source
+
+
+def _stored_price_series(board, date, codes, target_dates):
+    """Fallback prices from stored snapshots of the same board,
+    aligned to calendar target_dates: one position per target
+    trading day, None where that date's snapshot is missing (gap)
+    or the stock was not on that day's board. The next stored
+    snapshot is never shifted into a missing date's position.
+    Snapshots dated on non-target days (e.g. weekends) do not fill
+    any position. missing_snapshot_dates only counts target dates
+    up to the latest stored snapshot (later targets are simply not
+    stored yet, not provenmissing)."""
     later = [s for s in database.list_picks_snapshots(board)
              if s["date"] > date]
-    series = {c: [] for c in codes}
-    for snap in later:
-        by_code = {it.get("code"): it for it in snap["items"]}
-        for code in codes:
-            item = by_code.get(code) or {}
-            series[code].append(_positive(item.get("price")))
-    return series, [s["date"] for s in later]
+    by_date = {s["date"]: {it.get("code"): it for it in s["items"]}
+               for s in later}
+    series = {}
+    for code in codes:
+        series[code] = [
+            _positive((by_date.get(day, {}).get(code) or {})
+                      .get("price"))
+            for day in target_dates]
+    latest = later[-1]["date"] if later else None
+    missing = [day for day in target_dates
+               if day not in by_date and latest and day <= latest]
+    return series, [s["date"] for s in later], missing
 
 
 def board_performance(board, date, prices_by_code=None,
-                      benchmark_entry_price=None, benchmark_prices=None):
+                      benchmark_entry_price=None, benchmark_prices=None,
+                      daily_fetcher=None,
+                      benchmark_symbol=DEFAULT_BENCHMARK_SYMBOL,
+                      known_holidays=None):
     """Performance of one stored board (date+board), or None if absent.
 
     prices_by_code: optional {code: [subsequent closes]} supplied by
-    the caller; when omitted, prices are derived from later stored
-    snapshots of the same board (see _stored_price_series) and the
-    benchmark must still be supplied explicitly -- no benchmark series
-    is stored, so without one relative returns are insufficient_data
-    with reason benchmark_missing."""
+    the caller (legacy positional contract, kept compatible). When
+    omitted, each entry stock is tracked by independent daily bars
+    (daily_fetcher(symbol, count), default backtest.fetch_daily;
+    injectable for tests) matched by exact trading date, so stocks
+    that dropped off the board are still tracked; a stock whose
+    daily bars are unavailable falls back to calendar-aligned
+    stored snapshots with missing dates as None gaps.
+
+    Benchmark: supplied entry+prices keep the originalbasis; when
+    neither is supplied, index daily bars for benchmark_symbol
+    (default sh000001 上证指数) supply entry/target closes and
+    benchmark_source names that origin. A partially supplied
+    benchmark is not mixed with index bars."""
+    if not _BENCHMARK_SYMBOL_RE.match(str(benchmark_symbol or "")):
+        raise ValueError(
+            "benchmark_symbol must carry an exchange prefix, "
+            "e.g. sh000001")
     snap = database.get_picks_snapshot_meta(date, board)
     if snap is None:
         return None
     items = snap["items"]
     codes = [it.get("code") for it in items]
+    holidays = _holiday_set(known_holidays)
+    target_dates = trading_days_after(
+        date, max(PERFORMANCE_HORIZONS), holidays)
+    fetcher = daily_fetcher or _default_daily_fetcher
+    count = _daily_count(date)
+
+    item_source, item_detail, item_fallback = {}, {}, {}
     if prices_by_code is not None:
         series = {c: (prices_by_code.get(c) or []) for c in codes}
-        source, later_dates = "provided_prices", []
+        source, later_dates, missing = "provided_prices", [], []
+        for c in codes:
+            item_source[c] = "provided_prices"
+            item_detail[c] = "caller-supplied positional series"
     else:
-        series, later_dates = _stored_price_series(board, date, codes)
-        source = "stored_snapshots"
+        stored, later_dates, missing = _stored_price_series(
+            board, date, codes, target_dates)
+        series = {}
+        for item in items:
+            code = item.get("code")
+            symbol = item.get("symbol") or code
+            try:
+                by_date, daily_source = _fetch_daily_by_date(
+                    fetcher, symbol, count)
+                daily = [by_date.get(day) for day in target_dates]
+                if not any(p is not None for p in daily):
+                    raise ValueError(
+                        "no daily bar on any target trading date")
+                series[code] = daily
+                item_source[code] = "daily_bars"
+                item_detail[code] = daily_source
+            except Exception as e:  # daily unavailable -> fallback
+                series[code] = stored.get(code) or \
+                    [None] * len(target_dates)
+                item_source[code] = "stored_snapshots"
+                item_detail[code] = "calendar-aligned stored snapshots"
+                item_fallback[code] = (
+                    f"daily bars unavailable for {symbol}: {e}")[:300]
+        used = {item_source[c] for c in codes}
+        if used == {"daily_bars"}:
+            source = "daily_bars"
+        elif "daily_bars" in used:
+            source = "daily_bars+stored_snapshots_fallback"
+        else:
+            source = "stored_snapshots"
+
+    benchmark_provided = bool(
+        _positive(benchmark_entry_price) and benchmark_prices)
+    if benchmark_entry_price is not None \
+            or benchmark_prices is not None:
+        bench_entry, bench_prices = benchmark_entry_price, \
+            benchmark_prices
+        benchmark_source = "provided" if benchmark_provided \
+            else "provided_partial"
+        benchmark_available = benchmark_provided
+    else:
+        bench_entry, bench_prices = None, None
+        benchmark_available = False
+        try:
+            by_date, daily_source = _fetch_daily_by_date(
+                fetcher, benchmark_symbol, count)
+            bench_entry = by_date.get(str(date)[:10])
+            if bench_entry is None:
+                raise ValueError(
+                    f"no index bar on entry date {date}")
+            bench_prices = [by_date.get(day) for day in target_dates]
+            benchmark_source = (
+                f"index_daily:{benchmark_symbol}:{daily_source}")
+            benchmark_available = True
+        except Exception as e:
+            bench_entry, bench_prices = None, None
+            benchmark_source = (
+                f"index_daily_unavailable:{benchmark_symbol}: {e}"
+            )[:300]
+
     rows = []
     for rank, item in enumerate(items, 1):
+        code = item.get("code")
         perf = compute_performance(
-            item.get("price"), series.get(item.get("code")),
-            benchmark_entry_price=benchmark_entry_price,
-            benchmark_prices=benchmark_prices)
-        rows.append({"rank": rank, "code": item.get("code"),
+            item.get("price"), series.get(code),
+            benchmark_entry_price=bench_entry,
+            benchmark_prices=bench_prices,
+            target_dates=target_dates or None,
+            gap_dates=(missing if item_source.get(code)
+                       == "stored_snapshots" else None))
+        rows.append({"rank": rank, "code": code,
                      "symbol": item.get("symbol", ""),
                      "name": item.get("name", ""),
                      "score": item.get("score"),
                      "entry_price": perf["entry_price"],
+                     "price_source": item_source.get(code),
+                     "price_source_detail": item_detail.get(code),
+                     "fallback_reason": item_fallback.get(code),
                      "horizons": perf["horizons"]})
     summary = {}
     for h in PERFORMANCE_HORIZONS:
@@ -267,12 +526,35 @@ def board_performance(board, date, prices_by_code=None,
                 round(sum(r["relative_return_pct"] for r in ok)
                       / len(ok), 4) if ok else None),
         }
+    calendar = {
+        "basis": "weekday_mon_fri_minus_known_holidays",
+        "known_holidays": sorted(holidays),
+        "known_holiday_coverage": KNOWN_HOLIDAYS_COVERAGE,
+        "limitation": (
+            "weekday public holidays absent from known_holidays "
+            "count as calendar trading days; exact-date daily-bar "
+            "matching / stored-snapshot alignment then reports a "
+            "gap/insufficient_data for that date rather than "
+            "shifting a later price into it"),
+        "entry_date": date,
+        "target_dates": {str(h): target_dates[h - 1]
+                         for h in PERFORMANCE_HORIZONS
+                         if len(target_dates) >= h},
+        "trading_dates": target_dates,
+        "missing_snapshot_dates": missing,
+    }
     return {"date": date, "board": board,
             "score_version": snap["score_version"],
             "snapshot_id": snap["snapshot_id"],
             "research_as_of": snap["research_as_of"],
             "price_source": source, "later_snapshot_dates": later_dates,
-            "benchmark_provided": bool(
-                _positive(benchmark_entry_price) and benchmark_prices),
+            "missing_snapshot_dates": missing,
+            "benchmark_provided": benchmark_provided,
+            "benchmark_available": benchmark_available,
+            "benchmark_source": benchmark_source,
+            "benchmark_symbol": (None if benchmark_source.startswith(
+                "provided") else benchmark_symbol),
+            "benchmark_entry_price": _positive(bench_entry),
+            "calendar": calendar,
             "method": PERFORMANCE_METHOD,
             "items": rows, "summary": summary}

@@ -47,7 +47,7 @@ def test_migration_0006_upgrades_legacy_picks_snapshot(tmp_path):
     assert "research_hypotheses" in tables
     version = database._db().execute(
         "SELECT version_num FROM alembic_version").fetchone()[0]
-    assert version == "0006_research_hypotheses"
+    assert version == "0007_market_snapshots"
 
 
 def test_hypothesis_crud_database(tmp_path):
@@ -184,12 +184,16 @@ def _seed_boards():
          "long": [], "scoring_version": "v1", "snapshot_id": "s1",
          "as_of": "2026-12-01 15:00:00"}, date="2026-12-01")
     later = [("2026-12-02", 11.0), ("2026-12-03", 11.2),
-             ("2026-12-04", 11.4), ("2026-12-05", 11.6),
-             ("2026-12-06", 12.0)]
+             ("2026-12-04", 11.4), ("2026-12-07", 11.6),
+             ("2026-12-08", 12.0)]  # Wed-Fri, Mon, Tue (weekend skipped)
     for date, price in later:  # 000002 drops off after entry day
         picks_history.save_all(
             {"short": [{"code": "000001", "name": "甲", "score": 71,
                         "price": price}], "long": []}, date=date)
+
+
+def _unavailable_daily(symbol, count):
+    raise RuntimeError("daily bars unavailable in test")
 
 
 def test_board_performance_from_stored_snapshots(tmp_path):
@@ -197,25 +201,37 @@ def test_board_performance_from_stored_snapshots(tmp_path):
     _seed_boards()
     result = picks_history.board_performance(
         "short", "2026-12-01", benchmark_entry_price=100.0,
-        benchmark_prices=[101.0, 102.0, 103.0, 104.0, 105.0])
+        benchmark_prices=[101.0, 102.0, 103.0, 104.0, 105.0],
+        daily_fetcher=_unavailable_daily)
     assert result["score_version"] == "v1"
     assert result["price_source"] == "stored_snapshots"
-    assert result["later_snapshot_dates"][-1] == "2026-12-06"
+    assert result["later_snapshot_dates"][-1] == "2026-12-08"
+    assert result["missing_snapshot_dates"] == []
+    assert result["calendar"]["target_dates"]["5"] == "2026-12-08"
+    assert result["benchmark_source"] == "provided"
     first, second = result["items"]
     assert first["horizons"]["1"]["relative_return_pct"] == 9.0
     assert first["horizons"]["5"]["relative_return_pct"] == 15.0
     assert first["horizons"]["20"]["status"] == "insufficient_data"
-    # dropped off the board: no stored price, explicitly insufficient
+    # dropped off the board + daily bars unavailable: no stored
+    # price, explicitly insufficient (daily-bar tracking of dropouts
+    # is covered in test_board_performance_calendar.py)
     assert second["horizons"]["1"]["status"] == "insufficient_data"
+    assert second["price_source"] == "stored_snapshots"
     assert result["summary"]["5"]["count_ok"] == 1
     assert result["summary"]["5"]["avg_relative_return_pct"] == 15.0
     assert result["summary"]["20"]["status"] == "insufficient_data"
-    assert picks_history.board_performance("short", "2026-01-01") is None
+    assert picks_history.board_performance(
+        "short", "2026-01-01",
+        daily_fetcher=_unavailable_daily) is None
 
 
-def test_performance_api(tmp_path):
+def test_performance_api(tmp_path, monkeypatch):
     _fresh_db(tmp_path)
     _seed_boards()
+    # inject unavailable daily fetcher: stored-snapshot fallback,
+    # no network in tests
+    monkeypatch.setattr(research, "DAILY_FETCHER", _unavailable_daily)
     client = _client()
     r = client.get("/api/v1/research/picks/performance", params={
         "board": "short", "date": "2026-12-01",
@@ -226,6 +242,8 @@ def test_performance_api(tmp_path):
     assert body["score_version"] == "v1"
     assert body["items"][0]["horizons"]["5"][
         "relative_return_pct"] == 15.0
+    assert body["price_source"] == "stored_snapshots"
+    assert body["calendar"]["target_dates"]["1"] == "2026-12-02"
     assert "insufficient_data" in body["method"]
     # caller-supplied prices via POST body
     r = client.post("/api/v1/research/picks/performance", json={

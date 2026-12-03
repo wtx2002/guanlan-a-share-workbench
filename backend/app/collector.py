@@ -57,6 +57,8 @@ class Collector:
         self.alerts = {}        # loaded from DB in start() (persisted)
         self._stop = threading.Event()
         self._last_minute = None
+        self._last_snapshot_minute = None
+        self._last_snapshot_id = None
 
     def start(self):
         try:
@@ -72,6 +74,39 @@ class Collector:
 
     def _gate(self):
         return config.FORCE_COLLECT or in_collect_window(datetime.now(TZ))
+
+    def _persist_snapshot_throttled(self, report, rows, sectors,
+                                    indices):
+        """Persist the validated snapshot for as_of replay, throttled
+        to one bundle per quote minute (collector rounds are 15s;
+        replay granularity is the minute, retention/prune is in
+        database.save_market_snapshot: 7 days). Only called after a
+        snapshot passed validation and was published; a persistence
+        failure is logged and never blocks collection. Returns True
+        when a row was written."""
+        quote_time = report.get("quote_time") or report.get(
+            "collected_at")
+        minute = str(quote_time or "")[:16]  # YYYY-MM-DD HH:MM
+        if not minute or minute == self._last_snapshot_minute \
+                or report.get("snapshot_id") == self._last_snapshot_id:
+            return False
+        try:
+            saved = database.save_market_snapshot(
+                report.get("snapshot_id"), quote_time, rows,
+                sectors=sectors, indices=indices,
+                snapshot={**report,
+                          "sector_status": getattr(
+                              self.state, "sector_status", None)},
+                collected_at=report.get("collected_at"),
+                trading_phase=report.get("trading_phase", ""))
+        except Exception:
+            logger.warning("market snapshot persist failed",
+                           exc_info=True)
+            return False
+        if saved:
+            self._last_snapshot_minute = minute
+            self._last_snapshot_id = report.get("snapshot_id")
+        return saved
 
     def _market_loop(self):
         fails = 0
@@ -197,6 +232,8 @@ class Collector:
         database.save_state("market_summary", {
             **summary, "updated_at": self.state.updated_at,
             "indices": indices})
+        # 历史回放落库：校验通过并已发布后节流保存（约每分钟一份）。
+        self._persist_snapshot_throttled(report, rows, sectors, indices)
         # 价格预警：每轮报价后评估触发（只提醒不下单），失败不拖垮采集。
         try:
             for alert in price_alerts.evaluate(stocks, now_ts=now_ts, snapshot_id=report["snapshot_id"], quote_time=report["quote_time"]):

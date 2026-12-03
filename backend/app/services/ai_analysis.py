@@ -727,6 +727,8 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
         "scoring_version": SCORING_VERSION,
         "snapshot_id": snapshot_id,
         "snapshot_source": snapshot_source,
+        "insufficient_data": False,
+        "data_status": "ok",
         "field_provenance": _provenance_summary(valid),
         "weights": WEIGHTS,
         "source_status": source_status or {
@@ -809,8 +811,44 @@ def _own_validated_snapshot():
             "sina_node_paginated_validated")
 
 
+def insufficient_data_picks(as_of=None, reason=""):
+    """Explicit no-data board for an as_of replay with no snapshot
+    at/before the cutoff: empty boards + insufficient_data, never
+    current quotes dressed up as historical ones."""
+    moment = _research_moment(as_of)
+    research_as_of = moment.isoformat(timespec="seconds")
+    message = (reason or "无as_of截点及之前的历史行情快照，"
+               "无法回放（insufficient_data）；不以当前行情冒充")
+    return {
+        "stock_count": 0, "short": [], "long": [],
+        "sector_strength": {"industry": [], "concept": []},
+        "research_as_of": research_as_of, "as_of": research_as_of,
+        "scoring_version": SCORING_VERSION,
+        "snapshot_id": None, "snapshot": None,
+        "snapshot_source": None, "sector_source": None,
+        "insufficient_data": True, "data_status": "insufficient_data",
+        "message": message, "as_of_note": message,
+        "field_provenance": {},
+        "supplement_status": {"ok": True, "needed": False,
+                              "skipped": True,
+                              "reason": "insufficient_data",
+                              "errors": {}},
+        "weights": WEIGHTS,
+        "source_status": {
+            "news": {"ok": False, "errors": {}},
+            "institution": {"ok": False, "errors": {}},
+            "volume": {"ok": False, "errors": {}},
+            "supplement": {"ok": True, "skipped": True, "errors": {}},
+            "sector": {"ok": False, "source": None, "errors": {}}},
+        "model": message, "disclaimer": DISCLAIMER,
+        "updated_at": datetime.now(TZ).isoformat(timespec="seconds"),
+        "stale": False,
+    }
+
+
 def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
-                collector_snapshot=None, baseline=None):
+                collector_snapshot=None, baseline=None,
+                strict_as_of=False):
     """Board over one quote snapshot at one research moment.
 
     Prefers the collector's validated snapshot (collector_snapshot
@@ -821,18 +859,48 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
     quotes. Either way snapshot_source labels the origin, missing
     turnover/PE/PB/mktcap are filled from the paginated node source
     with per-field provenance, and news evidence counts only from
-    max(published, first_seen) <= research_as_of."""
+    max(published, first_seen) <= research_as_of.
+
+    strict_as_of (API replay): a bundle whose quote_time is after
+    the cutoff is unusable; fall back to the nearest persisted
+    market_snapshots bundle at/before the cutoff, else return
+    insufficient_data instead of pulling current quotes. The
+    supplement fill is likewise skipped in replay when it would be
+    observed after the cutoff (fields stay labelled missing)."""
     moment = _research_moment(as_of)
     bundle = _collector_bundle(collector_snapshot, snapshot_provider)
+    if strict_as_of and bundle is not None:
+        bundle_qt = parse_research_as_of(
+            bundle["snapshot"].get("quote_time"))
+        if bundle_qt is None or bundle_qt > moment:
+            bundle = None  # post-cutoff quotes cannot replay
+    if strict_as_of and bundle is None:
+        try:
+            from .. import database as _db
+            bundle = _normalise_bundle(
+                _db.get_market_snapshot_as_of(moment))
+        except Exception:
+            logger.warning("historical snapshot lookup failed",
+                           exc_info=True)
+            bundle = None
+        if bundle is None:
+            return insufficient_data_picks(moment)
     if bundle is not None:
         stocks_raw = bundle["stocks"]
         sectors_bundle = bundle["sectors"]
         report = bundle["snapshot"]
-        snapshot_source = "collector_snapshot"
+        snapshot_source = report.get("snapshot_source") \
+            or "collector_snapshot"
     else:
         stocks_raw, report, snapshot_source = _own_validated_snapshot()
         sectors_bundle = {}
     actual_snapshot_id = report.get("snapshot_id")
+    # Replay supplement guard: paginated fill observed now would be
+    # post-cutoff data posing as cutoff fields; skip and label
+    # missing instead (120s tolerance for live as_of=now queries).
+    skip_supplement = (
+        (strict_as_of or snapshot_source == "market_snapshots_db")
+        and moment < datetime.now(TZ) - timedelta(seconds=120))
 
     def _sectors():
         industry, concept = sina.fetch_sectors()
@@ -845,8 +913,11 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
         f_sectors = None if sectors_bundle else ex.submit(_sectors)
         f_news = ex.submit(news_src.fetch_all_news, 0)
         f_capital = ex.submit(cap.get_capital_maps, stocks_raw)
-        f_supplement = ex.submit(_fetch_supplement, stocks_raw)
-        sectors, sector_source = sectors_bundle, "collector_snapshot"
+        f_supplement = None if skip_supplement else ex.submit(
+            _fetch_supplement, stocks_raw)
+        sectors = sectors_bundle
+        sector_source = snapshot_source if sectors_bundle \
+            else "collector_snapshot"
         if f_sectors is not None:
             try:
                 sectors = f_sectors.result(timeout=30)
@@ -855,9 +926,17 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
                 logger.warning("sector fetch failed in picks",
                                exc_info=True)
                 sectors, sector_source = {}, "unavailable"
+        if f_supplement is None:
+            supplement_rows = None
+            supplement_status = {
+                "ok": True, "needed": _needs_supplement(stocks_raw),
+                "skipped": True,
+                "reason": "as_of_replay_no_post_cutoff_supplement",
+                "source": None, "errors": {}}
         try:
-            supplement_rows, supplement_status = f_supplement.result(
-                timeout=60)
+            if f_supplement is not None:
+                supplement_rows, supplement_status = \
+                    f_supplement.result(timeout=60)
         except Exception as e:
             logger.warning("supplement fetch timed out in picks",
                            exc_info=True)
@@ -922,6 +1001,7 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
         baseline=baseline, snapshot_source=snapshot_source)
     data["snapshot"] = report
     data["snapshot_source"] = snapshot_source
+    data["quote_time"] = report.get("quote_time")
     data["sector_source"] = sector_source
     data["supplement_status"] = supplement_status
     data["requested_snapshot_id"] = snapshot_id
@@ -952,7 +1032,7 @@ def _bundle_snapshot_id(bundle):
 
 def get_picks(force=False, as_of=None, snapshot_id=None,
               snapshot_provider=None, collector_snapshot=None,
-              baseline=None):
+              baseline=None, strict_as_of=False):
     """Cached picks (60s, same snapshot); on fetch failure serve
     stale cache if available. An explicit as_of replay never reads
     or poisons the live cache, and a newer collector snapshot_id
@@ -962,6 +1042,7 @@ def get_picks(force=False, as_of=None, snapshot_id=None,
     with _lock:
         fresh = _cache["data"] and time.time() - _cache["ts"] < CACHE_TTL
         if fresh and not force and as_of is None and baseline is None \
+                and not strict_as_of \
                 and (requested_id is None
                      or _cache["data"].get("snapshot_id")
                      == requested_id):
@@ -971,12 +1052,12 @@ def get_picks(force=False, as_of=None, snapshot_id=None,
                 as_of=as_of, snapshot_id=snapshot_id,
                 snapshot_provider=snapshot_provider,
                 collector_snapshot=collector_snapshot,
-                baseline=baseline)
+                baseline=baseline, strict_as_of=strict_as_of)
         except Exception:
             logger.warning("picks fetch failed", exc_info=True)
-            if _cache["data"] and as_of is None:
+            if _cache["data"] and as_of is None and not strict_as_of:
                 return {**_cache["data"], "stale": True}
             raise
-        if as_of is None:
+        if as_of is None and not strict_as_of:
             _cache.update(ts=time.time(), data=data)
         return data

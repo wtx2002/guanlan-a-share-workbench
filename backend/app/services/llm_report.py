@@ -25,11 +25,17 @@ accepted when (1) every [fN] citation exists in card evidence,
 (2) every amount / percentage / date in the text matches a value
 found in the evidence texts, quote, financial, news or risks
 (unit/format differences tolerated, e.g. 99亿 vs 99.0亿元 vs
-990000万元; sign/direction words are not checked, magnitude is),
-and (3) every key-conclusion sentence carries a citation. Titles,
-风控/免责 sentences and missing-data statements are exempt from (3).
-Any failure falls back to the rule report; the engine_note says
-证据校验失败 and never contains the API key.
+990000万元), (3) every key-conclusion sentence carries a citation,
+and (4) claim-by-claim: every numeric sentence carries a citation
+and each numeric claim matches a structured fact (metric / value /
+unit / direction) of the evidence it cites — only the cited
+evidence, not the whole corpus. A right value under the wrong
+metric （证据营收99亿写成订单99亿）, with the opposite direction
+（上涨4%写成下跌4%), citing the wrong evidence, or with no
+identifiable metric/direction support in the cited facts, fails.
+Titles, 风控/免责 sentences and missing-data statements are exempt
+from (3) and (4). Any failure falls back to the rule report; the
+engine_note says 证据校验失败 and never contains the API key.
 """
 import json
 import math
@@ -62,8 +68,10 @@ SYSTEM_PROMPT = (
     "不预测点数，不喊单，不承诺必涨；缺关键数据明说缺失及影响，"
     "不编造行情财报数字。"
     "每句关键结论（姿态/仓位/离场/证伪及订单等事实判断）句末"
-    "必须带证据编号[fN]，标题与风控提醒句除外；金额、百分比、"
-    "日期只能照抄证据卡已有数值，不得新增或改写，"
+    "必须带证据编号[fN]，标题与风控提醒句除外；每句数值必须带"
+    "引用，且指标、数值、方向须与所引证据的facts逐项一致"
+    "（营收不得写成订单，上涨不得写成下跌，引用不得指错证据），"
+    "金额、百分比、日期只能照抄证据卡已有数值，不得新增或改写，"
     "否则整篇研报会被后端证据校验拦截并回退规则版；"
     "结尾只留一句风控提醒。")
 
@@ -340,6 +348,67 @@ def _sentences(content):
     return out
 
 
+def _evidence_by_id(card):
+    """{id: (text, facts)}; facts = structured facts + text facts.
+
+    Cards built before structured facts existed (or hand-built in
+    tests) still work: facts are then derived from the evidence
+    text with the same lexicon used for claims.
+    """
+    out = {}
+    for e in card.get("evidence") or []:
+        if not isinstance(e, dict) \
+                or not re.fullmatch(r"[fF]\d+", str(e.get("id", ""))):
+            continue
+        text = str(e.get("text") or "")
+        facts, seen = [], set()
+        structured = [f for f in e.get("facts") or []
+                      if isinstance(f, dict)]
+        for fact in structured + card_svc.extract_facts(text):
+            try:
+                key = (fact.get("metric"), float(fact.get("value")),
+                       fact.get("unit"), fact.get("direction"))
+            except (TypeError, ValueError):
+                continue
+            if key not in seen:
+                seen.add(key)
+                facts.append({"metric": key[0], "value": key[1],
+                              "unit": key[2], "direction": key[3]})
+        out[f"f{int(str(e['id'])[1:])}"] = (text, facts)
+    return out
+
+
+def _metric_matches(claim_metric, fact_metric):
+    """Exact metric, or a less specific growth claim.
+
+    增长12.5% may cite 同比增长/营收同比增长 evidence and
+    营收增长12.5% may cite 营收同比增长， but a claim that
+    specifies 同比 or a base metric needs that specificity in the
+    cited fact. Different base metrics never match （营收≠订单）.
+    """
+    if not claim_metric or not fact_metric:
+        return False
+    if claim_metric == fact_metric:
+        return True
+    if claim_metric == "growth":
+        return fact_metric.endswith("_growth")
+    if claim_metric in ("yoy_growth", "qoq_growth"):
+        return fact_metric.endswith("_" + claim_metric)
+    if claim_metric.endswith("_growth"):
+        base = claim_metric[:-len("_growth")]
+        return fact_metric in (f"{base}_yoy_growth",
+                               f"{base}_qoq_growth")
+    return False
+
+
+def _claim_matches_fact(claim, fact):
+    return (_metric_matches(claim["metric"], fact["metric"])
+            and claim["unit"] == fact["unit"]
+            and _close(claim["value"], fact["value"])
+            and (claim["direction"] is None
+                 or claim["direction"] == fact["direction"]))
+
+
 def validate_llm_content(content, card):
     """Pure evidence check of LLM text against the analysis card.
 
@@ -350,11 +419,18 @@ def validate_llm_content(content, card):
     (unit and format differences tolerated, values must correspond;
     a date must match on every field it specifies, so 12月3日 matches
     evidence 2026-12-03 but 2026-12-03 does not match evidence that
-    only says 12月3日); or a key-conclusion sentence (posture/action/
+    only says 12月3日); a key-conclusion sentence (posture/action/
     judgement/material-fact markers, see _KEY_MARKERS) carries no
-    citation. Title lines, 风控/免责 sentences and missing-data
-    statements are exempt from the citation rule. Amount/percentage
-    checks compare magnitudes; direction words are not verified.
+    citation; or claim-by-claim, a numeric sentence carries no
+    citation, or a numeric claim has no fact with the same metric,
+    value, unit and compatible direction in the evidence it cites
+    (only the cited evidence counts — a value that exists elsewhere
+    in the corpus, under another metric, or with the opposite
+    direction does not verify the claim; a claim whose metric or
+    asserted direction cannot be verified from the cited facts
+    fails). Dates likewise must appear in the cited evidence text.
+    Title lines, 风控/免责 sentences and missing-data statements are
+    exempt from the citation and claim rules.
     """
     if not content or not str(content).strip():
         return False, ["内容为空"]
@@ -393,14 +469,46 @@ def validate_llm_content(content, card):
                    and (day is None or d == day)
                    for y, m, d in dates):
             errors.append(f"日期无证据对应:{raw}")
+    evidence_by_id = _evidence_by_id(card)
     for sentence in _sentences(content):
         if any(m in sentence for m in _RISK_MARKERS) \
                 or _MISSING_RE.search(sentence):
             continue
-        if any(m in sentence for m in _KEY_MARKERS) \
-                and not _citations(sentence):
+        citations = _citations(sentence)
+        if any(m in sentence for m in _KEY_MARKERS) and not citations:
             snippet = re.sub(r"\s+", "", sentence)[:40]
             errors.append(f"关键结论句缺证据引用:{snippet}")
+        # Claim-by-claim: numeric claims verify only against the
+        # facts/text of the evidence this sentence cites.
+        claims = card_svc.extract_numeric_mentions(sentence)
+        claim_dates = _extract_dates(sentence)
+        if not claims and not claim_dates:
+            continue
+        if not citations:
+            raw = claims[0]["raw"] if claims else claim_dates[0][0]
+            errors.append(f"数值句缺证据引用:{raw}")
+            continue
+        cited = [evidence_by_id[c] for c in citations
+                 if c in evidence_by_id]
+        cited_facts = [fact for _, facts in cited for fact in facts]
+        for claim in claims:
+            if any(_claim_matches_fact(claim, fact)
+                   for fact in cited_facts):
+                continue
+            label = ("百分比" if claim["unit"] == "%" else
+                     "金额" if claim["kind"] == "amount" else "数值")
+            errors.append(
+                f"{label}claim与所引证据不一致:{claim['raw']}"
+                f"（指标{claim['metric'] or '未识别'}，"
+                f"方向{claim['direction'] or '未明示'}）")
+        cited_dates = [d for text, _ in cited
+                       for _, d in _extract_dates(text)]
+        for raw, (year, month, day) in claim_dates:
+            if not any((year is None or y == year) and m == month
+                       and (day is None or d == day)
+                       for y, m, d in cited_dates):
+                errors.append(f"日期claim与所引证据不一致:{raw}")
+    errors = list(dict.fromkeys(errors))
     return not errors, errors
 
 

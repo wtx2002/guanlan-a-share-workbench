@@ -5,7 +5,17 @@ picks consume the collector's validated snapshot bundle captured
 atomically here (ai_analysis never imports state), and all three
 routes accept ?as_of= so evidence counts only from
 max(published_at, first_seen_at) <= as_of under the same
-snapshot_id."""
+snapshot_id.
+
+Historical replay (?as_of=): quotes come from the nearest snapshot
+with quote_time <= as_of — the collector's current bundle only when
+its quote_time is at/before the cutoff, otherwise the persisted
+market_snapshots bundle (collector persists ~1/minute). With no
+snapshot at/before the cutoff the routes return explicit
+insufficient_data; current quotes are never dressed up as
+historical ones. Financial/institution sections keep their
+current-disclosure basis and say so (as_of_note)."""
+import logging
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -22,6 +32,7 @@ from ..services import picks_history
 from ..services import stock_search
 from ..state import state
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -36,7 +47,48 @@ def _collector_bundle():
         return {"stocks": [dict(r) for r in state.stocks.values()],
                 "sectors": {k: dict(v)
                             for k, v in state.sectors.items()},
-                "snapshot": dict(report)}
+                "snapshot": {**report,
+                             "snapshot_source": "collector_snapshot"}}
+
+
+def _bundle_quote_moment(bundle):
+    if not bundle:
+        return None
+    return ai.parse_research_as_of(
+        (bundle.get("snapshot") or {}).get("quote_time"))
+
+
+def _historical_bundle(moment):
+    """Persisted market_snapshots bundle nearest at/before moment."""
+    try:
+        return database.get_market_snapshot_as_of(moment)
+    except Exception:
+        logger.warning("historical snapshot lookup failed",
+                       exc_info=True)
+        return None
+
+
+def _select_replay_bundle(moment):
+    """Nearest usable snapshot at/before the cutoff, or None.
+
+    Candidates: collector bundle (only when quote_time <= moment)
+    and the persisted historical bundle; the later quote_time wins
+    (ties keep the collector bundle). A post-cutoff collector
+    snapshot is never a candidate."""
+    candidates = []
+    collector = _collector_bundle()
+    collector_qt = _bundle_quote_moment(collector)
+    if collector is not None and collector_qt is not None \
+            and collector_qt <= moment:
+        candidates.append((collector_qt, 1, collector))
+    historical = _historical_bundle(moment)
+    historical_qt = _bundle_quote_moment(historical)
+    if historical is not None and historical_qt is not None \
+            and historical_qt <= moment:
+        candidates.append((historical_qt, 0, historical))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: (c[0], c[1]))[2]
 
 
 # Other get_picks callers (save/daily, jobs) share the collector
@@ -55,14 +107,23 @@ def _parse_as_of(as_of):
 
 def _get_picks(force=False, as_of=None):
     moment = _parse_as_of(as_of)
-    bundle = _collector_bundle()
-    if bundle is None and moment is None:
-        return ai.get_picks(force=force)
+    if moment is None:
+        bundle = _collector_bundle()
+        if bundle is None:
+            return ai.get_picks(force=force)
+        return ai.get_picks(
+            force=force,
+            snapshot_id=bundle["snapshot"].get("snapshot_id"),
+            collector_snapshot=bundle)
+    # Replay: nearest snapshot at/before the cutoff, else explicit
+    # insufficient_data (never the post-cutoff collector quotes).
+    bundle = _select_replay_bundle(moment)
+    if bundle is None:
+        return ai.insufficient_data_picks(moment)
     return ai.get_picks(
         force=force, as_of=moment,
-        snapshot_id=(bundle or {}).get("snapshot", {})
-        .get("snapshot_id"),
-        collector_snapshot=bundle)
+        snapshot_id=bundle["snapshot"].get("snapshot_id"),
+        collector_snapshot=bundle, strict_as_of=True)
 
 
 @router.get("/api/v1/analysis/picks")
@@ -131,21 +192,10 @@ def picks_bulletin(date: str = ""):
     return result
 
 
-def _build_card(symbol, as_of=None):
-    moment = _parse_as_of(as_of)
-    try:
-        row = stock_search.resolve_stock(state, symbol)
-    except Exception as e:
-        raise HTTPException(502, f"stock search failed: {e}")
-    if not row:
-        raise HTTPException(404, "stock not found in full-market listing")
-    code = row["code"]
+def _card_context(code, name, moment):
+    """Related anomalies/news from state, as-of filtered (news by
+    max(published, first_seen) inside build_card / ev.as_of_filter)."""
     with state.lock:
-        # Quote row + snapshot_id from the same collector snapshot,
-        # so the card cites the snapshot the board ranked on.
-        snapshot_id = (state.snapshot or {}).get("snapshot_id")
-        if code in state.stocks:
-            row = dict(state.stocks[code])
         anomalies = [a for a in state.anomalies if a.get("code") == code
                      and (moment is None
                           or not a.get("ts")
@@ -153,11 +203,18 @@ def _build_card(symbol, as_of=None):
         news = [n for n in state.news
                 if any(s.get("symbol", "").endswith(code)
                        for s in n.get("stocks") or [])
-                or (row.get("name") and len(row["name"]) >= 3
-                    and row["name"] in (n.get("text") or ""))]
+                or (name and len(name) >= 3
+                    and name in (n.get("text") or ""))]
+    return anomalies, news
+
+
+def _financial_capital(code, quote_row):
+    """Financial check + cached institution map. Current-disclosure
+    basis (not an as_of snapshot); quote_row is the replay/live row
+    the card actually cites, or None when insufficient_data."""
     financial, financial_state = None, "missing"
     try:
-        financial = fin.get_financial_check(code, quote=row)
+        financial = fin.get_financial_check(code, quote=quote_row)
         financial_state = "ok" if financial else "no_match"
     except Exception:
         financial_state = "source_down"
@@ -176,6 +233,104 @@ def _build_card(symbol, as_of=None):
             capital_state = "source_down"
         else:
             capital_state = "no_match"
+    return financial, financial_state, capital, capital_state
+
+
+def _insufficient_card(identity, moment, reason):
+    """Explicit no-data card: identity only, quote fields null,
+    snapshot_id None. Financial/institution keep the
+    current-disclosure note; no current price anywhere."""
+    code = identity["code"]
+    anomalies, news = _card_context(code, identity.get("name"), moment)
+    financial, financial_state, capital, capital_state = \
+        _financial_capital(code, None)
+    # Reuse build_card only for its section normalisation, on an
+    # identity-only quote with null price fields; score/verdict/
+    # plain_summary are then replaced with the no-data statement.
+    quote = {"symbol": identity.get("symbol"), "code": code,
+             "name": identity.get("name"), "price": None,
+             "pct": None, "amount": None, "high": None, "low": None,
+             "open": None, "prev_close": None, "quote_time": None}
+    card = card_svc.build_card(
+        quote, financial, news, anomalies, capital, as_of=moment,
+        capital_state=capital_state, financial_state=financial_state,
+        snapshot_id=None)
+    card["quote"] = quote
+    card["score"] = None
+    card["verdict"] = "无历史行情快照，无法回放（insufficient_data）"
+    card["plain_summary"] = (
+        "无as_of截点及之前的历史行情快照，行情无数据"
+        "（insufficient_data），不以当前行情冒充、不编价位；"
+        "等快照落库后再回放。")
+    card["evidence"] = [{"id": "f1", "kind": "missing_data",
+                         "text": reason}]
+    card["risks"] = [reason]
+    card["insufficient_data"] = True
+    card["data_status"] = "insufficient_data"
+    card["message"] = reason
+    card["snapshot_id"] = None
+    card["snapshot_source"] = None
+    card["quote_time"] = None
+    card["research_as_of"] = moment.isoformat(timespec="seconds")
+    card["as_of_note"] = (
+        reason + "；新闻/异动按as_of过滤（可用时间="
+        "max(发布时间,首次见到)）；财报/机构为当前披露口径，"
+        "非as_of当时快照")
+    return card
+
+
+def _build_card(symbol, as_of=None):
+    moment = _parse_as_of(as_of)
+    try:
+        identity = stock_search.resolve_stock(state, symbol)
+    except Exception as e:
+        raise HTTPException(502, f"stock search failed: {e}")
+    if not identity:
+        raise HTTPException(404, "stock not found in full-market listing")
+    code = identity["code"]
+    if moment is not None:
+        # Replay: quote row from the nearest snapshot at/before the
+        # cutoff (collector only if its quote_time <= as_of, else
+        # persisted market_snapshots). No such snapshot -> explicit
+        # insufficient_data, never the current collector row.
+        bundle = _select_replay_bundle(moment)
+        if bundle is None:
+            return _insufficient_card(
+                identity, moment,
+                "无as_of截点及之前的历史行情快照，无法回放"
+                "（insufficient_data）；不以当前行情冒充")
+        report = bundle["snapshot"]
+        snapshot_id = report.get("snapshot_id")
+        snapshot_source = report.get("snapshot_source") \
+            or "collector_snapshot"
+        quote_time = report.get("quote_time")
+        row = next((dict(r) for r in bundle["stocks"]
+                    if str(r.get("code") or "") == code), None)
+        if row is None:
+            return _insufficient_card(
+                identity, moment,
+                "as_of截点快照中无该股行情（insufficient_data）；"
+                "不以当前行情冒充")
+    else:
+        with state.lock:
+            # Quote row + snapshot_id from the same collector
+            # snapshot, so the card cites the board's snapshot.
+            report = state.snapshot or {}
+            snapshot_id = report.get("snapshot_id")
+            snapshot_source = "collector_snapshot" \
+                if snapshot_id else None
+            quote_time = report.get("quote_time")
+            row = dict(state.stocks[code]) \
+                if code in state.stocks else dict(identity)
+    anomalies, news = _card_context(code, row.get("name"), moment)
+    financial, financial_state, capital, capital_state = \
+        _financial_capital(code, row)
+    # Stamp field provenance without filling: batch-shaped rows lack
+    # turnover/PE/PB/mktcap and replay must not fill them from
+    # post-cutoff supplement data; they stay labelled missing.
+    row = ai.enrich_missing_fields(
+        [row], None, primary_source=snapshot_source,
+        primary_as_of=quote_time, snapshot_id=snapshot_id)[0]
     # News evidence is as-of filtered inside build_card by
     # max(published, first_seen); same snapshot_id as the board.
     card = card_svc.build_card(
@@ -186,10 +341,18 @@ def _build_card(symbol, as_of=None):
         ZoneInfo("Asia/Shanghai"))).isoformat(timespec="seconds")
     card["research_as_of"] = research_as_of
     card["snapshot_id"] = snapshot_id
+    card["snapshot_source"] = snapshot_source
+    card["quote_time"] = quote_time
+    card["insufficient_data"] = False
+    card["data_status"] = "ok"
     if moment is not None:
-        card["as_of_note"] = ("新闻/异动按as_of过滤（可用时间="
-                              "max(发布时间,首次见到)）；财报/机构为"
-                              "当前披露口径，非as_of当时快照")
+        card["as_of_note"] = (
+            f"行情取as_of截点及之前最近快照（snapshot_id="
+            f"{snapshot_id}，quote_time={quote_time}，"
+            f"source={snapshot_source}），补齐字段不使用截点后"
+            "supplement数据、缺失标注missing；新闻/异动按as_of"
+            "过滤（可用时间=max(发布时间,首次见到)）；财报/机构"
+            "为当前披露口径，非as_of当时快照")
     return card
 
 
@@ -202,9 +365,39 @@ def analysis_card(symbol: str, as_of: str = Query(default=None)):
 def research_report(symbol: str, as_of: str = Query(default=None)):
     # Rule engine by default; LLM only when explicitly configured
     # (see services/llm_report.py and README outbound-scope note).
+    # The report's quotes are the card's: cutoff snapshot in replay,
+    # explicit insufficient_data when no such snapshot exists.
     card = _build_card(symbol, as_of=as_of)
+    if card.get("insufficient_data"):
+        return {
+            "symbol": card.get("symbol"), "code": card.get("code"),
+            "name": card.get("name"), "engine": "insufficient_data",
+            "engine_note": "无历史行情快照，未生成行情研报",
+            "score": None, "verdict": card.get("verdict"),
+            "plain_summary": card.get("plain_summary"),
+            "sections": [{"title": "无历史行情快照",
+                          "body": card.get("as_of_note") or ""}],
+            "evidence": card.get("evidence") or [],
+            "knowledge": card.get("knowledge") or {},
+            "risks": card.get("risks") or [],
+            "insufficient_data": True,
+            "data_status": "insufficient_data",
+            "message": card.get("message"),
+            "research_as_of": card["research_as_of"],
+            "as_of": card.get("as_of"),
+            "snapshot_id": None, "snapshot_source": None,
+            "quote_time": None,
+            "as_of_note": card.get("as_of_note"),
+            "disclaimer": "概率与情景判断，非投资建议，不构成买卖指令。",
+        }
     report = llm_report.build_report(card)
     report["research_as_of"] = card["research_as_of"]
     report["as_of"] = card.get("as_of")
     report["snapshot_id"] = card["snapshot_id"]
+    report["snapshot_source"] = card.get("snapshot_source")
+    report["quote_time"] = card.get("quote_time")
+    report["insufficient_data"] = False
+    report["data_status"] = "ok"
+    if card.get("as_of_note"):
+        report["as_of_note"] = card["as_of_note"]
     return report

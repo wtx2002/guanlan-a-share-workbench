@@ -26,11 +26,300 @@ Persona (analysis-persona.md): 百年金融史视角落地A股的老派实战策
 离场、仓位轻重；价位只用行情里的真实高低点，缺数据明说降级、
 不编价位。
 """
+import re
+
 from . import evidence as evidence_mod
 from . import financial as financial_mod
 from . import knowledge as kb
 
 CLARIFY_WORDS = ("澄清", "否认", "不实", "未涉及", "无相关")
+
+# ---- structured evidence facts ----
+# Every evidence entry carries facts: [{metric, value, unit,
+# direction}]. value is normalised (amounts in base currency units,
+# percentages in percentage points, magnitude only); direction is
+# "up" / "down" / "flat" / None and carries the sign. The LLM
+# validator matches each numeric claim against the facts of the
+# evidence it cites, so 营收99亿 cited for 订单99亿, or 上涨4%
+# cited for 下跌4%, fails instead of passing on value alone.
+_METRIC_ALIASES = {
+    "price": ("现价", "股价", "现报", "报价", "价格"),
+    "close_price": ("收盘价", "收盘报"),
+    "open_price": ("开盘价", "开盘报"),
+    "high_price": ("日内高点", "最高价", "高点"),
+    "low_price": ("日内低点", "最低价", "低点"),
+    "target_price": ("目标价",),
+    "stop_loss_price": ("止损价",),
+    "pct_change": ("涨跌幅", "涨幅", "跌幅", "涨跌"),
+    "short_move": ("短时涨跌", "短时"),
+    "turnover_amount": ("成交额", "成交金额", "成交"),
+    "turnover_volume": ("成交量",),
+    "revenue": ("营业收入", "主营业务收入", "主营收入", "营收", "收入"),
+    "attributable_net_profit": ("归属于上市公司股东的净利润",
+                                "归母净利润", "归母净利"),
+    "deducted_net_profit": ("扣除非经常性损益后净利润", "扣非净利润",
+                            "扣非净利"),
+    "net_profit": ("净利润", "净利"),
+    "operating_profit": ("营业利润",),
+    "profit_total": ("利润总额",),
+    "gross_profit": ("毛利",),
+    "order": ("订单金额", "订单额", "订单"),
+    "contract": ("合同金额", "合同额", "合同"),
+    "bid": ("中标金额", "中标额", "中标"),
+    "subsidy": ("政府补贴", "补贴金额", "补贴"),
+    "market_cap": ("总市值", "市值"),
+    "float_market_cap": ("流通市值",),
+    "cash_flow": ("经营活动现金流量净额", "经营现金流",
+                  "现金流量净额", "现金流"),
+    "capex": ("资本开支", "资本支出"),
+    "receivables": ("应收账款", "应收"),
+    "inventory": ("存货",),
+    "goodwill": ("商誉",),
+    "pledge": ("质押金额", "质押"),
+    "buyback": ("回购金额", "回购"),
+    "increase_holding": ("增持金额", "增持"),
+    "reduce_holding": ("减持金额", "减持"),
+    "placement": ("定向增发", "定增金额", "定增"),
+    "fundraising": ("募集资金", "募资"),
+    "dividend": ("现金分红", "分红金额", "分红", "股息"),
+    "loss": ("亏损金额", "亏损"),
+    "net_amount": ("机构净额", "净买入额", "净卖出额", "净额",
+                   "净买入", "净卖出"),
+    "main_force_net": ("主力净流入", "主力净流出", "主力净额"),
+    "gross_margin": ("毛利率",),
+    "net_margin": ("净利率",),
+    "roe": ("净资产收益率", "ROE"),
+    "debt_ratio": ("资产负债率", "负债率"),
+    "turnover_rate": ("换手率",),
+    "share": ("占比",),
+    "position": ("仓位",),
+    "pe": ("市盈率", "PE"),
+    "pb": ("市净率", "PB"),
+    "eps": ("每股收益", "EPS"),
+    "book_value_per_share": ("每股净资产",),
+    "score": ("综合分", "评分", "得分"),
+    "rd_expense": ("研发费用", "研发投入"),
+    "total_assets": ("总资产", "资产总额"),
+    "total_liabilities": ("总负债",),
+    "net_assets": ("净资产", "股东权益"),
+}
+_RATE_METRICS = frozenset(
+    ("gross_margin", "net_margin", "roe", "debt_ratio",
+     "turnover_rate", "share", "position", "short_move"))
+_PRICE_METRICS = frozenset(
+    ("price", "close_price", "open_price", "high_price", "low_price",
+     "target_price", "stop_loss_price", "eps", "book_value_per_share"))
+_DIRECTION_WORDS = (
+    ("flat", ("持平", "无变化", "不变")),
+    ("up", ("净买入", "净流入", "上涨", "增长", "增加", "上升",
+            "攀升", "走高", "提升", "提高", "扩大", "增持", "涨",
+            "增", "升")),
+    ("down", ("净卖出", "净流出", "下跌", "下降", "减少", "回落",
+              "走低", "降低", "缩小", "减持", "亏损", "跌", "降")),
+)
+_NUM = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
+_AMOUNT_RE = re.compile(
+    r"(?P<num>" + _NUM + r")\s*"
+    r"(?P<unit>万亿(?:元|美元|港元|欧元)?|亿(?:元|美元|港元|欧元)?"
+    r"|万(?:元|美元|港元|欧元)?|千元|元|美元|港元|欧元)")
+_PCT_RE = re.compile(
+    r"(?P<num>" + _NUM + r")\s*(?:%|％|个百分点|百分点)"
+    r"|百分之\s*(?P<num2>" + _NUM + r")")
+_DATE_SPAN_RE = re.compile(
+    r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月"
+    r"(?:\d{1,2}日)?|\d{1,2}月\d{1,2}日|\d{4}-\d{1,2})(?!\d)")
+_BARE_NUM_RE = re.compile(r"(?<![\d.])[+-]?\d+(?:\.\d+)?(?![\d.])")
+_UNIT_SCALE = {"万亿": 1e12, "亿": 1e8, "万": 1e4, "千元": 1e3}
+_GROWTH_MARKERS = ("同比", "环比", "增长", "下降", "增速", "增幅",
+                   "降幅", "增加", "减少", "上涨", "下跌")
+
+
+def _metric_mentions(text):
+    """[(start, end, metric)] non-overlapping, longest alias wins."""
+    found = []
+    for metric, aliases in _METRIC_ALIASES.items():
+        for alias in aliases:
+            if alias.isascii():
+                pattern = r"(?<![A-Za-z])" + alias + r"(?![A-Za-z])"
+            else:
+                pattern = re.escape(alias)
+            for m in re.finditer(pattern, text or "", re.IGNORECASE):
+                found.append((m.start(), m.end(), metric))
+    found.sort(key=lambda t: (t[0], -(t[1] - t[0])))
+    out, occupied = [], []
+    for start, end, metric in found:
+        if any(start < e and s < end for s, e in occupied):
+            continue
+        occupied.append((start, end))
+        out.append((start, end, metric))
+    return sorted(out)
+
+
+def _direction(before, after, num_text):
+    if num_text.strip().startswith("-"):
+        return "down"
+    if num_text.strip().startswith("+"):
+        return "up"
+    # Neutral compounds (涨跌/增减/升降) assert no direction.
+    clean = lambda s: re.sub(r"涨跌幅|涨跌|增减|升降",
+                             lambda m: " " * len(m.group(0)), s)
+    before, after = clean(before), clean(after)
+    best = None  # (distance, direction); nearest word to the number
+    for direction, words in _DIRECTION_WORDS:
+        for word in words:
+            idx = before.rfind(word)
+            if idx >= 0:
+                dist = len(before) - (idx + len(word))
+                if best is None or dist < best[0]:
+                    best = (dist, direction)
+            idx = after.find(word)
+            if idx >= 0 and (best is None or idx + 1 < best[0]):
+                best = (idx + 1, direction)
+    return best[1] if best else None
+
+
+def _amount_value(num_text, unit):
+    currency = "元"
+    for cur in ("美元", "港元", "欧元"):
+        if unit.endswith(cur):
+            currency = cur
+            unit = unit[:-len(cur)] or "元"
+            break
+    if unit.endswith("元") and unit != "千元":
+        unit = unit[:-1] or "元"
+    value = abs(float(num_text.replace(",", ""))) \
+        * _UNIT_SCALE.get(unit, 1.0)
+    return value, currency
+
+
+def extract_numeric_mentions(text):
+    """Numeric mentions with metric/value/unit/direction.
+
+    Amounts and percentages always count; a bare number counts only
+    when a known metric sits right before it (现价1500, 涨幅4,
+    综合分65), so stock codes, years and counts are ignored.
+    Citations [fN] are blanked first. Used both to build evidence
+    facts and to extract the claims an LLM sentence makes, so both
+    sides are read with the same lexicon.
+    """
+    text = re.sub(r"\[\s*[fF]\d+\s*\]",
+                  lambda m: " " * len(m.group(0)), str(text or ""))
+    tokens = []  # (start, end, kind, raw, value, unit, num_text, metric)
+    for m in _AMOUNT_RE.finditer(text):
+        value, unit = _amount_value(m.group("num"), m.group("unit"))
+        tokens.append([m.start(), m.end(), "amount", m.group(0),
+                       value, unit, m.group("num"), None])
+    for m in _PCT_RE.finditer(text):
+        num = m.group("num") or m.group("num2")
+        tokens.append([m.start(), m.end(), "pct", m.group(0),
+                       abs(float(num.replace(",", ""))), "%", num,
+                       None])
+    taken = [(t[0], t[1]) for t in tokens] \
+        + [m.span() for m in _DATE_SPAN_RE.finditer(text)]
+    for m in _BARE_NUM_RE.finditer(text):
+        if any(m.start() < e and s < m.end() for s, e in taken):
+            continue
+        metric = None
+        for start, end, cand in _metric_mentions(text[:m.start()]):
+            gap = text[end:m.start()]
+            if len(gap) <= 10 and re.fullmatch(
+                    r"(?:同比|环比|增长|下降|上涨|下跌|增加|减少|"
+                    r"为|达|是|约|：|:|=|\s)*", gap):
+                if metric is None or end > metric[1]:
+                    metric = (start, end, cand)
+        if metric is None:
+            continue
+        cand = metric[2]
+        unit = ("元" if cand in _PRICE_METRICS else
+                "%" if cand in _RATE_METRICS or cand == "pct_change"
+                else "倍" if cand in ("pe", "pb") else
+                "分" if cand == "score" else None)
+        tokens.append([m.start(), m.end(), "bare", m.group(0),
+                       abs(float(m.group(0))), unit, m.group(0),
+                       cand])
+    tokens.sort(key=lambda t: t[0])
+    boundaries = [i for i, ch in enumerate(text)
+                  if ch in "，；。！？、\n;:"]
+    mentions = []
+    for idx, (start, end, kind, raw, value, unit, num, bare_metric) \
+            in enumerate(tokens):
+        clause_start = max([b + 1 for b in boundaries if b < start]
+                           or [0])
+        clause_end = min([b for b in boundaries if b >= end]
+                         or [len(text)])
+        prev_end = tokens[idx - 1][1] if idx and \
+            tokens[idx - 1][1] > clause_start else clause_start
+        next_start = tokens[idx + 1][0] if idx + 1 < len(tokens) \
+            and tokens[idx + 1][0] < clause_end else clause_end
+        before = text[prev_end:start]
+        after = text[end:min(next_start, end + 12)]
+        base = bare_metric
+        # 营收和净利润分别为99亿和10亿: metrics before 分别 map in
+        # order onto the numbers after it.
+        clause = text[clause_start:clause_end]
+        fenbie = clause.find("分别")
+        if fenbie >= 0 and clause_start + fenbie < start:
+            metrics = [m for _, _, m in
+                       _metric_mentions(clause[:fenbie])]
+            order = [t for t in tokens
+                     if clause_start + fenbie < t[0] < clause_end]
+            pos = [t[0] for t in order].index(start)
+            if pos < len(metrics):
+                base = metrics[pos]
+        if base is None:
+            near = _metric_mentions(before)
+            if near:
+                base = max(near, key=lambda t: (t[1], t[1] - t[0]))[2]
+        if base is None:  # 99亿订单: metric right after the number
+            near = [t for t in _metric_mentions(after[:8])
+                    if t[0] <= 2]
+            if near:
+                base = near[0][2]
+        if base is None:  # 股价上涨4%至1500元: inherit clause metric
+            near = _metric_mentions(text[clause_start:start])
+            if near:
+                base = max(near, key=lambda t: (t[1], t[1] - t[0]))[2]
+        direction = _direction(before, after[:8], num)
+        context = before + after[:8]
+        metric = base
+        if kind == "pct" or (kind == "bare" and unit == "%"):
+            period = ("_yoy" if "同比" in context else
+                      "_qoq" if "环比" in context else "")
+            if base in _RATE_METRICS:
+                metric = base
+            elif base in _PRICE_METRICS and any(
+                    w in context for w in
+                    ("上涨", "下跌", "涨幅", "跌幅", "涨跌")):
+                metric = "pct_change"  # 股价上涨4% is the quote move
+            elif base and base != "pct_change" and any(
+                    g in context for g in _GROWTH_MARKERS):
+                metric = f"{base}{period}_growth"
+            elif base == "pct_change" or any(
+                    w in context for w in
+                    ("上涨", "下跌", "涨幅", "跌幅", "涨跌")):
+                metric = "pct_change"
+            elif period:
+                metric = f"{period[1:]}_growth"
+            elif any(g in context for g in _GROWTH_MARKERS):
+                metric = "growth"
+        mentions.append({"raw": raw.strip(), "kind": kind,
+                         "metric": metric, "value": value,
+                         "unit": unit, "direction": direction})
+    return mentions
+
+
+def extract_facts(text):
+    """Structured facts [{metric, value, unit, direction}] of a text."""
+    facts, seen = [], set()
+    for m in extract_numeric_mentions(text):
+        fact = {k: m[k] for k in ("metric", "value", "unit",
+                                  "direction")}
+        key = (fact["metric"], fact["value"], fact["unit"],
+               fact["direction"])
+        if key not in seen:
+            seen.add(key)
+            facts.append(fact)
+    return facts
 
 
 def _news_label(item):
@@ -140,15 +429,38 @@ def build_card(quote, financial=None, news=None, anomalies=None,
     anomalies = anomalies or []
     evidence = []
 
-    def ev(kind, text):
+    def ev(kind, text, facts=None):
+        merged, seen = [], set()
+        for fact in list(facts or []) + extract_facts(text):
+            key = (fact.get("metric"), fact.get("value"),
+                   fact.get("unit"), fact.get("direction"))
+            if key not in seen:
+                seen.add(key)
+                merged.append(fact)
         evidence.append({"id": f"f{len(evidence) + 1}", "kind": kind,
-                         "text": text})
+                         "text": text, "facts": merged})
         return evidence[-1]["id"]
 
     pct = quote.get("pct") or 0
     amount_yi = (quote.get("amount") or 0) / 1e8
+    # Quote facts are explicit: the text alone has no unit on 现价
+    # and no direction word on 涨跌, so price / pct direction /
+    # turnover amount are stated structurally for claim checking.
+    pct_direction = "up" if pct > 0 else "down" if pct < 0 else "flat"
+    quote_facts = [
+        {"metric": "pct_change", "value": abs(float(pct)), "unit": "%",
+         "direction": pct_direction},
+        {"metric": "turnover_amount",
+         "value": abs(float(quote.get("amount") or 0)), "unit": "元",
+         "direction": None},
+    ]
+    if quote.get("price") is not None:
+        quote_facts.insert(0, {
+            "metric": "price", "value": abs(float(quote["price"])),
+            "unit": "元", "direction": pct_direction})
     ev("quote", f"{quote.get('name')}({quote.get('code')}) 现价"
-                f"{quote.get('price')} 涨跌{pct}% 成交{amount_yi:.2f}亿")
+                f"{quote.get('price')} 涨跌{pct}% 成交{amount_yi:.2f}亿",
+       facts=quote_facts)
 
     score = 50.0
     score += max(-15, min(15, pct * 1.5))
