@@ -2,7 +2,9 @@
 endpoint subscribes. Bounded queues: slow clients drop oldest events
 instead of blocking collectors."""
 import queue
+import logging
 import threading
+logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _subscribers = set()
@@ -32,7 +34,7 @@ def publish(event_type, payload):
                 q.get_nowait()
                 q.put_nowait(msg)
             except Exception:
-                pass
+                logger.warning("sse queue drop failed", exc_info=True)
 
 
 def subscriber_count():

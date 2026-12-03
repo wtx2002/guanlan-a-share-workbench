@@ -13,6 +13,7 @@ night. Search now resolves against the whole market:
    and, when the snapshot is empty, seeds it with the last close.
 """
 import re
+import logging
 import threading
 import time
 from datetime import datetime
@@ -20,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from .. import database
 from ..sources import sina
+logger = logging.getLogger(__name__)
 
 TZ = ZoneInfo("Asia/Shanghai")
 CACHE_TTL = 36 * 3600
@@ -82,7 +84,7 @@ def _full_listing(state):
         try:
             database.save_symbols(rows, int(time.time()))
         except Exception:
-            pass
+            logger.warning("symbol cache save failed", exc_info=True)
         _seed_state(state, rows)
     return rows
 
@@ -103,6 +105,7 @@ def search_stocks(state, q, limit=20):
         try:
             symbols, cache_ts = database.load_symbol_cache()
         except Exception:
+            logger.warning("symbol cache load failed", exc_info=True)
             symbols, cache_ts = [], 0
         fresh = (len(symbols) >= FULL_MARKET_MIN
                  and int(time.time()) - cache_ts <= CACHE_TTL)
@@ -113,6 +116,7 @@ def search_stocks(state, q, limit=20):
             try:
                 quotes = sina.fetch_quotes_batch(matched)
             except Exception:
+                logger.warning("quote batch failed in search", exc_info=True)
                 quotes = []
             by_symbol = {r["symbol"]: r for r in quotes}
             out = []

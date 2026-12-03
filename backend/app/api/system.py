@@ -1,0 +1,207 @@
+"""SSE stream, settings, watchlist, alerts, ops, backup, charts."""
+import asyncio
+import json
+import queue
+import time
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
+
+from .. import database
+from ..services import alerts as alert_svc
+from ..services import backtest as bt
+from ..services import events as event_bus
+from ..services import ops as ops_svc
+from ..state import state
+
+router = APIRouter()
+
+
+@router.get("/api/v1/stream")
+async def stream(request: Request):
+    q = event_bus.subscribe()
+
+    async def gen():
+        try:
+            with state.lock:
+                hello = {"updated_at": state.updated_at,
+                          "collecting": state.collecting,
+                          "indices": state.indices, **state.summary()}
+            yield f"event: market\ndata: {json.dumps(hello, ensure_ascii=False)}\n\n"
+            idle = 0
+            ticks = 0
+            while not await request.is_disconnected():
+                ticks += 1
+                if state.collector_role == "readonly" and ticks % 15 == 0:
+                    with state.lock:
+                        payload = {"updated_at": state.updated_at,
+                                   "collecting": state.collecting,
+                                   "indices": state.indices,
+                                   **state.summary()}
+                    yield (f"event: market\ndata: "
+                           f"{json.dumps(payload, ensure_ascii=False)}\n\n")
+                try:
+                    kind, payload = q.get_nowait()
+                    idle = 0
+                    yield (f"event: {kind}\ndata: "
+                           f"{json.dumps(payload, ensure_ascii=False)}\n\n")
+                except queue.Empty:
+                    idle += 1
+                    if idle >= 15:  # heartbeat ~15s
+                        idle = 0
+                        yield ": heartbeat\n\n"
+                    await asyncio.sleep(1)
+        finally:
+            event_bus.unsubscribe(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})
+
+
+# ---- settings (persisted; downside anomaly switch default off) ----
+
+@router.get("/api/v1/settings")
+def get_settings():
+    return {"downside_anomaly": bool(
+        database.get_setting("downside_anomaly", False))}
+
+
+@router.put("/api/v1/settings")
+def put_settings(payload: dict = Body(...)):
+    if "downside_anomaly" in payload:
+        database.set_setting("downside_anomaly",
+                             bool(payload["downside_anomaly"]))
+    return get_settings()
+
+
+# ---- watchlist (persisted) ----
+
+@router.get("/api/v1/watchlist")
+def watchlist():
+    items = database.list_watchlist()
+    with state.lock:
+        for it in items:
+            q = state.stocks.get(it["code"])
+            it["quote"] = q
+    return {"items": items}
+
+
+@router.post("/api/v1/watchlist")
+def add_watch(payload: dict = Body(...)):
+    symbol = str(payload.get("symbol") or "").strip().lower()
+    code = "".join(c for c in symbol if c.isdigit())[-6:]
+    if len(code) != 6:
+        raise HTTPException(400, "invalid symbol")
+    if len(symbol) != 8:
+        symbol = ("sh" if code[0] in "69" else
+                  "bj" if code.startswith(("920", "4", "8")) else "sz") + code
+    database.add_watch(symbol, code, str(payload.get("name") or ""))
+    return {"ok": True, "symbol": symbol}
+
+
+@router.delete("/api/v1/watchlist/{symbol}")
+def remove_watch(symbol: str):
+    if not database.remove_watch(symbol.lower()):
+        raise HTTPException(404, "not in watchlist")
+    return {"ok": True}
+
+
+# ---- 价格预警 (turn32 merge; remind only, never place orders) ----
+
+@router.get("/api/v1/alerts")
+def list_alerts(include_triggered: bool = True, symbol: str = ""):
+    with state.lock:
+        stocks = dict(state.stocks)
+    alert_svc.evaluate(stocks)  # 查询时评估触发状态
+    try:
+        items = alert_svc.listing(stocks, include_triggered, symbol)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"items": items, "directions": list(alert_svc.DIRECTIONS),
+            "disclaimer": alert_svc.DISCLAIMER}
+
+
+@router.post("/api/v1/alerts", status_code=201)
+def create_alert(payload: dict = Body(...)):
+    with state.lock:
+        stocks = dict(state.stocks)
+    try:
+        return alert_svc.create(
+            payload.get("symbol"), payload.get("direction"),
+            payload.get("price"), name=str(payload.get("name") or ""),
+            note=str(payload.get("note") or ""), stocks=stocks)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.delete("/api/v1/alerts/{alert_id}")
+def delete_alert(alert_id: int):
+    if not alert_svc.remove(alert_id):
+        raise HTTPException(404, "alert not found")
+    return {"ok": True, "removed": alert_id}
+
+
+@router.post("/api/v1/alerts/evaluate")
+def evaluate_alerts():
+    with state.lock:
+        stocks = dict(state.stocks)
+    triggered = alert_svc.evaluate(stocks)
+    return {"triggered": triggered, "count": len(triggered),
+            "disclaimer": alert_svc.DISCLAIMER}
+
+
+# ---- 系统自检 + 自选推送摘要 (turn32 merge) ----
+
+@router.get("/api/v1/system/selftest")
+def system_selftest():
+    return ops_svc.selftest(state)
+
+
+@router.get("/api/v1/push/digest")
+def push_digest(minutes: int = Query(30, ge=5, le=240),
+                limit: int = Query(10, ge=1, le=50)):
+    return ops_svc.push_digest(state, minutes=minutes, limit=limit)
+
+
+# ---- online backup / restore ----
+
+@router.get("/api/v1/system/backup")
+def backup():
+    data = database.export_backup_bytes()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return Response(data, media_type="application/octet-stream", headers={
+        "Content-Disposition":
+            f'attachment; filename="guanlan-backup-{stamp}.db"'})
+
+
+@router.post("/api/v1/system/restore")
+async def restore(request: Request):
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "empty upload")
+    try:
+        database.restore_backup_bytes(data)
+    except ValueError as e:
+        raise HTTPException(400, f"invalid backup: {e}")
+    with state.lock:
+        state.anomalies = database.recent("anomaly_events", 100)
+        state.news = sorted(database.recent("news_events", 100),
+                            key=lambda n: n.get("time", ""), reverse=True)
+    return {"ok": True, "settings": get_settings()}
+
+
+# ---- chart data: minute breadth history + daily K ----
+
+@router.get("/api/v1/market/history")
+def market_history(limit: int = Query(240, ge=1, le=1000)):
+    return {"items": database.minute_history(limit)}
+
+
+@router.get("/api/v1/stock/{code}/kline")
+def stock_kline(code: str, count: int = Query(120, ge=30, le=800)):
+    try:
+        sym, bars, source = bt.fetch_daily(code, count)
+    except Exception as e:
+        raise HTTPException(502, f"kline data failed: {e}")
+    return {"symbol": sym, "source": source, "bars": bars}

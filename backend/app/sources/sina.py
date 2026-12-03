@@ -6,10 +6,12 @@ Market_Center.getHQNodeData is the fallback and the symbol-list source.
 All Sina responses are GBK and need a Referer header.
 """
 import json
+import logging
 import re
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+logger = logging.getLogger(__name__)
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -114,6 +116,7 @@ def fetch_symbol_list(node="hs_a"):
         try:
             return parse_node_page(fetch_text(f"{NODE_URL}?{params}"))
         except Exception:
+            logger.warning("sina node page failed", exc_info=True)
             return []
 
     # Fail fast when the source is unreachable: probing page 1 before
@@ -127,6 +130,7 @@ def fetch_symbol_list(node="hs_a"):
         m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={node}"))
         total = int(m.group(0)) if m else 0
     except Exception:
+        logger.warning("sina node count failed", exc_info=True)
         total = 0
     pages = list(range(1, (total + 99) // 100 + 1)) if total else list(range(1, 61))
     rows, seen = [], set()

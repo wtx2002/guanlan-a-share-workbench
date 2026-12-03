@@ -17,6 +17,7 @@ Sources (verified 2026-12-03):
 Research aid only: not investment advice, never auto-trades.
 """
 import json
+import logging
 import threading
 import time
 import urllib.parse
@@ -25,6 +26,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from ..sources import sina
+logger = logging.getLogger(__name__)
 
 DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；量价信号为全市场快照推断，"
               "非真实账户/席位数据；北向为原始序列、口径待核。"
@@ -332,6 +334,7 @@ def get_signals(stocks=None, force=False):
             if not data["institution_net_buy"] and not data["volume_signals"]["main_entry"]:
                 raise RuntimeError(f"capital data empty: {data['errors']}")
         except Exception:
+            logger.warning("capital signals failed", exc_info=True)
             if _cache["data"]:
                 return {**_cache["data"], "stale": True}
             raise

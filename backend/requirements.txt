@@ -2,3 +2,5 @@ fastapi>=0.110
 uvicorn>=0.29
 alembic>=1.13
 sqlalchemy>=2.0
+# Windows has no system tz database; zoneinfo needs tzdata there.
+tzdata>=2024.1; sys_platform == "win32"

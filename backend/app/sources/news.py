@@ -91,7 +91,7 @@ def _fmt_time(value):
             ts //= 1000
         try:
             return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
+        except (OverflowError, OSError, ValueError):
             return _now_str()
     text = str(value).strip()
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
@@ -154,7 +154,7 @@ def fetch_sina_news():
         if isinstance(ext, str):
             try:
                 ext = json.loads(ext)
-            except Exception:
+            except (json.JSONDecodeError, TypeError):
                 ext = {}
         stocks = [{"symbol": s.get("symbol") or s.get("code") or "",
                    "name": s.get("name") or s.get("key") or ""}

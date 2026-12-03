@@ -1,9 +1,13 @@
 node_modules/
 .venv/
 __pycache__/
+*.pyc
+.pytest_cache/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.init.lock
 backend/data/
-.pytest_cache/
+frontend/dist/
 *.tsbuildinfo

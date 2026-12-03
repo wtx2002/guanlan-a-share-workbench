@@ -9,9 +9,11 @@ is limit-up (>= +9.8% / +19.8% vs prev close), a sell is deferred while
 limit-down. Past performance does not predict future returns.
 """
 import json
+import logging
 import math
 import statistics
 import urllib.request
+logger = logging.getLogger(__name__)
 
 HEADERS = {"User-Agent": "Mozilla/5.0 Chrome/126",
            "Referer": "https://gu.qq.com/"}
@@ -82,7 +84,7 @@ def fetch_daily(symbol, count=320):
         if len(bars) >= 60:
             return sym, bars, "tencent_qfq"
     except Exception:
-        pass
+        logger.warning("tencent kline failed, falling back to sina", exc_info=True)
     text = _fetch("https://money.finance.sina.com.cn/quotes_service/api/"
                   "json_v2.php/CN_MarketData.getKLineData"
                   f"?symbol={sym}&scale=240&ma=no&datalen={count}")

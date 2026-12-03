@@ -7,55 +7,25 @@ in memory (5581 stocks x 4/min would be millions of rows/day), but its
 summary and all control state survive restarts.
 """
 import json
+import logging
 import os
 import sqlite3
 import tempfile
 import threading
 import time
 
+logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _conn = None
 _db_path = None
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS minute_aggregates(
-  minute TEXT PRIMARY KEY, up INTEGER, down INTEGER, flat INTEGER,
-  total_amount REAL, median_pct REAL, stock_count INTEGER);
-CREATE TABLE IF NOT EXISTS anomaly_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, code TEXT,
-  name TEXT, payload TEXT);
-CREATE TABLE IF NOT EXISTS news_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT,
-  score INTEGER, text TEXT, payload TEXT, hash TEXT UNIQUE);
-CREATE TABLE IF NOT EXISTS source_health(
-  source TEXT PRIMARY KEY, ok INTEGER, last_success INTEGER,
-  last_error TEXT, latency_ms INTEGER);
-CREATE TABLE IF NOT EXISTS notes(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, title TEXT,
-  body TEXT, tags TEXT);
-CREATE TABLE IF NOT EXISTS symbol_cache(
-  symbol TEXT PRIMARY KEY, code TEXT, name TEXT, updated_at INTEGER);
-CREATE TABLE IF NOT EXISTS settings(
-  key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
-CREATE TABLE IF NOT EXISTS app_state(
-  key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
-CREATE TABLE IF NOT EXISTS alert_cooldowns(
-  key TEXT PRIMARY KEY, ts INTEGER);
-CREATE TABLE IF NOT EXISTS watchlist(
-  symbol TEXT PRIMARY KEY, code TEXT, name TEXT, added_at INTEGER);
-CREATE TABLE IF NOT EXISTS picks_snapshots(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, board TEXT,
-  payload TEXT, created_at INTEGER, UNIQUE(date, board));
-CREATE TABLE IF NOT EXISTS price_alerts(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, code TEXT,
-  name TEXT, direction TEXT, price REAL, note TEXT,
-  active INTEGER DEFAULT 1, triggered_at INTEGER,
-  triggered_price REAL, created_at INTEGER);
-"""
 
 
 def run_migrations(path):
-    """Alembic upgrade head. Safe on pre-Alembic DBs (IF NOT EXISTS DDL)."""
+    """Alembic upgrade head (single schema track; no embedded DDL).
+
+    Migrations use CREATE TABLE IF NOT EXISTS, so upgrading a
+    pre-Alembic DB (tables present, no alembic_version) keeps data."""
     from alembic import command
     from alembic.config import Config
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,7 +50,6 @@ def init_db(path):
     run_migrations(path)
     _conn = sqlite3.connect(path, check_same_thread=False)
     _conn.execute("PRAGMA journal_mode=WAL")
-    _conn.executescript(SCHEMA)  # no-op safety net if migrations lag
     _conn.commit()
     _db_path = path
     return _conn
@@ -513,7 +482,8 @@ def table_counts():
             try:
                 out[name] = _db().execute(
                     f"SELECT COUNT(*) FROM {name}").fetchone()[0]
-            except Exception:
+            except sqlite3.Error:
+                logger.exception("table_counts failed for %s", name)
                 out[name] = -1
     return out
 

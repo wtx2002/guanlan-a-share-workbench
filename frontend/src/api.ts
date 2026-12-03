@@ -44,9 +44,7 @@ export const api = {
   events: () =>
     get<{ updated_at: string | null; items: NewsItem[] }>(
       "/api/v1/events?limit=50"),
-  sources: () => get<{ items: unknown[]; collecting: boolean;
-    market_updated_at: string | null; news_updated_at: string | null }>(
-    "/api/v1/system/sources"),
+  sources: () => get<Sources>("/api/v1/system/sources"),
   quotes: (q: string) =>
     get<{ total: number; items: Quote[] }>(
       `/api/v1/quotes?page_size=20&q=${encodeURIComponent(q)}`),
@@ -55,6 +53,10 @@ export const api = {
       `/api/v1/stocks/${symbol}`),
 };
 
+export interface Sources {
+  items: unknown[]; collecting: boolean;
+  market_updated_at: string | null; news_updated_at: string | null;
+}
 export interface KbEntry {
   id: string; category: string; title: string; subject: string;
   core: string; rules: string[]; scenarios: string; pitfalls: string;

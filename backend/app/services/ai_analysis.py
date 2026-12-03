@@ -27,6 +27,7 @@ Eastmoney datacenter billboard/block trades. Cached 60s.
 Research aid only: not investment advice, never auto-trades.
 """
 import math
+import logging
 import re
 import threading
 import time
@@ -37,6 +38,7 @@ from zoneinfo import ZoneInfo
 from ..sources import news as news_src
 from ..sources import sina
 from . import capital as cap
+logger = logging.getLogger(__name__)
 from . import knowledge as kb
 
 DISCLAIMER = ("AI自动分析为知识库规则驱动的透明评分模型，融合行情、"
@@ -474,6 +476,7 @@ def fetch_picks():
         try:
             sectors = f_sectors.result(timeout=30)
         except Exception:
+            logger.warning("sector fetch failed in picks", exc_info=True)
             sectors = {}
         news_items, news_status = None, {"ok": False, "errors": {}}
         try:
@@ -512,6 +515,7 @@ def get_picks(force=False):
         try:
             data = fetch_picks()
         except Exception:
+            logger.warning("picks fetch failed", exc_info=True)
             if _cache["data"]:
                 return {**_cache["data"], "stale": True}
             raise

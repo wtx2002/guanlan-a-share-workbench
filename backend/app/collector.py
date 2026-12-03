@@ -3,7 +3,10 @@
 Market every 15s, news every 30s, only Mon-Fri 09:30-11:30 / 13:00-15:00
 Asia/Shanghai (lunch break paused), unless GUANLAN_FORCE_COLLECT=1.
 Failures back off exponentially; one bad source never kills the loop.
+Broad excepts here are deliberate (collector must survive any source
+failure) and are logged / recorded in source_health, never silent.
 """
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +19,8 @@ from .services.anomaly import detect
 from .services import alerts as price_alerts
 from .sources import news as news_src
 from .sources import sina
+
+logger = logging.getLogger(__name__)
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -56,6 +61,7 @@ class Collector:
         try:
             self.alerts = database.load_cooldowns()
         except Exception:
+            logger.warning("cooldown load failed", exc_info=True)
             self.alerts = {}
         threading.Thread(target=self._market_loop, daemon=True).start()
         threading.Thread(target=self._news_loop, daemon=True).start()
@@ -99,6 +105,7 @@ class Collector:
             try:
                 rows = sina.fetch_quotes_batch(symbols)
             except Exception:
+                logger.warning("batch quotes failed, paginated fallback", exc_info=True)
                 rows = []
         if len(rows) < 3000:  # fallback: paginated full listing
             rows = sina.fetch_symbol_list("hs_a")
@@ -113,6 +120,7 @@ class Collector:
             try:
                 indices = _f_idx.result()
             except Exception:
+                logger.warning("index fetch failed, keep last", exc_info=True)
                 indices = self.state.indices
         finally:
             _pool.shutdown(wait=False)
@@ -162,7 +170,7 @@ class Collector:
             for alert in price_alerts.evaluate(stocks, now_ts=now_ts):
                 event_bus.publish("alert", alert)
         except Exception:
-            pass
+            logger.warning("price alert evaluate failed", exc_info=True)
         event_bus.publish("market", {
             "updated_at": self.state.updated_at, **summary,
             "indices": indices})

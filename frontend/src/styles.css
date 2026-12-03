@@ -1,6 +1,11 @@
 :root {
   --bg: #0b1020; --card: #121a2b; --text: #f5f7fa; --muted: #9ba8bd;
   --up: #f0525d; --down: #16b98b; --accent: #4f8ff7; --border: #22304d;
+  --gold: #d4a017; --gold-text: #f2c94c; --teal: #2ea88a;
+  --teal-text: #3fd0ab; --violet: #9b7ff2; --violet-text: #b79bff;
+  --radius: 10px; --radius-sm: 6px; --space-1: 6px; --space-2: 8px;
+  --space-3: 12px; --space-4: 16px; --space-5: 20px;
+  --font-sm: 12px; --font-md: 13px; --font-lg: 20px; --font-xl: 24px;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
@@ -9,14 +14,14 @@ header { display: flex; align-items: center; gap: 16px; padding: 12px 20px;
   border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 header h1 { font-size: 18px; margin: 0; }
 nav button { background: transparent; color: var(--muted); border: 1px solid
-  var(--border); border-radius: 6px; padding: 6px 14px; margin-right: 8px;
+  var(--border); border-radius: var(--radius-sm); padding: 6px 14px; margin-right: 8px;
   cursor: pointer; }
 nav button.active { color: var(--text); border-color: var(--accent); }
 main { padding: 16px 20px; display: grid; gap: 16px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 12px; }
 .card { background: var(--card); border: 1px solid var(--border);
-  border-radius: 10px; padding: 14px; }
+  border-radius: var(--radius); padding: 14px; }
 .card h3 { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
 .big { font-size: 24px; font-weight: 600; }
 .up { color: var(--up); } .down { color: var(--down); }
@@ -34,12 +39,38 @@ td, th { padding: 6px 8px; border-bottom: 1px solid var(--border);
 .cred { display: inline-block; border-radius: 4px; padding: 0 6px;
   margin-left: 8px; font-size: 11px; border: 1px solid var(--border);
   color: var(--muted); }
-.cred-official { border-color: #d4a017; color: #f2c94c; }
-.cred-company { border-color: #2ea88a; color: #3fd0ab; }
+.cred-official { border-color: var(--gold); color: var(--gold-text); }
+.cred-company { border-color: var(--teal); color: var(--teal-text); }
 .cred-rumor_unverified { border-color: var(--up); color: var(--up);
   font-weight: 600; }
-.cred-social { border-color: #9b7ff2; color: #b79bff; }
+.cred-social { border-color: var(--violet); color: var(--violet-text); }
 input { background: var(--card); color: var(--text); border: 1px solid
-  var(--border); border-radius: 6px; padding: 8px 12px; width: 280px; }
+  var(--border); border-radius: var(--radius-sm); padding: 8px 12px; width: 280px; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+/* nav links (hash routing) */
+.nav-link { color: var(--muted); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 6px 14px; margin-right: 8px;
+  text-decoration: none; display: inline-block; }
+.nav-link.active { color: var(--text); border-color: var(--accent); }
+/* spacing utilities (replace inline styles) */
+.mt-8 { margin-top: var(--space-2); } .mt-10 { margin-top: 10px; }
+.mt-12 { margin-top: var(--space-3); } .mt-14 { margin-top: 14px; }
+.mt-16 { margin-top: var(--space-4); } .mt-20 { margin-top: var(--space-5); }
+.ml-6 { margin-left: var(--space-1); } .ml-8 { margin-left: var(--space-2); }
+.ml-10 { margin-left: 10px; } .ml-12 { margin-left: var(--space-3); }
+.chip-btn { margin-right: var(--space-1); margin-bottom: var(--space-1); }
+.price-big { font-size: var(--font-lg); }
+.pre-wrap { white-space: pre-wrap; }
+.input-full { width: 100%; margin-bottom: var(--space-2); }
+.input-price { margin-left: var(--space-2); width: 110px; }
+textarea, select { background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 8px; }
+textarea { width: 100%; }
+select { margin-left: var(--space-2); }
+.chart { width: 100%; }
+.chart-220 { height: 220px; } .chart-240 { height: 240px; }
+.chart-300 { height: 300px; } .chart-340 { height: 340px; }
+.clickable { cursor: pointer; }

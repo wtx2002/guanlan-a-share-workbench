@@ -58,7 +58,7 @@ export function BreadthChart({ items }: { items: MinutePoint[] }) {
     ],
   } : null, [JSON.stringify(items)]);
   if (!items.length) return <div className="muted">暂无分钟聚合数据（交易时段采集后生成）</div>;
-  return <div ref={ref} style={{ width: "100%", height: 220 }} />;
+  return <div ref={ref} className="chart chart-220" />;
 }
 
 export function SectorBarChart({ items, title }: { items: Board[]; title: string }) {
@@ -80,7 +80,7 @@ export function SectorBarChart({ items, title }: { items: Board[]; title: string
     }],
   } : null, [JSON.stringify(top)]);
   if (!top.length) return <div className="muted">暂无板块数据</div>;
-  return <div ref={ref} style={{ width: "100%", height: 340 }} />;
+  return <div ref={ref} className="chart chart-340" />;
 }
 
 export interface KBar {
@@ -103,7 +103,7 @@ export function KlineChart({ bars, name }: { bars: KBar[]; name: string }) {
     }],
   } : null, [JSON.stringify(bars)]);
   if (!bars.length) return <div className="muted">日K加载中或数据源失败</div>;
-  return <div ref={ref} style={{ width: "100%", height: 300 }} />;
+  return <div ref={ref} className="chart chart-300" />;
 }
 
 export function EquityChart({ curve }: {
@@ -122,5 +122,5 @@ export function EquityChart({ curve }: {
     }],
   } : null, [JSON.stringify(curve)]);
   if (!curve.length) return null;
-  return <div ref={ref} style={{ width: "100%", height: 240 }} />;
+  return <div ref={ref} className="chart chart-240" />;
 }
