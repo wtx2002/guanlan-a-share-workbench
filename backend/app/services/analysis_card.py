@@ -402,9 +402,14 @@ def build_plain_summary(card):
     if price > 0:
         watch.append(f"现价{_fmt_price(price)}")
     if trend.get("range_high_20d"):
+        basis_note = ("（前复权口径）"
+                      if trend.get("price_basis") == "qfq_adjusted"
+                      and trend.get("price_factor") not in (None, 1.0)
+                      else "")
         watch.append(
             f"近20日区间上沿{_fmt_price(trend['range_high_20d'])}、"
-            f"下沿{_fmt_price(trend.get('range_low_20d') or 0)}")
+            f"下沿{_fmt_price(trend.get('range_low_20d') or 0)}"
+            f"{basis_note}")
     if high > 0:
         watch.append(f"盯日内高点{_fmt_price(high)}，"
                      "放量站稳才算确认（量价推断）")
@@ -621,8 +626,11 @@ def build_card(quote, financial=None, news=None, anomalies=None,
     if trend_section.get("kind") == "volume_breakout":
         risks.append("放量突破后防高开兑现与假突破，"
                      "回踩区间上沿不破才算确认")
-    if trend_section.get("status") == "missing":
-        risks.append("缺走势对照数据，趋势判断降级")
+    if trend_section.get("kind") == "decline_continuation":
+        risks.append("连续下跌后延续下跌，未见回升，防二次探底")
+    if trend_section.get("status") in ("missing",
+                                       "insufficient_data"):
+        risks.append("走势对照数据不足，趋势判断降级")
     if any(n["label"] == "传闻未证实" for n in news_section):
         risks.append("存在传闻未证实信息，防公司澄清证伪")
     if any("澄清" in n["label"] for n in news_section):

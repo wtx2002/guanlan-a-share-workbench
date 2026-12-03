@@ -28,6 +28,9 @@ def _bars(closes, end=date(2026, 12, 2)):
     days.reverse()
     return [{"date": d.isoformat(), "open": c, "close": c,
              "high": round(c * 1.01, 4), "low": round(c * 0.99, 4),
+             "raw_open": c, "raw_close": c,
+             "raw_high": round(c * 1.01, 4),
+             "raw_low": round(c * 0.99, 4),
              "volume": 1000, "adjusted": True}
             for d, c in zip(days, closes)]
 
@@ -144,3 +147,63 @@ def test_trend_facts_pass_citation_validation():
                           "下跌" if direction == "上涨" else "上涨")
     ok, _reason = llm_report.validate_llm_content(bad, card)
     assert not ok
+
+
+def test_raw_price_not_compared_to_qfq_history():
+    # Current raw 20, historical raw 20, qfq history 10: the old
+    # code reported +100% over 20d and a volume breakout.
+    bars = _bars([10.0] * 25)
+    for b in bars:
+        b.update(raw_open=20.0, raw_close=20.0, raw_high=20.2,
+                 raw_low=19.8)
+    ctx = trend_svc.compute_trend_context(
+        _quote(20.0, pct=0.0), daily_bars=bars,
+        baseline_amount=1.5e8, moment=MOMENT)
+    assert ctx["price_basis"] == "qfq_adjusted"
+    assert ctx["comparable_price"] == 10.0
+    assert ctx["return_20d_pct"] == 0.0
+    assert ctx["breakout_20d"] is False
+    assert ctx["kind"] != "volume_breakout"
+    # Adjusted-only history (no raw leg) cannot be converted:
+    # labelled insufficient, never mixed with the raw price.
+    for b in bars:
+        for k in ("raw_open", "raw_close", "raw_high", "raw_low"):
+            b.pop(k)
+    ctx2 = trend_svc.compute_trend_context(
+        _quote(20.0, pct=0.0), daily_bars=bars,
+        baseline_amount=1.5e8, moment=MOMENT)
+    assert ctx2["status"] == "insufficient_data"
+    assert ctx2["return_20d_pct"] is None
+    assert ctx2["range_position_20d_pct"] is None
+    assert ctx2["breakout_20d"] is False
+    assert any("复权口径不可比" in m for m in ctx2["missing"])
+
+
+def test_one_bar_is_not_a_20d_range_breakout():
+    bars = _bars([10.0])
+    ctx = trend_svc.compute_trend_context(
+        _quote(10.4), daily_bars=bars, baseline_amount=1.5e8,
+        moment=MOMENT)
+    assert ctx["breakout_20d"] is False
+    assert ctx["range_position_20d_pct"] is None
+    assert ctx["range_high_20d"] is None
+    assert ctx["kind"] == "insufficient_data"
+    assert "突破近20日区间" not in ctx["label"]
+    assert ctx["segment"]["sessions"] == 1
+    assert any("已有1个交易日" in m for m in ctx["missing"])
+    assert "已有1个已完成交易日" in ctx["text"]
+    assert "样本不足" in ctx["text"]
+
+
+def test_decline_then_down_day_is_not_rebound():
+    q, bars = _rebound()
+    last = bars[-1]["close"]
+    q_down = _quote(round(last * 0.96, 2), pct=-4.0)
+    ctx = trend_svc.compute_trend_context(
+        q_down, daily_bars=bars, baseline_amount=3e8, moment=MOMENT)
+    assert ctx["kind"] == "decline_continuation"
+    assert "延续下跌" in ctx["label"]
+    assert "反弹" not in ctx["label"]
+    card = card_svc.build_card(q_down, trend=ctx)
+    assert "连续下跌后反弹" not in card["plain_summary"]
+    assert any("延续下跌" in r for r in card["risks"])

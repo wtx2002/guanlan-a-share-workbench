@@ -61,6 +61,31 @@ def _bar_close(bar):
     return _f(bar.get("close")) or _f(bar.get("raw_close"))
 
 
+def _comparable_price(price, prior):
+    """Current (raw) price expressed in the bars' price basis.
+
+    Bars from fetch_daily carry qfq close/high/low plus raw_*
+    unadjusted legs. Comparing the raw current price straight to
+    qfq history fabricates returns across corporate actions (raw
+    20 vs qfq 10 reads as +100%). Convert with the latest prior
+    bar's factor qfq_close/raw_close instead. Adjusted-only bars
+    (no raw leg) cannot be converted: return None so returns and
+    range comparisons are labelled insufficient, never mixed.
+    Plain bars without the adjusted flag are raw already."""
+    if not price or not prior:
+        return None, None, None
+    latest = prior[-1]
+    close, raw = _f(latest.get("close")), _f(latest.get("raw_close"))
+    if close and raw:
+        factor = close / raw
+        basis = "qfq_adjusted" if latest.get("adjusted") \
+            or close != raw else "raw_unadjusted"
+        return price * factor, basis, factor
+    if latest.get("adjusted"):
+        return None, "insufficient_basis_mismatch", None
+    return price, "raw_unadjusted", 1.0
+
+
 def visible_bars(bars, moment):
     """Completed daily bars visible at the research moment.
 
@@ -117,6 +142,8 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
     moment = _parse_moment(moment)
     quote = quote or {}
     price, pct = _f(quote.get("price")), _f(quote.get("pct"))
+    if pct is None and price and _f(quote.get("prev_close")):
+        pct = round((price / _f(quote.get("prev_close")) - 1) * 100, 2)
     amount = _f(quote.get("amount"))
     bars = visible_bars(daily_bars, moment)
     today = moment.date().isoformat()
@@ -126,33 +153,47 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
              if str(b.get("date") or b.get("day"))[:10] < today]
     closes = [_bar_close(b) for b in prior]
     missing = []
+    # One price basis for every return/range comparison: convert
+    # the raw current price into the bars' basis (see helper).
+    price_cmp, price_basis, price_factor = \
+        _comparable_price(price, prior)
+    basis_mismatch = price_basis == "insufficient_basis_mismatch"
+    if basis_mismatch:
+        missing.append("现价与历史K线复权口径不可比"
+                       "（历史K线缺未复权价换算），"
+                       "走势收益与区间数据不足")
 
     def window_ret(n):
-        if price and len(closes) >= n:
-            return _ret(price, closes[-n])
+        if price_cmp and len(closes) >= n:
+            return _ret(price_cmp, closes[-n])
         return None
 
     ret5, ret20 = window_ret(5), window_ret(20)
-    if ret5 is None:
-        missing.append("近5日日K不足")
-    if ret20 is None:
-        missing.append("近20日日K不足")
+    if ret5 is None and not basis_mismatch:
+        missing.append(f"近5日日K不足（已有{len(prior)}个交易日，"
+                       "需5个）")
+    if ret20 is None and not basis_mismatch:
+        missing.append(f"近20日日K不足（已有{len(prior)}个交易日，"
+                       "需20个）")
 
     def range_pos(n):
-        seg = prior[-n:]
-        if not seg or not price:
+        # A 20/60-day range needs that many actual sessions; one
+        # bar is not a 20-day range and cannot be "broken out" of.
+        if len(prior) < n or not price_cmp:
             return None, None, None
+        seg = prior[-n:]
         highs = [_f(b.get("high")) or _bar_close(b) for b in seg]
         lows = [_f(b.get("low")) or _bar_close(b) for b in seg]
         hi, lo = max(highs), min(lows)
-        pos = round((price - lo) / (hi - lo) * 100, 1) \
+        pos = round((price_cmp - lo) / (hi - lo) * 100, 1) \
             if hi > lo else None
         return pos, hi, lo
 
     pos20, high20, low20 = range_pos(20)
     pos60, high60, low60 = range_pos(60)
-    if pos20 is None:
-        missing.append("近20日区间不可得")
+    if pos20 is None and not basis_mismatch:
+        missing.append(f"近20日区间样本不足（已有{len(prior)}个"
+                       "交易日，需20个）")
 
     # Consecutive down closes immediately before today.
     down_streak = 0
@@ -184,8 +225,10 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
     idx_closes = [_bar_close(b) for b in idx_prior]
     idx_price = _f((index_quote or {}).get("price")) \
         or (idx_closes[-1] if idx_closes else None)
-    idx_ret20 = _ret(idx_price, idx_closes[-20]) \
-        if len(idx_closes) >= 20 else None
+    idx_price_cmp, _idx_basis, _idx_factor = \
+        _comparable_price(idx_price, idx_prior)
+    idx_ret20 = _ret(idx_price_cmp, idx_closes[-20]) \
+        if idx_price_cmp and len(idx_closes) >= 20 else None
     rel_index_20 = round(ret20 - idx_ret20, 2) \
         if ret20 is not None and idx_ret20 is not None else None
     if rel_index is None and rel_index_20 is None:
@@ -213,7 +256,7 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
 
     # Classification: the same +4% day means different things after
     # a decline vs on a volume breakout of the 20-day range.
-    breakout = bool(price and high20 and price > high20)
+    breakout = bool(price_cmp and high20 and price_cmp > high20)
     volume_confirmed = bool(volume_ratio is not None
                             and volume_ratio >= 1.2)
     if breakout and volume_confirmed:
@@ -226,10 +269,26 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         judgment = ("价格突破近20日区间上沿但量能未确认"
                     "（同时间量比不足或不可得），先观察承接")
         score_delta = 2.0
-    elif down_streak >= 3 or (ret20 is not None and ret20 <= -8):
+    elif (down_streak >= 3 or (ret20 is not None and ret20 <= -8)) \
+            and pct is not None and pct > 0:
+        # A rebound needs today actually rising; prior decline
+        # alone is not a rebound.
         kind, label = "rebound_after_decline", "连续下跌后反弹"
-        judgment = ("连续下跌后的反弹，仍在近20日区间内，"
-                    "先看能否站稳并收复区间中部，不把反弹当反转")
+        judgment = ("连续下跌后当日回升的反弹，"
+                    + ("仍在近20日区间内，" if pos20 is not None
+                       else "近20日区间样本不足，")
+                    + "先看能否站稳并收复区间中部，不把反弹当反转")
+        score_delta = -2.0
+    elif (down_streak >= 3 or (ret20 is not None and ret20 <= -8)) \
+            and pct is not None and pct < 0:
+        kind, label = "decline_continuation", "连续下跌后延续下跌"
+        judgment = ("连续下跌后当日仍下跌，弱势延续未见回升，"
+                    "不把延续下跌当反弹，先排雷再谈左侧")
+        score_delta = -4.0
+    elif down_streak >= 3 or (ret20 is not None and ret20 <= -8):
+        kind, label = "decline_no_rebound", "连续下跌后未见回升"
+        judgment = ("连续下跌后当日未回升（涨跌为零或不可得），"
+                    "反弹未确认，等当日回升再定姿态")
         score_delta = -2.0
     elif pos20 is not None and pos20 >= 80:
         kind, label = "near_range_high", "贴近近20日区间上沿"
@@ -256,7 +315,10 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
             "to": str(seg[-1].get("date")
                       or seg[-1].get("day"))[:10],
             "sessions": len(seg),
-            "note": "近20个已完成交易日（不含研究时点当日未收盘K线）"}
+            "note": ("近20个已完成交易日（不含研究时点当日未收盘K线）"
+                     if len(seg) >= 20 else
+                     f"已有{len(seg)}个已完成交易日，近20日判断需"
+                     "20个，样本不足")}
 
     facts = [f for f in (
         _fact("return_5d", ret5), _fact("return_20d", ret20),
@@ -276,13 +338,16 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         return f"{v:+.2f}%" if v is not None else "无数据"
 
     text = (
-        f"走势对照（{segment['from']}至{segment['to']}近"
-        f"{segment['sessions']}个已完成交易日）：{label}；"
+        f"走势对照（{segment['from']}至{segment['to']}，"
+        f"已有{segment['sessions']}个已完成交易日"
+        f"{'，近20日样本不足' if segment['sessions'] < 20 else ''}"
+        f"）：{label}；"
         f"近5日涨跌{pct_text(ret5)}，近20日涨跌{pct_text(ret20)}，"
         f"价格在近20日区间位置"
         f"{f'{pos20:.1f}%' if pos20 is not None else '无数据'}"
         f"（区间{low20 if low20 is not None else '无数据'}至"
-        f"{high20 if high20 is not None else '无数据'}），"
+        f"{high20 if high20 is not None else '无数据'}"
+        f"{'，前复权口径' if price_basis == 'qfq_adjusted' and price_factor not in (None, 1.0) else ''}），"
         f"同时间量比"
         f"{f'{volume_ratio:.2f}倍' if volume_ratio is not None else '无数据'}，"
         f"相对板块强弱{pct_text(rel_sector)}"
@@ -292,7 +357,9 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         f"走势对照：{label}；日K数据不足，近5日/20日涨跌与区间位置"
         "无数据，不编造。")
     return {
-        "status": "ok" if prior else "missing",
+        "status": ("missing" if not prior else
+                   "insufficient_data" if basis_mismatch
+                   or len(prior) < 20 else "ok"),
         "kind": kind, "label": label, "judgment": judgment,
         "score_delta": score_delta,
         "research_as_of": moment.isoformat(timespec="seconds"),
@@ -304,6 +371,10 @@ def compute_trend_context(quote, daily_bars=None, intraday_points=None,
         "range_high_60d": high60, "range_low_60d": low60,
         "down_streak": down_streak,
         "breakout_20d": breakout,
+        "price_basis": price_basis,
+        "price_factor": price_factor,
+        "comparable_price": round(price_cmp, 4)
+        if price_cmp else None,
         "volume_ratio": volume_ratio,
         "volume_confirmed": volume_confirmed,
         "sector_name": sector_name, "sector_pct": sector_pct,
