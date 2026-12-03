@@ -679,6 +679,53 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
     return baseline, meta
 
 
+def intraday_stock_series(code, moment, max_points=24):
+    """Today's intraday segment for one stock from persisted
+    snapshots: same date as moment, as_of <= moment only (replay
+    never sees post-cutoff points), evenly sampled to max_points.
+    Returns [{time, price, amount}]; empty when no snapshot covers
+    the segment (caller labels it missing, never fabricates)."""
+    moment_str = _snapshot_time_str(moment)
+    if moment_str is None or not code:
+        return []
+    day = moment_str[:10]
+    with _lock:
+        rows = _db().execute(
+            "SELECT snapshot_id,as_of FROM market_snapshots"
+            " WHERE as_of>=? AND as_of<=? ORDER BY as_of",
+            (day + " 00:00:00", moment_str)).fetchall()
+    if not rows:
+        return []
+    if len(rows) > max_points:
+        step = (len(rows) - 1) / (max_points - 1)
+        rows = [rows[round(i * step)] for i in range(max_points)]
+    import zlib
+    points = []
+    with _lock:
+        payloads = []
+        for snapshot_id, as_of in rows:
+            row = _db().execute(
+                "SELECT payload FROM market_snapshots"
+                " WHERE snapshot_id=?", (snapshot_id,)).fetchone()
+            if row:
+                payloads.append((as_of, row[0]))
+    for as_of, raw in payloads:
+        try:
+            text = zlib.decompress(raw).decode("utf-8") \
+                if isinstance(raw, (bytes, bytearray)) else raw
+            stocks = json.loads(text).get("stocks") or []
+        except (ValueError, zlib.error):
+            logger.warning("intraday snapshot %s unreadable", as_of,
+                           exc_info=True)
+            continue
+        hit = next((s for s in stocks
+                    if str(s.get("code") or "") == str(code)), None)
+        if hit and hit.get("price"):
+            points.append({"time": as_of, "price": hit["price"],
+                           "amount": hit.get("amount")})
+    return points
+
+
 def delete_market_snapshot(snapshot_id):
     with _lock:
         cur = _db().execute(

@@ -101,6 +101,11 @@ def build_payload(card, cfg=config):
         "news": [{"label": n.get("label"), "text": n.get("text")}
                  for n in (card.get("sections") or {}).get("news", [])],
         "anomalies": (card.get("sections") or {}).get("anomalies", []),
+        "trend": {k: (card.get("trend") or {}).get(k) for k in (
+            "label", "judgment", "segment", "return_5d_pct",
+            "return_20d_pct", "range_position_20d_pct",
+            "volume_ratio", "relative_sector_pp",
+            "relative_index_pp", "missing")},
         "risks": card.get("risks"), "evidence": card.get("evidence"),
     }
     return {

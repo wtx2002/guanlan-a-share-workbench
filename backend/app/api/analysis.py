@@ -30,6 +30,7 @@ from ..services import financial as fin
 from ..services import llm_report
 from ..services import picks_history
 from ..services import stock_search
+from ..services import trend as trend_svc
 from ..state import state
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,54 @@ def _insufficient_card(identity, moment, reason):
     return card
 
 
+def _trend_context(row, moment, sectors=None, indices=None):
+    """走势对照 before card/report: daily bars + intraday segment +
+    sector + benchmark, cut at the research moment. Any leg failing
+    is labelled missing inside the context; never blocks the card."""
+    sector = None
+    if row.get("sector_pct") is not None or row.get("sector_name"):
+        sector = {"name": row.get("sector_name") or "",
+                  "pct": row.get("sector_pct"),
+                  "source": "quote_sector_fields"}
+    else:
+        # Locate via already-cached board constituents only; scanning
+        # every sector node per card would be far too heavy, and an
+        # unlocated sector is labelled missing, not guessed.
+        try:
+            from ..services import boards as boards_svc
+            for board_code, (_ts, payload) in list(
+                    boards_svc._cache.items()):
+                if any(str(it.get("code") or "") == str(row.get("code"))
+                       for it in payload.get("items") or []):
+                    meta = (sectors or {}).get(board_code) or {}
+                    sector = {"name": meta.get("name")
+                              or payload.get("name") or board_code,
+                              "pct": meta.get("pct"),
+                              "source": "cached_board_constituents"}
+                    break
+        except Exception:
+            logger.warning("sector locate failed", exc_info=True)
+    index_quote = None
+    for idx in indices or []:
+        if str(idx.get("code") or "") == "000001":
+            stamp = ai.parse_research_as_of(idx.get("quote_time"))
+            if moment is None or stamp is None or stamp <= moment:
+                index_quote = {"name": idx.get("name") or "上证指数",
+                               "price": idx.get("price"),
+                               "pct": idx.get("pct"),
+                               "source": "snapshot_indices"}
+            break
+    try:
+        return trend_svc.fetch_trend_context(
+            row, moment=moment, sector=sector,
+            index_quote=index_quote)
+    except Exception:
+        logger.warning("trend context failed", exc_info=True)
+        return trend_svc.compute_trend_context(
+            row, moment=moment, sector=sector,
+            index_quote=index_quote)
+
+
 def _build_card(symbol, as_of=None):
     moment = _parse_as_of(as_of)
     try:
@@ -309,6 +358,7 @@ def _build_card(symbol, as_of=None):
     if not identity:
         raise HTTPException(404, "stock not found in full-market listing")
     code = identity["code"]
+    bundle_sectors, bundle_indices = {}, []
     if moment is not None:
         # Replay: quote row from the nearest snapshot at/before the
         # cutoff (collector only if its quote_time <= as_of, else
@@ -321,6 +371,8 @@ def _build_card(symbol, as_of=None):
                 "无as_of截点及之前的历史行情快照，无法回放"
                 "（insufficient_data）；不以当前行情冒充")
         report = bundle["snapshot"]
+        bundle_sectors = bundle.get("sectors") or {}
+        bundle_indices = bundle.get("indices") or []
         snapshot_id = report.get("snapshot_id")
         snapshot_source = report.get("snapshot_source") \
             or "collector_snapshot"
@@ -336,6 +388,9 @@ def _build_card(symbol, as_of=None):
         with state.lock:
             # Quote row + snapshot_id from the same collector
             # snapshot, so the card cites the board's snapshot.
+            bundle_sectors = {k: dict(v)
+                              for k, v in state.sectors.items()}
+            bundle_indices = [dict(i) for i in state.indices]
             report = state.snapshot or {}
             snapshot_id = report.get("snapshot_id")
             snapshot_source = "collector_snapshot" \
@@ -346,6 +401,8 @@ def _build_card(symbol, as_of=None):
     anomalies, news = _card_context(code, row.get("name"), moment)
     financial, financial_state, capital, capital_state = \
         _financial_capital(code, row, moment)
+    trend = _trend_context(row, moment, sectors=bundle_sectors,
+                           indices=bundle_indices)
     # Stamp field provenance without filling: batch-shaped rows lack
     # turnover/PE/PB/mktcap and replay must not fill them from
     # post-cutoff supplement data; they stay labelled missing.
@@ -357,7 +414,7 @@ def _build_card(symbol, as_of=None):
     card = card_svc.build_card(
         row, financial, news, anomalies, capital, as_of=moment,
         capital_state=capital_state, financial_state=financial_state,
-        snapshot_id=snapshot_id)
+        snapshot_id=snapshot_id, trend=trend)
     research_as_of = (moment or datetime.now(
         ZoneInfo("Asia/Shanghai"))).isoformat(timespec="seconds")
     card["research_as_of"] = research_as_of

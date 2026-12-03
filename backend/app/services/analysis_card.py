@@ -50,6 +50,19 @@ _METRIC_ALIASES = {
     "low_price": ("日内低点", "最低价", "低点"),
     "target_price": ("目标价",),
     "stop_loss_price": ("止损价",),
+    "return_5d": ("近5日涨跌", "5日涨跌", "近5日涨幅", "5日涨幅",
+                  "近五日涨跌"),
+    "return_20d": ("近20日涨跌", "20日涨跌", "近20日涨幅",
+                   "20日涨幅", "近二十日涨跌"),
+    "range_position_20d": ("近20日区间位置", "20日区间位置",
+                           "区间位置"),
+    "volume_ratio": ("同时间量比", "量比"),
+    "relative_sector": ("相对板块强弱", "相对板块"),
+    "relative_index_20d": ("近20日相对大盘强弱", "20日相对大盘"),
+    "relative_index": ("相对大盘强弱", "相对大盘", "相对指数强弱"),
+    "sector_pct_change": ("板块涨跌幅", "板块涨幅", "板块涨跌"),
+    "index_pct_change": ("大盘涨跌幅", "指数涨跌幅", "大盘涨幅",
+                         "指数涨幅"),
     "pct_change": ("涨跌幅", "涨幅", "跌幅", "涨跌"),
     "short_move": ("短时涨跌", "短时"),
     "turnover_amount": ("成交额", "成交金额", "成交"),
@@ -105,7 +118,10 @@ _METRIC_ALIASES = {
 }
 _RATE_METRICS = frozenset(
     ("gross_margin", "net_margin", "roe", "debt_ratio",
-     "turnover_rate", "share", "position", "short_move"))
+     "turnover_rate", "share", "position", "short_move",
+     "return_5d", "return_20d", "range_position_20d",
+     "relative_sector", "relative_index", "relative_index_20d",
+     "sector_pct_change", "index_pct_change"))
 _PRICE_METRICS = frozenset(
     ("price", "close_price", "open_price", "high_price", "low_price",
      "target_price", "stop_loss_price", "eps", "book_value_per_share"))
@@ -232,7 +248,7 @@ def extract_numeric_mentions(text):
         cand = metric[2]
         unit = ("元" if cand in _PRICE_METRICS else
                 "%" if cand in _RATE_METRICS or cand == "pct_change"
-                else "倍" if cand in ("pe", "pb") else
+                else "倍" if cand in ("pe", "pb", "volume_ratio") else
                 "分" if cand == "score" else None)
         tokens.append([m.start(), m.end(), "bare", m.group(0),
                        abs(float(m.group(0))), unit, m.group(0),
@@ -378,9 +394,17 @@ def build_plain_summary(card):
     else:
         posture = "现在姿态是高危回避，先躲开，别想着捡便宜"
 
+    trend = card.get("trend") or (card.get("sections") or {}).get(
+        "trend") or {}
+    if trend.get("label"):
+        posture += f"（走势：{trend['label']}）"
     watch = []
     if price > 0:
         watch.append(f"现价{_fmt_price(price)}")
+    if trend.get("range_high_20d"):
+        watch.append(
+            f"近20日区间上沿{_fmt_price(trend['range_high_20d'])}、"
+            f"下沿{_fmt_price(trend.get('range_low_20d') or 0)}")
     if high > 0:
         watch.append(f"盯日内高点{_fmt_price(high)}，"
                      "放量站稳才算确认（量价推断）")
@@ -420,7 +444,7 @@ def build_plain_summary(card):
 
 def build_card(quote, financial=None, news=None, anomalies=None,
                capital=None, as_of=None, capital_state=None,
-               financial_state=None, snapshot_id=None):
+               financial_state=None, snapshot_id=None, trend=None):
     # Shared evidence layer: as-of filter + syndication dedupe +
     # clarification linking, identical rules to the picks board.
     news = evidence_mod.link_clarifications(
@@ -476,7 +500,20 @@ def build_card(quote, financial=None, news=None, anomalies=None,
                 f"{quote.get('price')} 涨跌{pct}% 成交{amount_yi:.2f}亿",
        facts=quote_facts)
 
+    # Trend context (走势对照): structured evidence + score delta.
+    # Same +4% day, different structure -> different judgment:
+    # volume breakout of the 20-day range scores up, a rebound after
+    # consecutive declines is downgraded until it reclaims the range.
+    trend_section = trend or {
+        "status": "missing", "kind": "insufficient_data",
+        "label": "走势数据不足",
+        "judgment": "未读取走势对照数据，不以单日涨幅判断趋势",
+        "missing": ["走势对照未读取"], "facts": [], "text": ""}
+    if trend:
+        ev("trend", trend.get("text") or trend.get("label") or "",
+           facts=trend.get("facts") or [])
     score = 50.0
+    score += float(trend_section.get("score_delta") or 0)
     score += max(-15, min(15, pct * 1.5))
     if amount_yi >= 10:
         score += 5
@@ -578,6 +615,14 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         risks.append("财报核查多项异常，排雷未过，先排雷再谈潜力")
     if fin_section["status"] != "已核查":
         risks.append("缺财报核查数据，排雷未完成，判断降级")
+    if trend_section.get("kind") == "rebound_after_decline":
+        risks.append("连续下跌后反弹未收复近20日区间中部，"
+                     "反弹不等于反转，防二次探底")
+    if trend_section.get("kind") == "volume_breakout":
+        risks.append("放量突破后防高开兑现与假突破，"
+                     "回踩区间上沿不破才算确认")
+    if trend_section.get("status") == "missing":
+        risks.append("缺走势对照数据，趋势判断降级")
     if any(n["label"] == "传闻未证实" for n in news_section):
         risks.append("存在传闻未证实信息，防公司澄清证伪")
     if any("澄清" in n["label"] for n in news_section):
@@ -593,7 +638,9 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         "name": quote.get("name"), "quote": quote,
         "score": score, "verdict": verdict,
         "sections": {"financial": fin_section, "news": news_section,
-                     "anomalies": anom_section, "capital": cap_section},
+                     "anomalies": anom_section, "capital": cap_section,
+                     "trend": trend_section},
+        "trend": trend_section,
         "knowledge": {"tags": tags, "related": related},
         "risks": risks, "evidence": evidence,
         "snapshot_id": snapshot_id,
@@ -623,11 +670,23 @@ def build_report(card):
     # 1 辨水情：只有单股量价时明说缺大盘/板块风格全貌。
     style = ("单股强势、成交放大" if pct >= 3 and amount_yi >= 3 else
              "单股偏弱" if pct < 0 else "单股中性")
-    dim1 = (f"{card['name']}({card['code']}) 现价{q.get('price')}，"
-            f"涨跌{pct}%，成交{amount_yi:.2f}亿，{style}。{cite('f1')}"
-            "本卡缺大盘水情与板块风格数据，不以单股强弱冒充大势判断；"
-            "政策风向须以成交额等真金白银验证，量价信号为推断，"
-            "非真实账户数据。")
+    trend = card.get("trend") or (card.get("sections") or {}).get(
+        "trend") or {}
+    trend_ids = [e["id"] for e in card["evidence"]
+                 if e["kind"] == "trend"]
+    if trend.get("text"):
+        dim1 = (f"{card['name']}({card['code']}) 现价{q.get('price')}，"
+                f"涨跌{pct}%，成交{amount_yi:.2f}亿，{style}。"
+                f"{cite('f1')}{trend['text']}{cite(*trend_ids)}"
+                f"判断：{trend.get('judgment', '')}。"
+                "政策风向须以成交额等真金白银验证，量价信号为推断，"
+                "非真实账户数据。")
+    else:
+        dim1 = (f"{card['name']}({card['code']}) 现价{q.get('price')}，"
+                f"涨跌{pct}%，成交{amount_yi:.2f}亿，{style}。{cite('f1')}"
+                "走势对照数据缺失，不以单日强弱冒充趋势判断；"
+                "政策风向须以成交额等真金白银验证，量价信号为推断，"
+                "非真实账户数据。")
 
     # 2 先排雷：财报核查是排雷主证据，缺失即明说未排雷。
     fin_items = financial_mod.normalize_checks(
