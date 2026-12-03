@@ -1,0 +1,143 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["GUANLAN_NO_COLLECT"] = "1"
+os.environ["GUANLAN_DB"] = os.path.join(
+    os.path.dirname(__file__), "test_guanlan.db")
+
+from fastapi.testclient import TestClient
+
+from app import main
+from app.services import capital as cap
+
+
+def _seat(code, net, dept="机构专用", trade_id="t1", buy=None, sell=None):
+    return {"SECURITY_CODE": code, "OPERATEDEPT_NAME": dept,
+            "OPERATEDEPT_CODE": "10634757", "TRADE_ID": trade_id,
+            "NET": net, "BUY": buy if buy is not None else max(net, 0),
+            "SELL": sell if sell is not None else max(-net, 0),
+            "CHANGE_RATE": 9.9, "CLOSE_PRICE": 10.0}
+
+
+def test_aggregate_institutions_dedupes_and_filters():
+    buy = [_seat("000988", 2e8), _seat("002241", -3e8),
+           _seat("600519", 5e8, dept="某证券营业部")]  # non-institution
+    sell = [_seat("000988", 2e8),  # duplicate row across reports
+            _seat("000988", -0.5e8, trade_id="t2"),
+            _seat("002241", -1e8, trade_id="t3")]
+    net_buy, net_sell = cap.aggregate_institutions(
+        buy, sell, {"000988": "华工科技", "002241": "歌尔股份"})
+    assert net_buy[0]["code"] == "000988"
+    assert net_buy[0]["net_yi"] == 1.5 and net_buy[0]["seats"] == 2
+    assert net_buy[0]["name"] == "华工科技"
+    assert net_sell[0]["code"] == "002241"
+    assert net_sell[0]["net_yi"] == -4.0
+    assert all(r["code"] != "600519" for r in net_buy + net_sell)
+
+
+def test_parse_block_trades_discount_first():
+    rows = [
+        {"SECURITY_CODE": "000001", "SECURITY_NAME_ABBR": "甲",
+         "PREMIUM_RATIO": -0.02, "DEAL_AMT": 1e8, "DEAL_PRICE": 9.8,
+         "CLOSE_PRICE": 10.0, "BUYER_NAME": "机构专用",
+         "SELLER_NAME": "某营业部", "CHANGE_RATE": 1.0},
+        {"SECURITY_CODE": "000002", "SECURITY_NAME_ABBR": "乙",
+         "PREMIUM_RATIO": -0.20, "DEAL_AMT": 5e7, "DEAL_PRICE": 8.0,
+         "CLOSE_PRICE": 10.0, "BUYER_NAME": "某营业部",
+         "SELLER_NAME": "机构专用", "CHANGE_RATE": -1.0},
+        {"SECURITY_CODE": "000003", "PREMIUM_RATIO": None},
+    ]
+    out = cap.parse_block_trades(rows)
+    assert [r["code"] for r in out] == ["000002", "000001"]
+    assert out[0]["discount_pct"] == 20.0
+
+
+def test_parse_northbound_raw_only():
+    out = cap.parse_northbound({"data": {
+        "s2n": ["9:30,0.00,5200000.00", "15:00,1.00,5200000.00"],
+        "n2s": ["9:00,0.00,4200000.00"],
+        "s2nDate": "12-02", "n2sDate": "12-02"}})
+    assert out["s2n"]["last_raw"].startswith("15:00")
+    assert out["s2n"]["points"] == 2
+    assert "口径待核" in out["note"]
+
+
+def _stock(**kw):
+    base = {"code": "000001", "name": "测试股", "price": 10.5, "pct": 5.0,
+            "amount": 3e8, "high": 10.55, "low": 9.9, "open": 10.0,
+            "prev_close": 10.0}
+    base.update(kw)
+    return base
+
+
+def test_volume_signals_three_kinds():
+    stocks = [
+        _stock(code="000001"),  # entry: +5% near high, 3亿
+        _stock(code="000002", pct=6.0, price=10.2, high=10.8),  # exit 长上影
+        _stock(code="000003", pct=0.5, price=10.05, open=10.0, low=9.7,
+               high=10.1),  # dip 探底回升
+        _stock(code="000004", name="ST测试"),  # excluded
+        _stock(code="000005", amount=5e7),  # too small
+    ]
+    out = cap.volume_signals(stocks)
+    assert [r["code"] for r in out["main_entry"]] == ["000001"]
+    assert [r["code"] for r in out["main_exit"]] == ["000002"]
+    assert [r["code"] for r in out["dip_buy"]] == ["000003"]
+
+
+def test_latest_trade_date_steps_back():
+    from datetime import date
+    calls = []
+
+    def fake_fetch(report, date_str):
+        calls.append(date_str)
+        return [{"x": 1}] if date_str == "2026-12-02" else []
+
+    date_str, rows = cap._latest_trade_date(
+        fetch=fake_fetch, today=date(2026, 12, 3))
+    assert date_str == "2026-12-02" and rows
+    assert calls == ["2026-12-03", "2026-12-02"]
+
+
+def test_capital_maps_full_and_connect(monkeypatch):
+    buy = [_seat("000988", 2e8), _seat("000988", 1e8, dept="深股通专用",
+                                       trade_id="c1")]
+    sell = [_seat("002241", -3e8)]
+    block_rows = [
+        {"SECURITY_CODE": "000988", "SECURITY_NAME_ABBR": "华工科技",
+         "PREMIUM_RATIO": -0.03, "DEAL_AMT": 1e8, "DEAL_PRICE": 9.7,
+         "CLOSE_PRICE": 10.0, "BUYER_NAME": "机构专用",
+         "SELLER_NAME": "某营业部", "CHANGE_RATE": 9.9},
+        {"SECURITY_CODE": "000988", "SECURITY_NAME_ABBR": "华工科技",
+         "PREMIUM_RATIO": -0.12, "DEAL_AMT": 5e7, "DEAL_PRICE": 8.8,
+         "CLOSE_PRICE": 10.0, "BUYER_NAME": "某营业部",
+         "SELLER_NAME": "机构专用", "CHANGE_RATE": 9.9},
+    ]
+    monkeypatch.setattr(cap, "_latest_trade_date",
+                        lambda: ("2026-12-02", buy))
+    monkeypatch.setattr(
+        cap, "fetch_report",
+        lambda report, date_str: sell if "SELL" in report else block_rows)
+    maps = cap.build_capital_maps(
+        [{"code": "000988", "name": "华工科技"}])
+    assert maps["institution"]["000988"]["net_yi"] == 2.0
+    assert maps["institution"]["002241"]["net_yi"] == -3.0
+    assert maps["connect"]["000988"]["net_yi"] == 1.0
+    assert maps["block"]["000988"]["discount_pct"] == 12.0  # 取最深折价
+    assert maps["errors"] == {}
+
+
+def test_capital_api(monkeypatch):
+    fake = {"trade_date": "2026-12-02", "institution_net_buy": [],
+            "institution_net_sell": [], "block_trade_discounts": [],
+            "northbound": {"note": "口径待核"},
+            "volume_signals": {"main_entry": [], "dip_buy": [],
+                               "main_exit": []},
+            "disclaimer": cap.DISCLAIMER}
+    monkeypatch.setattr(cap, "get_signals",
+                        lambda stocks=None, force=False: fake)
+    with TestClient(main.app) as client:
+        r = client.get("/api/v1/capital/signals")
+    assert r.status_code == 200
+    assert r.json()["trade_date"] == "2026-12-02"

@@ -1,0 +1,157 @@
+"""运营层接口（turn32 合并适配）：系统自检 + 自选推送摘要。
+
+- selftest：数据库 / 行情新鲜度 / 采集器 / 数据源状态汇总，
+  供每小时自检调用；非采集时段行情不新鲜不算故障（明说原因）。
+- digest：只含自选的异动 + 新闻催化摘要（自选为空则全空，
+  绝不回退成全市场）；传闻未证实不作催化；附窗口内触发的
+  自选价格预警。只提醒不下单。
+"""
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from .. import database
+from . import alerts as alert_svc
+from . import knowledge as kb
+
+TZ = ZoneInfo("Asia/Shanghai")
+FRESH_SECS = 180
+
+
+def _now_iso(ts=None):
+    return datetime.fromtimestamp(ts or time.time(), TZ).isoformat()
+
+
+def _parse_iso(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    return dt.timestamp()
+
+
+def selftest(state, now_ts=None):
+    now_ts = now_ts or time.time()
+    checks = []
+
+    try:
+        counts = database.table_counts()
+        missing = [k for k, v in counts.items() if v < 0]
+        checks.append({
+            "name": "database", "ok": not missing,
+            "detail": ("缺表：" + "、".join(missing) if missing else
+                       f"行情事件 {counts['anomaly_events']} 条 · "
+                       f"新闻 {counts['news_events']} 条 · "
+                       f"自选 {counts['watchlist']} 只 · "
+                       f"价格预警 {counts['price_alerts']} 条"),
+            "counts": counts})
+    except Exception as e:
+        checks.append({"name": "database", "ok": False,
+                       "detail": f"{type(e).__name__}: {e}", "counts": {}})
+
+    updated_ts = _parse_iso(state.updated_at)
+    if updated_ts is None:
+        checks.append({
+            "name": "quotes_freshness", "ok": not state.collecting,
+            "detail": "无行情快照" + ("" if state.collecting
+                                      else "（非采集时段，正常）"),
+            "age_secs": None, "stock_count": len(state.stocks)})
+    else:
+        age = max(0, int(now_ts - updated_ts))
+        fresh = age <= FRESH_SECS
+        checks.append({
+            "name": "quotes_freshness",
+            "ok": fresh or not state.collecting,
+            "detail": f"最新行情 {age} 秒前 · {state.updated_at}"
+                      + ("" if fresh or state.collecting
+                         else "（非采集时段，正常）"),
+            "age_secs": age, "stock_count": len(state.stocks)})
+
+    role = state.collector_role
+    checks.append({
+        "name": "collector", "ok": role in ("collector", "readonly"),
+        "detail": {"collector": "本 worker 采集" +
+                   ("中" if state.collecting else "（非交易时段待机）"),
+                   "readonly": "只读 worker（另一 worker 采集）",
+                   "disabled": "采集已禁用"}.get(role, role),
+        "role": role, "collecting": bool(state.collecting)})
+
+    try:
+        rows = database.health_rows()
+        unhealthy = [r for r in rows if not r["ok"]]
+        checks.append({
+            "name": "sources", "ok": not unhealthy,
+            "detail": ("全部正常" if not unhealthy else
+                       f"{len(unhealthy)} 个数据源异常："
+                       + "、".join(r["source"] for r in unhealthy)),
+            "items": rows})
+    except Exception as e:
+        checks.append({"name": "sources", "ok": False,
+                       "detail": f"{type(e).__name__}: {e}", "items": []})
+
+    try:
+        total = len(kb.load_kb()["entries"])
+        checks.append({"name": "knowledge", "ok": total > 0,
+                       "detail": f"知识库 {total} 条", "entries": total})
+    except Exception as e:
+        checks.append({"name": "knowledge", "ok": False,
+                       "detail": f"{type(e).__name__}: {e}", "entries": 0})
+
+    return {"ok": all(c["ok"] for c in checks),
+            "checked_at": _now_iso(now_ts), "checks": checks}
+
+
+def push_digest(state, minutes=30, limit=10, now_ts=None):
+    """自选异动 + 新闻催化摘要；只含自选，自选为空则全空。"""
+    now_ts = int(now_ts or time.time())
+    since = now_ts - minutes * 60
+    watch = database.list_watchlist()
+    watch_codes = {w["code"] for w in watch}
+
+    anomalies, news, triggered = [], [], []
+    if watch_codes:
+        anomalies = [a for a in database.recent_events_since(
+            "anomaly_events", since, limit=500)
+            if a.get("code") in watch_codes][:limit]
+        for item in database.recent_events_since(
+                "news_events", since, limit=500):
+            related = [s for s in item.get("stocks") or []
+                       if str(s.get("symbol", ""))[-6:] in watch_codes]
+            if not related:
+                continue
+            # 传闻未证实不作催化（既定规则）；低分不进摘要。
+            if item.get("credibility") == "rumor_unverified":
+                continue
+            if (item.get("score") or 0) < 4:
+                continue
+            news.append({
+                "source": item.get("source"),
+                "credibility": item.get("credibility"),
+                "score": item.get("score"), "time": item.get("time"),
+                "text": item.get("text"),
+                "stocks": related})
+            if len(news) >= limit:
+                break
+        with state.lock:
+            stocks = dict(state.stocks)
+        alert_svc.evaluate(stocks, now_ts=now_ts)
+        triggered = alert_svc.triggered_since(
+            since, stocks=stocks, codes=watch_codes)
+
+    if not watch:
+        summary = "自选为空，无推送内容（摘要只含自选）"
+    else:
+        summary = (f"近 {minutes} 分钟：自选异动 {len(anomalies)} 条，"
+                   f"新闻催化 {len(news)} 条（自选 {len(watch)} 只）")
+        if triggered:
+            summary += f"；价格预警触发 {len(triggered)} 条（只提醒不下单）"
+    return {"generated_at": _now_iso(now_ts), "window_minutes": minutes,
+            "watchlist_count": len(watch),
+            "watchlist": [{"symbol": w["symbol"], "code": w["code"],
+                           "name": w["name"]} for w in watch],
+            "anomalies": anomalies, "news": news, "alerts": triggered,
+            "summary": summary}

@@ -1,2 +1,246 @@
-# guanlan-a-share-workbench
-股票分析
+# 观澜 · A股实时投研工作台（本地版 M1–M3 + 工程化）
+
+个人单机使用的 A 股实时监控与投研工作台。默认只报上升异动与利好新闻催化
+（下跌异动为可选开关，默认关），不自动下单、不提供买卖指令。
+数据为免费非官方接口，仅供个人研究参考。
+
+## 功能
+
+- **AI自动分析**：短线/长线双榜，行情+新闻催化+机构动向+量价信号四维融合评分
+- **机构与主力信号**：龙虎榜机构/股通席位净买净卖、大宗折价、北向原始序列（口径待核）、量价进场/低吸/撤离推断
+- **个股财报核查**：三大报表11项规则核查（扣非、现金流含金量、资本开支、ROE、应收存货等）
+- **知识库**：110条（书籍/大鳄/行为金融/人性心理/财报估值/宏观政策/制度事件/行业框架/回测陷阱等13类；含人设四大铁律+五步解剖+语感风控6条 ashare-09~14）
+- **事件分析 / 研究笔记 / 策略实验室**：新闻异动自动标签关联知识、本地笔记、四策略日K回测
+- **全市场搜索**：按名称/代码模糊搜索（含非交易时段）
+- **SSE实时推送**：`/api/v1/stream` 推送行情摘要/异动/新闻，前端自动重连、轮询兜底
+- **ECharts图表**：涨跌家数分钟线、板块涨幅条形图、个股日K蜡烛图、回测净值曲线
+- **在线备份/恢复**：数据源状态页下载 SQLite 在线备份、上传恢复（完整性+表结构校验）
+- **下跌异动开关**：页眉开关（默认关，持久化），开启后报急跌/放量下跌/新跌停/炸板/板块急跌
+- **自选股**：个股页加入自选，驾驶舱展示，持久化保存
+- **状态持久化**：设置/快照摘要/异动冷却/自选落 SQLite，重启可恢复
+- **价格预警**（turn32合并）：个股页按大白话支撑/压力位（日内低/高点）
+  一键或自定义价位创建突破/跌破预警，落 SQLite（迁移
+  `0003_price_alerts`），采集每轮与查询时评估、触发一次并 SSE 推送；
+  只提醒、不自动下单（`/api/v1/alerts`）
+- **系统自检/自选推送摘要**（turn32合并）：`GET /api/v1/system/selftest`
+  汇总数据库/行情新鲜度/采集器/数据源/知识库；`GET /api/v1/push/digest`
+  只含自选的异动+新闻催化（传闻未证实不作催化）+窗口内触发预警，
+  自选为空则全空
+- **异动历史/统计**（turn21合并）：落库异动按日/类型/代码回放、日期清单、
+  按类型与个股/板块高频统计（`/api/v1/anomalies/history|days|stats`）
+- **选股榜单历史/每日播报**（turn21合并）：短/长榜按日存快照、两期对比
+  （新进/跌出/名次变化）、每日播报文本（`/api/v1/analysis/picks/*`）
+- **分析卡/规则研报**（turn21合并）：个股六维聚合卡与带证据引用（f1..fn）
+  的确定性规则报告，无外部 LLM 密钥、不外发数据；传闻标注未证实、
+  澄清否认不作利好（`/api/v1/stocks/{symbol}/analysis-card|research-report`）。
+  五维之后、风控提醒之前有「大白话总结」（`plain_summary` 字段，分析卡
+  与研报同文）：说人话讲清现在姿态、盯什么价位/信号、什么情况离场、
+  仓位轻重；价位只用真实日内高低点，缺数据明说降级、不编价位
+- **研究笔记关联个股**：笔记可带 symbol 并 PATCH 修改、按 symbol 过滤
+
+- **市场驾驶舱**：八大指数、涨跌家数、成交额、中位涨跌、行业板块热力图、
+  上升异动榜、利好新闻流
+- **板块页**：49 个行业板块 + 172 个概念板块（涨跌幅、成交额、龙头），
+  点击板块（或驾驶舱热力块）下钻成分股：新浪板块 node 接口
+  （2026-12-03 实测 new_blhy 19 只与板块表计数/龙头一致、gn_hwqc 97 只；
+  同期东财 push2 返回 502、push2delay 断连，故未采用），60 秒缓存，
+  数据源失败时明确标注陈旧缓存或报错，不编造（
+  `GET /api/v1/boards/{code}/constituents`）
+- **个股查询**：按代码/名称查当前快照（价格、涨跌幅、高低开收、成交额）
+- **数据源状态页**：各数据源健康、最后成功时间、延迟与错误
+
+## 数据与规则（已实测架构）
+
+- 全市场行情：股票代码表缓存（新浪分页接口获取）+ `hq.sinajs.cn`
+  批量报价（每批 800 只、16 批并发，板块/指数与报价重叠抓取；
+  2026-12-03 实测整轮约 2.5 秒，网络抖动时更慢），分页抓取只作回退；
+  请求带浏览器 UA 与 Referer，GBK 解码
+- 板块：新浪行业表（49）+ 概念表（172）
+- 新闻（7 个公开渠道并行抓取，单源失败不影响其他源）：新浪 7×24、
+  华尔街见闻 A 股频道、同花顺快讯（媒体）、上市公司公告（官方）、
+  深交所互动易公司回复（只对回复打分，套话回复降权）、传闻/网传文章
+  （标注「传闻·未证实」）、微博热搜（社交舆情）。每条带可信度标签
+  official/company/media/rumor_unverified/social，按利好催化关键词
+  打分过滤，利空词（减持、业绩下滑、处罚等）否决
+- 异动只报上升：新涨停；3 分钟涨 ≥3% 且成交增量 ≥1 亿；
+  涨 ≥1.5% 且增量 ≥3 亿；上升趋势（主板当日 ≥5% / 创业板科创板 ≥10%
+  且贴近日高放量上攻）；板块急涨（行业 ≥0.8pp / 概念 ≥1.2pp）与
+  日内强势（行业 ≥3.5% / 概念 ≥5%）。同股同类 15 分钟冷却
+- 交易时段门控：周一至周五 09:30–11:30、13:00–15:00（Asia/Shanghai），
+  午休停抓；行情每 15 秒、新闻每 30 秒；数据源失败指数退避
+- 存储：SQLite（WAL），schema 由 Alembic 迁移管理（启动自动 `upgrade head`）；
+  存 1 分钟聚合、异动/新闻事件、数据源健康、代码表缓存、笔记、设置、
+  快照摘要、异动冷却与自选；15 秒全市场全量快照只放内存，避免数据库爆炸
+
+## 环境要求
+
+- Windows 10/11
+- Python 3.11+（安装时勾选 Add to PATH）
+- Node.js 20+（含 npm）
+
+## 启动
+
+在项目根目录打开 PowerShell：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
+```
+
+脚本会先自检 Python 3.11+/Node 20+/8000 端口占用，再建虚拟环境、
+装依赖、构建前端并启动后端；任一步失败会明确报错并停止。
+然后浏览器打开 <http://127.0.0.1:8000>。
+
+非交易时段页面会显示“未采集”，这是门控的正常行为。
+如需在非交易时段调试采集，启动前设置环境变量：
+
+```powershell
+$env:GUANLAN_FORCE_COLLECT = "1"
+```
+
+## 检查（测试 + 构建）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+```
+
+## 手动启动（不用脚本）
+
+```powershell
+cd backend
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+cd ..\frontend
+npm install
+npm run build
+cd ..\backend
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+开发模式（前端热更新）：后端照常启动，另开终端 `cd frontend; npm run dev`，
+打开 <http://127.0.0.1:5173>（已配置 /api 代理）。
+
+## 目录结构
+
+```text
+a-share-workbench/
+├── backend/
+│   ├── app/
+│   │   ├── main.py          # FastAPI 入口与路由
+│   │   ├── collector.py     # 15秒行情 / 30秒新闻采集、交易时段门控、退避
+│   │   ├── database.py      # SQLite WAL：分钟聚合/异动/新闻/健康/代码表
+│   │   ├── sources/
+│   │   │   ├── sina.py      # 新浪行情：批量报价、分页回退、板块表、指数
+│   │   │   └── news.py      # 7源新闻（媒体/公告/互动易/传闻/热搜）、可信度、利好打分
+│   │   └── services/
+│   │       ├── anomaly.py   # 上升异动规则与冷却
+│   │       └── market.py    # 内存行情状态与市场汇总
+│   └── tests/               # 解析器、异动规则、新闻打分、API 测试
+├── frontend/                # React + TypeScript + Vite
+├── scripts/
+│   ├── dev.ps1              # 一键安装并启动
+│   └── check.ps1            # 测试 + 构建检查
+└── README.md
+```
+
+## API
+
+- `GET /api/v1/market/overview` 市场总览（指数、涨跌家数、成交额）
+- `GET /api/v1/quotes?sort=pct&q=600519` 个股列表/搜索
+- `GET /api/v1/stocks/{symbol}` 个股详情（如 sh600519）
+- `GET /api/v1/boards?kind=industry|concept` 板块列表
+- `GET /api/v1/boards/{code}/constituents` 板块成分股下钻（code 如
+  new_blhy/gn_hwqc；含 source/fetched_at/stale/error 标注）
+- `GET /api/v1/anomalies` 上升异动
+- `GET /api/v1/events` 利好新闻
+- `GET /api/v1/system/sources` 数据源健康
+- `GET /api/v1/capital/signals` 机构与主力信号（龙虎榜机构净买/净卖、大宗折价、北向原始序列、量价进场/低吸/撤离推断）
+- `GET /api/v1/analysis/picks` AI自动分析四维融合双榜
+- `GET /api/v1/stock/{code}/financial-check` 单股财报核查
+- `GET /api/v1/knowledge` / `GET /api/v1/knowledge/{id}` 知识库
+- `GET /api/v1/events/analysis` 事件标签与关联知识
+- `GET/POST/DELETE /api/v1/notes` 研究笔记
+- `GET /api/v1/backtest?symbol=600519&strategy=ma_breakout` 策略回测
+- `GET /api/v1/stream` SSE 实时推送（market/anomaly/news 事件，心跳保活）
+- `GET/PUT /api/v1/settings` 设置（下跌异动开关，默认关）
+- `GET/POST/DELETE /api/v1/watchlist` 自选股
+- `GET/POST/DELETE /api/v1/alerts` 价格预警（`POST /api/v1/alerts/evaluate`
+  手动评估；只提醒不下单）
+- `GET /api/v1/system/selftest` 系统自检（数据库/行情新鲜度/采集器/数据源）
+- `GET /api/v1/push/digest?minutes=30&limit=10` 自选推送摘要（只含自选）
+- `GET /api/v1/system/backup` 下载在线备份；`POST /api/v1/system/restore` 上传恢复（校验后执行）
+- `GET /api/v1/market/history` 涨跌家数分钟聚合；`GET /api/v1/stock/{code}/kline` 日K
+
+## 数据库迁移（Alembic）
+
+启动时自动执行 `alembic upgrade head`（含旧版无迁移记录的库，初始迁移
+用 `IF NOT EXISTS` 建表，不丢数据）。加列/改表流程：
+
+```powershell
+cd backend
+.venv\Scripts\alembic revision -m "add xxx column"
+# 编辑 migrations\versions\<新文件>.py 的 upgrade()/downgrade()
+.venv\Scripts\alembic upgrade head
+```
+
+## 部署边界（多 worker：单采集者 + 只读 worker）
+
+默认单 worker 即可。手动加 `--workers N` 时，文件锁
+（默认 DB 同目录 `guanlan.db.collector.lock`，可用
+`GUANLAN_COLLECTOR_LOCK` 指定）保证**只有一个 worker 采集**，其余为
+只读 worker：每 5 秒从 SQLite 重载市场摘要/异动/新闻，SSE 只发
+hello/心跳/周期市场摘要，前端轮询兜底；`/api/v1/health` 的
+`collector_role` 显示 collector/readonly/disabled；DB 初始化/迁移
+同样用文件锁串行化，避免多 worker 在新库上竞态。限制（不假装全支持）：
+全市场报价与板块快照只在采集 worker 内存中，只读 worker 的板块列表/
+报价列表为空（成分股下钻、个股搜索、财报等按需接口不受影响）；
+采集 worker 退出后锁自动释放，但已运行的只读 worker 不会自动接管
+采集，需重启。个人单机仍推荐单 worker。
+
+## LLM 研报（可选，默认关）
+
+个股研报默认是本地规则引擎，不外发任何数据。可选接入
+OpenAI 兼容接口（环境变量，**不要把真实 key 写进代码/README**）：
+
+```powershell
+$env:GUANLAN_LLM_ENABLED = "1"          # 默认 0（关）
+$env:GUANLAN_LLM_API_KEY = "<你的key>"  # 只放环境变量
+$env:GUANLAN_LLM_MODEL = "<模型名>"
+$env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必须 https，http 只允许 localhost 本地模型
+# $env:GUANLAN_LLM_TIMEOUT = "30"       # 可选，秒
+```
+
+启用且 key/model 齐全时，**外发范围仅限**该次研报的单股分析卡摘要：
+代码/名称、行情、财报核查状态、关联新闻文本及可信度标签、异动、
+风险与编号证据。笔记、自选、设置、备份、本地路径永不外发。
+未启用/缺 key/缺 model/调用失败时自动回退规则研报并在报告中注明；
+传闻标注未证实、澄清不作利好的规则在提示词中同样强制，提示词同样
+要求五维之后、风控提醒之前加「大白话总结」段（价位只用证据卡真实
+数据）。响应 `plain_summary` 始终是规则版大白话总结；LLM 正文已含
+其大白话段时前端不重复展示规则版，正文缺失时才回退展示。
+
+## 前端结构与测试
+
+`frontend/src/`：`App.tsx` 页面组装，`lib/`（format/labels/watchlist
+纯函数）、`hooks/usePoll.ts`、`components/`（板块表/成分股下钻/自选表）。
+前端测试 vitest（格式化/标签/自选/组件与页面冒烟）：
+`cd frontend; npm test`。后端契约测试（固定样本、不访问网络）在
+`backend/tests/test_contracts.py`。`scripts/check.ps1` 一并跑三者。
+
+## 已知限制
+
+- 免费非官方接口，可能限流或改版；已做失败退避与分页回退，但不保证长期可用
+- 新浪概念分类（172 个）可能滞后于最新热点概念
+- 15 秒轮询不是逐笔 tick，极短脉冲可能漏抓
+- 新闻靠关键词打分，个别利好可能漏报/误报；传闻类为未证实消息，
+  界面已标注，勿当事实；公告接口只有日期，显示时间为首次发现时间
+- 仅监听本机 127.0.0.1，无账号系统
+
+## M2 / M3（知识库 / 事件分析 / 笔记 / 策略实验室）
+
+- 知识库：`knowledge/guanlan-knowledge-base.json`（110 条、13 类，原创提炼），前端「知识库」页分类浏览+搜索；可用环境变量 `GUANLAN_KB` 指向自定义 JSON。
+- 事件分析：新闻/异动按关键词自动打标签并关联知识条目（`GET /api/v1/events/analysis`）。
+- 研究笔记：本地 SQLite 保存（`GET/POST/DELETE /api/v1/notes`）。
+- 策略实验室：日K回测（腾讯前复权日K，失败回退新浪日K），策略含均线突破、CANSLIM-lite强势、涨停次日、放量突破；信号收盘确认、次日开盘执行，单边成本 0.15%，输出胜率/总收益/最大回撤/夏普/净值曲线。**回测不代表未来收益，未完全模拟涨跌停无法成交；本工具不自动下单。**
+- AI自动分析：前端「AI自动分析」页，`GET /api/v1/analysis/picks`（60 秒缓存，`?force=true` 强制刷新）。总分=行情分+新闻催化分+机构动向分+量价信号分，每只返回 `breakdown` 四部分拆解与关键证据，权重写死在后端 `WEIGHTS` 并随接口返回、页面明示。行情分：短线=动量（涨 3–9.5% 计分、涨停梯队加分）+成交额分档+换手 3–15% 健康加分+贴近日高加分，换手 >25% 分歧与 20cm 追高扣分，ST 剔除；长线=市值规模+流动性+PE（<15 低估加分、>60/负 PE 剔除）+PB（<2 加分、>8 剔除）+温和上涨+换手适中，ST 与 300 亿以下剔除。新闻催化分：近 24h 关联该股的 7 源新闻/公告/互动易，催化分×0.5×可信度（公告 1.0/互动易 0.9/媒体 0.7/舆情 0.3/传闻 0.25），单条封顶 6、总封顶 12，同股多条边际递减 ×0.6^n，传闻未证实合计封顶 2 并标注，澄清否认每条 -6（下限 -8）。机构动向分：龙虎榜机构席位净额（亿）×3 封顶 ±10 + 股通席位净额×2 封顶 ±4 − 大宗折价罚分（≥10%:-4/≥5%:-3/≥2%:-1.5/>0:-0.5），合计封顶 ±12（盘后披露）。量价信号分：主力进场 +5/低吸 +3/主力撤离 -7（快照推断，非真实账户数据）。任一数据源失败只缺该部分（计 0 并标注缺失），不拖垮整榜。每只输出理由、关联知识条目与风险提示，附板块强度。**非投资建议，不自动下单；长线榜仅单日估值粗筛，未核查财报趋势。**
+
+- 机构与主力信号：前端「机构与主力信号」页，`GET /api/v1/capital/signals`（300 秒缓存，`?force=true` 强制刷新）。龙虎榜机构席位（东方财富 datacenter，盘后数据，默认最近交易日、无数据往前推）按股聚合机构净买/净卖与席位数；大宗交易折价榜；北向资金只展示原始序列末值并标注口径待核，不换算净流入；量价三信号（主力进场=涨2-7%放量贴近日高、低吸=强势回踩企稳/探底回升、主力撤离=放量冲高回落/长上影放量滞涨）为全市场快照推断，非真实账户数据。**非投资建议，不自动下单。**

@@ -1,0 +1,45 @@
+:root {
+  --bg: #0b1020; --card: #121a2b; --text: #f5f7fa; --muted: #9ba8bd;
+  --up: #f0525d; --down: #16b98b; --accent: #4f8ff7; --border: #22304d;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+  border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+header h1 { font-size: 18px; margin: 0; }
+nav button { background: transparent; color: var(--muted); border: 1px solid
+  var(--border); border-radius: 6px; padding: 6px 14px; margin-right: 8px;
+  cursor: pointer; }
+nav button.active { color: var(--text); border-color: var(--accent); }
+main { padding: 16px 20px; display: grid; gap: 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px; }
+.card { background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px; }
+.card h3 { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+.big { font-size: 24px; font-weight: 600; }
+.up { color: var(--up); } .down { color: var(--down); }
+.muted { color: var(--muted); font-size: 12px; }
+.heat { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 8px; }
+.heat div { border-radius: 8px; padding: 10px; cursor: default; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+td, th { padding: 6px 8px; border-bottom: 1px solid var(--border);
+  text-align: left; }
+.news-item { padding: 8px 0; border-bottom: 1px solid var(--border);
+  font-size: 13px; }
+.tag { display: inline-block; border: 1px solid var(--accent); color: var(--accent);
+  border-radius: 4px; padding: 0 6px; margin-right: 6px; font-size: 11px; }
+.cred { display: inline-block; border-radius: 4px; padding: 0 6px;
+  margin-left: 8px; font-size: 11px; border: 1px solid var(--border);
+  color: var(--muted); }
+.cred-official { border-color: #d4a017; color: #f2c94c; }
+.cred-company { border-color: #2ea88a; color: #3fd0ab; }
+.cred-rumor_unverified { border-color: var(--up); color: var(--up);
+  font-weight: 600; }
+.cred-social { border-color: #9b7ff2; color: #b79bff; }
+input { background: var(--card); color: var(--text); border: 1px solid
+  var(--border); border-radius: 6px; padding: 8px 12px; width: 280px; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
