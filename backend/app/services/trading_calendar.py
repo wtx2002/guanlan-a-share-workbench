@@ -9,8 +9,12 @@ package is installed. Fallback: a builtin weekday-holiday table
 generated from exchange_calendars 4.13.4 XSHG sessions
 (2024-01-01..2026-12-31, the calendar's bounds), so the workbench
 keeps correct holiday behaviour even without the (heavy: pandas)
-dependency. Dates outside the builtin table fall back to Mon-Fri
-and say so via calendar_info(); holidays are never fabricated.
+dependency. Coverage ends 2026-12-31: scheduling (is_trading_day)
+falls back to Mon-Fri outside coverage so collection does not die,
+but return/performance target dates (next_trading_day /
+trading_days_after) never extrapolate past coverage -- they stop
+and callers report calendar_uncovered （日历未覆盖） instead of
+guessing holidays.
 
 Exchange notes: exchange_calendars has no XSHE (Shenzhen) calendar
 and its XBSE (Beijing) calendar marks e.g. 2026-10-01 as a session,
@@ -102,21 +106,51 @@ def is_trading_day(value, extra_holidays=None):
     return d.weekday() < 5
 
 
-def next_trading_day(value, extra_holidays=None):
-    """First trading day strictly after `value` (ISO date string)."""
+def coverage_bounds():
+    """(from_iso, to_iso) dates the calendar actually covers."""
+    cal = _exchange_calendar()
+    if cal is not None:
+        try:
+            return (str(cal.first_session)[:10],
+                    str(cal.last_session)[:10])
+        except Exception:
+            pass
+    return BUILTIN_FROM, BUILTIN_TO
+
+
+def is_covered(value):
+    """True when `value` lies inside calendar coverage."""
     d = _as_date(value)
     if d is None:
+        return False
+    lo, hi = coverage_bounds()
+    return lo <= d.isoformat() <= hi
+
+
+def next_trading_day(value, extra_holidays=None):
+    """First trading day strictly after `value` (ISO date string).
+
+    Strict about coverage: returns None when the next session would
+    fall outside calendar coverage （日历未覆盖） rather than
+    extrapolating Mon-Fri past the calendar end."""
+    d = _as_date(value)
+    if d is None or not is_covered(d):
         return None
     cur = d
     for _ in range(370):
         cur += timedelta(days=1)
+        if not is_covered(cur):
+            return None
         if is_trading_day(cur, extra_holidays):
             return cur.isoformat()
     return None
 
 
 def trading_days_after(value, count, extra_holidays=None):
-    """Next `count` trading-day ISO dates after `value`."""
+    """Next `count` trading-day ISO dates after `value`.
+
+    Shorter than `count` when coverage ends first; callers must
+    treat the missing tail as calendar_uncovered, never shift."""
     out, cur = [], _as_date(value)
     if cur is None:
         return out
@@ -137,9 +171,15 @@ def calendar_info():
                   else "builtin XSHG holiday table"),
         "generated_from": GENERATED_FROM,
         "builtin_coverage": f"{BUILTIN_FROM}..{BUILTIN_TO}",
+        "coverage": "..".join(coverage_bounds()),
+        "coverage_end": coverage_bounds()[1],
+        "uncovered_label": "日历未覆盖",
         "note": ("SSE/SZSE/BSE share public-holiday closures; "
                  "exchange_calendars has no XSHE calendar and its "
                  "XBSE calendar disagrees with the unified schedule "
                  "(marks 2026-10-01 a session), so XSHG governs all. "
-                 "Dates outside calendar coverage use Mon-Fri only."),
+                 "Dates outside calendar coverage: scheduling "
+                 "falls back to Mon-Fri, but performance target "
+                 "dates stop at coverage end and report "
+                 "calendar_uncovered （日历未覆盖）."),
     }

@@ -312,10 +312,17 @@ $env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必
   首个交易日为 2026-10-08（国庆休市），不再误算 10-01。
   依赖 `exchange-calendars>=4.13,<5`（含 pandas，较重）；包未装
   时回退内置节假日表（由 exchange_calendars 4.13.4 XSHG 生成，
-  覆盖 2024-2026，即该日历边界；超界日期只按周一至周五并明示）。
+  覆盖 2024-2026，即该日历边界；超界后收益目标日显示
+  「日历未覆盖」并暂停该期限收益计算（insufficient_data /
+  calendar_uncovered），不再按周一至周五推算；盘中调度保留
+  工作日兜底以免采集停摆）。
   深交所无 XSHE 日历、北交所 XBSE 日历与统一休市安排不一致
   （把 2026-10-01 标为交易日），沪深北休市安排一致，故 XSHG
   统一 governing 三市。
+- 榜单同日多版：同一天多次保存榜单各自成版（version 序号+
+  version_id，不覆盖前版），`GET /api/v1/analysis/picks/history`
+  带 `version` 取指定版并返回全部版本列表，compare 带
+  `version_from/version_to` 可做盘中排名前后对照。
 - 行情来源记录：走势对照每段行情输出 `source_records`
   （segment/source/granularity/status/fallback_reason），
   个股卡页面可见每段来自哪家、什么粒度、为何切备用源

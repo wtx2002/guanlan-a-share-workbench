@@ -394,29 +394,34 @@ def save_picks_snapshot(date, board, items, score_version="unknown",
                         snapshot_id="unknown", research_as_of="unknown",
                         config_version="unknown",
                         evidence_hash="unknown"):
-    """Store one board for a date, stamped with the scoring version /
-    market snapshot / research as-of that produced it ('unknown' when
-    the payload did not carry them; never guessed)."""
+    """Append one board version for a date (never overwrite).
+
+    Same-day intraday saves each get their own version (per
+    date+board sequence starting at 1, plus the row id as
+    version_id) so before/after ranking comparison keeps the first
+    version. Stamped with scoring version / market snapshot /
+    research as-of ('unknown' when absent; never guessed).
+    Returns {"version", "version_id", "created_at"}."""
+    created = int(time.time())
     with _lock:
-        _db().execute(
+        row = _db().execute(
+            "SELECT COALESCE(MAX(version),0) FROM picks_snapshots"
+            " WHERE date=? AND board=?", (date, board)).fetchone()
+        version = int(row[0] or 0) + 1
+        cur = _db().execute(
             "INSERT INTO picks_snapshots(date,board,payload,created_at,"
             "score_version,snapshot_id,research_as_of,config_version,"
-            "evidence_hash)"
-            " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(date,board) "
-            "DO UPDATE SET"
-            " payload=excluded.payload, created_at=excluded.created_at,"
-            " score_version=excluded.score_version,"
-            " snapshot_id=excluded.snapshot_id,"
-            " research_as_of=excluded.research_as_of,"
-            " config_version=excluded.config_version,"
-            " evidence_hash=excluded.evidence_hash",
+            "evidence_hash,version)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
             (date, board, json.dumps(items, ensure_ascii=False),
-             int(time.time()), str(score_version or "unknown"),
+             created, str(score_version or "unknown"),
              str(snapshot_id or "unknown"),
              str(research_as_of or "unknown"),
              str(config_version or "unknown"),
-             str(evidence_hash or "unknown")))
+             str(evidence_hash or "unknown"), version))
         _db().commit()
+        return {"version": version, "version_id": cur.lastrowid,
+                "created_at": created}
 
 
 def picks_dates(limit=60):
@@ -427,15 +432,8 @@ def picks_dates(limit=60):
     return [r[0] for r in rows]
 
 
-def get_picks_snapshot(date, board):
-    with _lock:
-        row = _db().execute(
-            "SELECT payload FROM picks_snapshots WHERE date=? AND board=?",
-            (date, board)).fetchone()
-    return json.loads(row[0]) if row else None
-
-
 def _picks_snapshot_row(r):
+    # _PICKS_COLS order; tolerate legacy rows without version/id.
     return {"date": r[0], "board": r[1],
             "items": json.loads(r[2] or "[]"), "created_at": r[3],
             "score_version": r[4] or "unknown",
@@ -444,27 +442,57 @@ def _picks_snapshot_row(r):
             "config_version": (r[7] if len(r) > 7 else None)
             or "unknown",
             "evidence_hash": (r[8] if len(r) > 8 else None)
-            or "unknown"}
+            or "unknown",
+            "version": (r[9] if len(r) > 9 else None) or 1,
+            "version_id": r[10] if len(r) > 10 else None}
 
 
 _PICKS_COLS = ("date,board,payload,created_at,score_version,"
                "snapshot_id,research_as_of,config_version,"
-               "evidence_hash")
+               "evidence_hash,version,id")
 
 
-def get_picks_snapshot_meta(date, board):
-    """Snapshot items + scoring metadata, or None if absent."""
+def get_picks_snapshot_meta(date, board, version=None):
+    """Snapshot items + metadata; latest version unless `version`
+    (per date+board sequence) is given. None if absent."""
+    sql = (f"SELECT {_PICKS_COLS} FROM picks_snapshots"
+           " WHERE date=? AND board=?")
+    args = [date, board]
+    if version is not None:
+        sql += " AND version=?"
+        args.append(int(version))
+    sql += " ORDER BY version DESC, id DESC LIMIT 1"
     with _lock:
-        row = _db().execute(
-            f"SELECT {_PICKS_COLS} FROM picks_snapshots"
-            " WHERE date=? AND board=?", (date, board)).fetchone()
+        row = _db().execute(sql, args).fetchone()
     return _picks_snapshot_row(row) if row else None
 
 
+def get_picks_snapshot(date, board, version=None):
+    meta = get_picks_snapshot_meta(date, board, version=version)
+    return meta["items"] if meta else None
+
+
+def list_picks_versions(date, board):
+    """All saved versions of one date+board, oldest first (metadata
+    only, no items) for intraday before/after comparison."""
+    with _lock:
+        rows = _db().execute(
+            f"SELECT {_PICKS_COLS} FROM picks_snapshots"
+            " WHERE date=? AND board=?"
+            " ORDER BY version ASC, id ASC", (date, board)).fetchall()
+    out = []
+    for r in rows:
+        row = _picks_snapshot_row(r)
+        row["count"] = len(row.pop("items"))
+        out.append(row)
+    return out
+
+
 def list_picks_snapshots(board, date_from="", date_to=""):
-    """All snapshots for a board in [date_from, date_to], date-ascending
-    (empty bound = open). Used to derive post-entry prices from later
-    stored boards."""
+    """All snapshot versions for a board in [date_from, date_to],
+    ordered date/version ascending (empty bound = open). Multiple
+    same-day versions all appear; consumers keying by date see the
+    latest version last."""
     sql = (f"SELECT {_PICKS_COLS} FROM picks_snapshots WHERE board=?")
     args = [board]
     if date_from:
@@ -473,7 +501,7 @@ def list_picks_snapshots(board, date_from="", date_to=""):
     if date_to:
         sql += " AND date<=?"
         args.append(date_to)
-    sql += " ORDER BY date ASC"
+    sql += " ORDER BY date ASC, version ASC, id ASC"
     with _lock:
         rows = _db().execute(sql, args).fetchall()
     return [_picks_snapshot_row(r) for r in rows]

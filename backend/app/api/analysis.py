@@ -152,25 +152,34 @@ def picks_dates():
 
 
 @router.get("/api/v1/analysis/picks/history")
-def picks_history_items(date: str = "", board: str = "short"):
+def picks_history_items(date: str = "", board: str = "short",
+                        version: int = None):
     if board not in picks_history.BOARDS:
         raise HTTPException(400, "unknown board")
     date = date or (database.picks_dates(limit=1) or [""])[0]
-    items = database.get_picks_snapshot(date, board) if date else None
-    if items is None:
+    meta = (database.get_picks_snapshot_meta(date, board,
+                                             version=version)
+            if date else None)
+    if meta is None:
         raise HTTPException(404, "no snapshot for date/board")
-    return {"date": date, "board": board, "items": items}
+    return {"date": date, "board": board, "items": meta["items"],
+            "version": meta["version"],
+            "version_id": meta["version_id"],
+            "versions": database.list_picks_versions(date, board)}
 
 
 @router.get("/api/v1/analysis/picks/compare")
 def picks_compare(board: str = "short", date_from: str = "",
-                  date_to: str = ""):
+                  date_to: str = "", version_from: int = None,
+                  version_to: int = None):
     if board not in picks_history.BOARDS:
         raise HTTPException(400, "unknown board")
     dates = database.picks_dates(limit=2)
     date_to = date_to or (dates[0] if dates else "")
     date_from = date_from or (dates[1] if len(dates) > 1 else "")
-    result = picks_history.compare(board, date_from, date_to)
+    result = picks_history.compare(
+        board, date_from, date_to, version_from=version_from,
+        version_to=version_to)
     if result is None:
         raise HTTPException(404, "snapshot not found for compare dates")
     return result

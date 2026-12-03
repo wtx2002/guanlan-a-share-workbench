@@ -46,7 +46,7 @@ def picks_metadata(picks):
 def save_all(picks, date=None):
     date = date or today_str()
     meta = picks_metadata(picks)
-    saved = {}
+    saved, versions = {}, {}
     from . import evidence_archive
     for board in BOARDS:
         items = picks.get(board) or []
@@ -55,9 +55,12 @@ def save_all(picks, date=None):
                       "evidence_hash": evidence_archive.evidence_hash(
                           {"board": board, "date": date,
                            "items": items, **meta})}
-        database.save_picks_snapshot(date, board, items, **board_meta)
+        ver = database.save_picks_snapshot(
+            date, board, items, **board_meta)
         saved[board] = len(items)
-    return {"date": date, "saved": saved, **meta}
+        versions[board] = ver
+    return {"date": date, "saved": saved, "versions": versions,
+            **meta}
 
 
 def _ranked(items):
@@ -83,13 +86,21 @@ def compare_items(before, after):
     return {"new": new, "dropped": dropped, "moved": moved}
 
 
-def compare(board, date_from, date_to):
-    before = database.get_picks_snapshot(date_from, board)
-    after = database.get_picks_snapshot(date_to, board)
-    if before is None or after is None:
+def compare(board, date_from, date_to, version_from=None,
+            version_to=None):
+    """Compare two boards; same-day intraday versions compare via
+    version_from/version_to (default: latest version of each date)."""
+    before_meta = database.get_picks_snapshot_meta(
+        date_from, board, version=version_from)
+    after_meta = database.get_picks_snapshot_meta(
+        date_to, board, version=version_to)
+    if before_meta is None or after_meta is None:
         return None
     return {"board": board, "from": date_from, "to": date_to,
-            **compare_items(before, after)}
+            "version_from": before_meta["version"],
+            "version_to": after_meta["version"],
+            **compare_items(before_meta["items"],
+                            after_meta["items"])}
 
 
 def bulletin(date=None):
@@ -168,8 +179,10 @@ KNOWN_HOLIDAYS_COVERAGE = (
     "exchange_calendars XSHG sessions (builtin holiday table "
     "generated from exchange_calendars 4.13.4, 2024-2026, when the "
     "package is not installed); SSE/SZSE/BSE share holiday "
-    "closures, XSHG governs all; dates outside coverage use "
-    "Mon-Fri only")
+    "closures, XSHG governs all; target dates past coverage end "
+    "(2026-12-31) are calendar_uncovered （日历未覆盖） and their "
+    "returns are paused as insufficient_data, never extrapolated "
+    "Mon-Fri")
 DEFAULT_BENCHMARK_SYMBOL = "sh000001"
 _BENCHMARK_SYMBOL_RE = _re.compile(r"^(sh|sz|bj)\d{6}$")
 PERFORMANCE_METHOD = (
@@ -179,7 +192,9 @@ PERFORMANCE_METHOD = (
     "exchange-calendar sessions minus caller known_holidays "
     "(calendar: " + KNOWN_HOLIDAYS_COVERAGE + "; exact-date "
     "matching yields a gap/insufficient_data for a missing date "
-    "instead of shifting to a later price); "
+    "instead of shifting to a later price; horizons whose target "
+    "date falls past calendar coverage end are calendar_uncovered "
+    "（日历未覆盖） insufficient_data); "
     "primary price source is independent daily bars "
     "(backtest.fetch_daily by default, bar date = actual trading "
     "day, exact-date match, dropped-off-board stocks still "
@@ -582,6 +597,30 @@ def board_performance(board, date, prices_by_code=None,
                 f"index_daily_unavailable:{benchmark_symbol}: {e}"
             )[:300]
 
+    # Calendar coverage gate: horizons whose target date would fall
+    # past coverage end （日历未覆盖） pause as insufficient_data;
+    # covered horizons still compute. Series are padded with None
+    # (never Mon-Fri extrapolated dates/prices).
+    from . import trading_calendar as _tc
+    _lo, coverage_end = _tc.coverage_bounds()
+    covered_targets = list(target_dates)
+    calendar_uncovered = len(covered_targets) < max(
+        PERFORMANCE_HORIZONS)
+    if calendar_uncovered:
+        pad = max(PERFORMANCE_HORIZONS) - len(covered_targets)
+        reason = (f"calendar_uncovered: 日历未覆盖（覆盖至"
+                  f"{coverage_end}），该期限收益暂停计算")
+        for c in codes:
+            seq = list(series.get(c) or [])[:len(covered_targets)]
+            series[c] = seq + [None] * pad
+            reasons = list(item_reasons.get(c) or [])
+            reasons += [None] * (len(covered_targets) - len(reasons))
+            item_reasons[c] = reasons + [reason] * pad
+        if bench_prices is not None:
+            bench_prices = (list(bench_prices)[:len(covered_targets)]
+                            + [None] * pad)
+        target_dates = covered_targets + [None] * pad
+
     rows = []
     for rank, item in enumerate(items, 1):
         code = item.get("code")
@@ -622,16 +661,22 @@ def board_performance(board, date, prices_by_code=None,
         "basis": "exchange_calendars_XSHG_sessions",
         "known_holidays": sorted(holidays),
         "known_holiday_coverage": KNOWN_HOLIDAYS_COVERAGE,
+        "coverage_end": coverage_end,
+        "calendar_uncovered": calendar_uncovered,
+        "status": ("日历未覆盖" if calendar_uncovered else "ok"),
         "limitation": (
             "XSHG calendar coverage ends 2026-12-31 in "
-            "exchange_calendars 4.13.4; later dates use Mon-Fri "
-            "only until the dependency/table is upgraded; "
-            "exact-date matching reports gap/insufficient_data "
-            "rather than shifting a later price into a date"),
+            "exchange_calendars 4.13.4; horizons targeting later "
+            "dates are calendar_uncovered （日历未覆盖） and paused "
+            "as insufficient_data until the dependency/table is "
+            "upgraded, never extrapolated Mon-Fri; exact-date "
+            "matching reports gap/insufficient_data rather than "
+            "shifting a later price into a date"),
         "entry_date": date,
         "target_dates": {str(h): target_dates[h - 1]
                          for h in PERFORMANCE_HORIZONS
-                         if len(target_dates) >= h},
+                         if len(target_dates) >= h
+                         and target_dates[h - 1]},
         "trading_dates": target_dates,
         "missing_snapshot_dates": missing,
     }
