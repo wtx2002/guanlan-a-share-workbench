@@ -77,13 +77,26 @@ def dedupe_news(items):
     return out
 
 
+def effective_time(item):
+    """When the system could first act on an item:
+    max(published_at, first_seen_at). A story stamped 14:30 but first
+    seen by us at 15:30 was NOT available to a 15:00 replay."""
+    published = parse_time(item.get("time"))
+    first_seen = parse_time(item.get("first_seen_at"))
+    candidates = [t for t in (published, first_seen) if t]
+    return max(candidates) if candidates else None
+
+
 def as_of_filter(items, as_of, window_hours=24):
-    """Only items published in (as_of-window, as_of]; future excluded."""
+    """Only items effectively available in (as_of-window, as_of].
+
+    Availability is max(published_at, first_seen_at): late-arriving
+    items never leak into an earlier replay (no lookahead)."""
     as_of = parse_time(as_of) or datetime.now(TZ)
     cutoff = as_of - timedelta(hours=window_hours)
     out = []
     for item in items or []:
-        when = parse_time(item.get("time"))
+        when = effective_time(item)
         if when is None or when < cutoff or when > as_of:
             continue
         out.append(item)

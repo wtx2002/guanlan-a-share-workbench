@@ -79,7 +79,40 @@ def save_anomaly(ts, event):
         _db().commit()
 
 
+def news_first_seen(hash_value):
+    """Persisted first-seen time (ISO str) for a news hash, or None.
+
+    The row ts is the epoch when this system first stored the item;
+    payload first_seen_at (newer rows) takes precedence."""
+    if not hash_value:
+        return None
+    with _lock:
+        row = _db().execute(
+            "SELECT ts,payload FROM news_events WHERE hash=?",
+            (hash_value,)).fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row[1] or "{}")
+    except ValueError:
+        payload = {}
+    if payload.get("first_seen_at"):
+        return payload["first_seen_at"]
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(
+        row[0], ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def save_news(ts, item):
+    """Store a news item once; ts is first-seen epoch. The payload
+    carries first_seen_at so evidence replay can use
+    max(published_at, first_seen_at)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    item = dict(item)
+    item.setdefault("first_seen_at", datetime.fromtimestamp(
+        ts, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"))
     with _lock:
         cur = _db().execute(
             "INSERT OR IGNORE INTO news_events(ts,source,score,text,payload,hash)"
@@ -579,3 +612,114 @@ def restore_backup_bytes(data):
         if os.path.exists(tmp):
             os.unlink(tmp)
     return {"rollback_path": rollback_path}
+
+
+# ---- knowledge-base book imports (versioned index + citations) ----
+
+def kb_index_version():
+    return int(load_state("kb_index_version", 0) or 0)
+
+
+def kb_import_document(title, filename, fmt, content_hash, chunks):
+    """Store an imported document; re-import of the same title bumps
+    its version and replaces chunks. Returns document dict."""
+    from .services.kb_import import index_terms
+    index_version = kb_index_version() + 1  # before lock: no re-entry
+    with _lock:
+        row = _db().execute(
+            "SELECT id,version FROM kb_documents WHERE title=?",
+            (title,)).fetchone()
+        version = (row[1] + 1) if row else 1
+        if row:
+            doc_id = row[0]
+            _db().execute(
+                "DELETE FROM kb_index_terms WHERE chunk_id IN"
+                " (SELECT id FROM kb_chunks WHERE document_id=?)",
+                (doc_id,))
+            _db().execute("DELETE FROM kb_chunks WHERE document_id=?",
+                          (doc_id,))
+            _db().execute(
+                "UPDATE kb_documents SET filename=?,format=?,"
+                "content_hash=?,version=?,index_version=?,"
+                "chunk_count=?,imported_at=? WHERE id=?",
+                (filename, fmt, content_hash, version, index_version,
+                 len(chunks), int(time.time()), doc_id))
+        else:
+            cur = _db().execute(
+                "INSERT INTO kb_documents(title,filename,format,"
+                "content_hash,version,index_version,chunk_count,"
+                "imported_at) VALUES(?,?,?,?,?,?,?,?)",
+                (title, filename, fmt, content_hash, version,
+                 index_version, len(chunks), int(time.time())))
+            doc_id = cur.lastrowid
+        for seq, chunk in enumerate(chunks):
+            cur = _db().execute(
+                "INSERT INTO kb_chunks(document_id,seq,page,chapter,"
+                "text,doc_version,index_version) VALUES(?,?,?,?,?,?,?)",
+                (doc_id, seq, chunk.get("page"), chunk.get("chapter", ""),
+                 chunk["text"], version, index_version))
+            chunk_id = cur.lastrowid
+            _db().executemany(
+                "INSERT OR IGNORE INTO kb_index_terms VALUES(?,?,?)",
+                [(t, chunk_id, index_version)
+                 for t in index_terms(chunk["text"])])
+        _db().commit()
+    save_state("kb_index_version", index_version)
+    return {"id": doc_id, "title": title, "filename": filename,
+            "format": fmt, "version": version,
+            "index_version": index_version,
+            "chunk_count": len(chunks)}
+
+
+def kb_documents():
+    with _lock:
+        rows = _db().execute(
+            "SELECT id,title,filename,format,version,index_version,"
+            "chunk_count,imported_at FROM kb_documents ORDER BY id"
+        ).fetchall()
+    return [{"id": r[0], "title": r[1], "filename": r[2],
+             "format": r[3], "version": r[4], "index_version": r[5],
+             "chunk_count": r[6], "imported_at": r[7]} for r in rows]
+
+
+def kb_search_imported(q, limit=20):
+    """Imported-chunk search with page/chapter citations."""
+    if not q:
+        return []
+    with _lock:
+        rows = _db().execute(
+            "SELECT c.id,c.page,c.chapter,c.text,c.doc_version,"
+            "c.index_version,d.title FROM kb_chunks c"
+            " JOIN kb_documents d ON d.id=c.document_id"
+            " WHERE c.text LIKE ? ORDER BY c.id LIMIT ?",
+            (f"%{q}%", limit)).fetchall()
+    return [{"id": f"import-{r[0]}", "category": "imported",
+             "title": r[6], "subject": "导入文档",
+             "core": r[3][:300], "rules": [], "scenarios": "",
+             "pitfalls": "", "system_mapping": "", "tags": ["导入"],
+             "version": r[4], "index_version": r[5],
+             "citation": {"document": r[6], "page": r[1],
+                          "chapter": r[2] or "", "chunk_id": r[0]}}
+            for r in rows]
+
+
+def kb_rebuild_index():
+    """Rebuild inverted index from chunks; bumps index version."""
+    from .services.kb_import import index_terms
+    index_version = kb_index_version() + 1
+    with _lock:
+        rows = _db().execute("SELECT id,text FROM kb_chunks").fetchall()
+        _db().execute("DELETE FROM kb_index_terms")
+        for chunk_id, text in rows:
+            _db().executemany(
+                "INSERT OR IGNORE INTO kb_index_terms VALUES(?,?,?)",
+                [(t, chunk_id, index_version)
+                 for t in index_terms(text)])
+            _db().execute(
+                "UPDATE kb_chunks SET index_version=? WHERE id=?",
+                (index_version, chunk_id))
+        _db().execute("UPDATE kb_documents SET index_version=?",
+                      (index_version,))
+        _db().commit()
+    save_state("kb_index_version", index_version)
+    return {"index_version": index_version, "chunks": len(rows)}

@@ -110,37 +110,79 @@ def parse_sector_table(text, kind):
     return out
 
 
-def fetch_symbol_list_checked(node="hs_a"):
-    """Paginated listing with completeness metadata -> (raw_rows, total).
-
-    A failed page raises instead of posing as an empty page (PR1:
-    缺批不能当全市场). Raw rows keep duplicates so snapshot
-    validation can see page overlap/shifting."""
-    def get(page):
-        params = urllib.parse.urlencode({
-            "page": page, "num": 100, "sort": "symbol", "asc": 1,
-            "node": node, "symbol": "", "_s_r_a": "page"})
-        return parse_node_page(fetch_text(f"{NODE_URL}?{params}"))
-
-    first = get(1)
-    if not first:
-        raise RuntimeError(f"sina node {node}: first page empty")
-    total = 0
-    m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={node}"))
+def _node_count(node, timeout=12):
+    m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={node}",
+                                     timeout=timeout))
     total = int(m.group(0)) if m else 0
     if not total:
         raise RuntimeError(f"sina node {node}: count unavailable")
-    pages = list(range(1, (total + 99) // 100 + 1))
-    rows = list(first)
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        for chunk in ex.map(get, pages[1:]):
-            rows.extend(chunk)
-    return rows, total
+    return total
+
+
+def _node_page(node, page, timeout=12):
+    params = urllib.parse.urlencode({
+        "page": page, "num": 100, "sort": "symbol", "asc": 1,
+        "node": node, "symbol": "", "_s_r_a": "page"})
+    return parse_node_page(fetch_text(f"{NODE_URL}?{params}",
+                                      timeout=timeout))
+
+
+def fetch_node_locked(node, timeout=12):
+    """Paginated listing locked to one snapshot -> (raw_rows, total).
+
+    Pages are sorted by symbol (stable identity order, not a moving
+    pct ranking). The lock: count read before and after must match,
+    every non-last page must be full, the last page must hold exactly
+    the remainder, identities must not repeat or drift across pages,
+    and page 1 re-read at the end must be identical. Any drift
+    raises instead of stitching pages from different snapshots."""
+    total_before = _node_count(node, timeout)
+    pages = (total_before + 99) // 100
+    first = _node_page(node, 1, timeout)
+    if not first:
+        raise RuntimeError(f"sina node {node}: first page empty")
+    page_rows = {1: first}
+    if pages > 1:
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            for page, chunk in zip(range(2, pages + 1),
+                                   ex.map(lambda p: _node_page(
+                                       node, p, timeout),
+                                       range(2, pages + 1))):
+                page_rows[page] = chunk
+    rows = []
+    for page in range(1, pages + 1):
+        chunk = page_rows[page]
+        expected_len = (100 if page < pages
+                        else total_before - 100 * (pages - 1))
+        if len(chunk) != expected_len:
+            raise RuntimeError(
+                f"sina node {node}: page {page} drift "
+                f"expected {expected_len} rows got {len(chunk)}")
+        rows.extend(chunk)
+    symbols = [r["symbol"] for r in rows]
+    if len(set(symbols)) != len(symbols):
+        raise RuntimeError(f"sina node {node}: duplicate identities "
+                           "across pages (snapshot drift)")
+    if symbols != sorted(symbols):
+        raise RuntimeError(f"sina node {node}: page order drift")
+    total_after = _node_count(node, timeout)
+    if total_after != total_before:
+        raise RuntimeError(
+            f"sina node {node}: count drift {total_before}->{total_after}")
+    if [r["symbol"] for r in _node_page(node, 1, timeout)] != \
+            [r["symbol"] for r in first]:
+        raise RuntimeError(f"sina node {node}: first page drift")
+    return rows, total_before
+
+
+def fetch_symbol_list_checked(node="hs_a"):
+    """Locked paginated listing; see fetch_node_locked. A failed or
+    drifting page raises instead of posing as an empty/partial page."""
+    return fetch_node_locked(node)
 
 
 def fetch_symbol_list(node="hs_a"):
-    """Full paginated listing (100/page), deduped. Raises on page
-    failure; callers needing completeness use the checked variant."""
+    """Full locked paginated listing (100/page), deduped."""
     rows, _total = fetch_symbol_list_checked(node)
     seen, out = set(), []
     for r in rows:
@@ -197,21 +239,7 @@ def fetch_board_constituents(code, timeout=8):
     code = str(code or "").strip().lower()
     if not BOARD_CODE_RE.match(code):
         raise ValueError(f"invalid board code: {code!r}")
-    count = 0
-    m = re.search(r"\d+", fetch_text(f"{COUNT_URL}?node={code}",
-                                     timeout=timeout))
-    count = int(m.group(0)) if m else 0
-    pages = max(1, (count + 99) // 100)
-    rows, seen = [], set()
-    for page in range(1, pages + 1):
-        params = urllib.parse.urlencode({
-            "page": page, "num": 100, "sort": "changepercent", "asc": 0,
-            "node": code, "symbol": "", "_s_r_a": "page"})
-        for r in parse_node_page(fetch_text(f"{NODE_URL}?{params}",
-                                            timeout=timeout)):
-            if r["symbol"] not in seen:
-                seen.add(r["symbol"])
-                rows.append(r)
+    rows, _total = fetch_node_locked(code, timeout=timeout)
     if not rows:
         raise RuntimeError(f"board {code}: source returned no constituents")
     rows.sort(key=lambda r: r["pct"], reverse=True)

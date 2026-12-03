@@ -15,12 +15,12 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
 EXCHANGES = ("sh", "sz", "bj")
-# Tolerate a handful of stale-cache identities (delistings etc.);
-# a missing batch (hundreds) is far beyond this and is rejected.
-MAX_MISSING_ABS = 30
-MAX_MISSING_RATIO = 0.005
-MAX_ANOMALY_ABS = 10
-MAX_ANOMALY_RATIO = 0.002
+# Zero tolerance when the expected universe is known: 95/100 is a
+# missing batch, not a full market. Any missing/duplicate/extra
+# identity rejects the snapshot; the previous complete snapshot and
+# its market time / ranking basis stay in force (no degraded
+# full-market publish). A stale symbol cache is refreshed via the
+# paginated fallback instead of widening this gate.
 
 
 def exchange_of(symbol):
@@ -118,17 +118,11 @@ def validate_snapshot(rows, expected_symbols=None, expected_total=None,
 
     reasons = []
     expected_n = len(expected_set) if expected_set else (expected_total or 0)
-    missing_limit = max(MAX_MISSING_ABS,
-                        int(expected_n * MAX_MISSING_RATIO)) \
-        if expected_n else MAX_MISSING_ABS
-    if len(missing) > missing_limit:
+    if missing:
         reasons.append(f"missing_batch:{len(missing)}")
-    anomaly_limit = max(MAX_ANOMALY_ABS,
-                        int(max(expected_n, len(received_set))
-                            * MAX_ANOMALY_RATIO))
-    if sum(duplicates.values()) > anomaly_limit:
+    if duplicates:
         reasons.append(f"duplicate_symbols:{sum(duplicates.values())}")
-    if len(extra) > anomaly_limit:
+    if extra:
         reasons.append(f"extra_symbols:{len(extra)}")
     if not received_set:
         reasons.append("empty_snapshot")
@@ -143,6 +137,7 @@ def validate_snapshot(rows, expected_symbols=None, expected_total=None,
     ).hexdigest()[:16]
     return {
         "ok": not reasons,
+        "completeness": "complete" if not reasons else "rejected",
         "reasons": reasons,
         "snapshot_id": snapshot_id,
         "expected": expected_n or None,

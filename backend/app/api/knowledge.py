@@ -4,6 +4,7 @@ import time
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from .. import database
+from ..services import kb_import
 from ..services import knowledge as kb
 from ..state import state
 
@@ -13,8 +14,49 @@ router = APIRouter()
 @router.get("/api/v1/knowledge")
 def knowledge(category: str = "", q: str = ""):
     data = kb.load_kb()
-    return {"categories": data["categories"],
-            "items": kb.entries(category, q)}
+    items = [dict(e, version=data.get("version", ""),
+                  index_version=database.kb_index_version(),
+                  citation=e.get("citation") or {
+                      "document": "观澜知识库", "page": None,
+                      "chapter": e.get("subject", ""), "chunk_id": e["id"]})
+             for e in kb.entries(category, q)]
+    if q and category in ("", "imported"):
+        items = items + database.kb_search_imported(q)
+    cats = dict(data["categories"])
+    cats["imported"] = "导入文档"
+    return {"categories": cats, "items": items,
+            "kb_version": data.get("version", ""),
+            "index_version": database.kb_index_version(),
+            "documents": database.kb_documents()}
+
+
+@router.post("/api/v1/knowledge/import")
+def knowledge_import(payload: dict = Body(...)):
+    """Import a user-supplied local book/document (md/txt/pdf).
+
+    Body: {title?, filename, content_text? | content_base64?}.
+    Text is stored only in the local DB, never in the repo."""
+    filename = str(payload.get("filename") or "")
+    try:
+        fmt, chunks, digest = kb_import.parse_document(
+            filename, payload.get("content_text"),
+            payload.get("content_base64"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    title = str(payload.get("title") or filename).strip()
+    return database.kb_import_document(title, filename, fmt, digest,
+                                       chunks)
+
+
+@router.get("/api/v1/knowledge/documents")
+def knowledge_documents():
+    return {"items": database.kb_documents(),
+            "index_version": database.kb_index_version()}
+
+
+@router.post("/api/v1/knowledge/reindex")
+def knowledge_reindex():
+    return database.kb_rebuild_index()
 
 
 @router.get("/api/v1/knowledge/{entry_id}")

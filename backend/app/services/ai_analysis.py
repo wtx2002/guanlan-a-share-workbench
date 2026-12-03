@@ -246,11 +246,10 @@ def news_scores(news_items, stocks, now=None):
     # strict as-of (future items never score at this moment).
     items = ev.link_clarifications(ev.dedupe_news(news_items))
     for item in items:
-        try:
-            when = datetime.strptime(str(item.get("time") or ""),
-                                     "%Y-%m-%d %H:%M:%S").replace(
-                                         tzinfo=ZoneInfo("Asia/Shanghai"))
-        except ValueError:
+        # Availability = max(published, first_seen): an item stamped
+        # 14:30 but first seen 15:30 cannot score at 15:00.
+        when = ev.effective_time(item)
+        if when is None:
             continue
         if when < cutoff or when > now:
             continue
@@ -492,6 +491,21 @@ def fetch_picks():
             items, errors = f_news.result(timeout=40)
             news_status = {"ok": bool(items) or len(errors) < 7,
                            "count": len(items), "errors": errors}
+            if news_status["ok"]:
+                # Stamp first-seen at fetch time (persisted value
+                # wins) so scoring cannot use items before the
+                # system actually saw them.
+                from .. import database as _db
+                _now = datetime.now(ZoneInfo("Asia/Shanghai")).strftime(
+                    "%Y-%m-%d %H:%M:%S")
+                for _it in items:
+                    try:
+                        _seen = _db.news_first_seen(_it.get("hash"))
+                    except Exception:
+                        _seen = None
+                    _it["first_seen_at"] = (_seen
+                                            or _it.get("first_seen_at")
+                                            or _now)
             news_items = items if news_status["ok"] else None
         except Exception as e:
             news_status["errors"] = {"all": f"{type(e).__name__}: {e}"}

@@ -61,6 +61,9 @@ export interface KbEntry {
   id: string; category: string; title: string; subject: string;
   core: string; rules: string[]; scenarios: string; pitfalls: string;
   system_mapping: string; tags: string[];
+  version?: string | number; index_version?: number;
+  citation?: { document: string; page: number | null;
+    chapter: string; chunk_id: string | number };
 }
 export interface Note {
   id: number; ts: number; title: string; body: string; tags: string[];
@@ -119,8 +122,15 @@ async function send<T>(path: string, method: string, body?: unknown): Promise<T>
 
 export const api2 = {
   knowledge: (category = "", q = "") =>
-    get<{ categories: Record<string, string>; items: KbEntry[] }>(
+    get<{ categories: Record<string, string>; items: KbEntry[];
+      kb_version?: string; index_version?: number }>(
       `/api/v1/knowledge?category=${category}&q=${encodeURIComponent(q)}`),
+  importKnowledge: (filename: string, contentText?: string,
+    contentBase64?: string) =>
+    send<{ id: number; version: number; chunk_count: number;
+      index_version: number }>("/api/v1/knowledge/import", "POST",
+      { filename, content_text: contentText,
+        content_base64: contentBase64 }),
   picks: (force = false) =>
     get<Picks>(`/api/v1/analysis/picks${force ? "?force=true" : ""}`),
   capital: (force = false) =>

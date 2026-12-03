@@ -223,7 +223,15 @@ class Collector:
             try:
                 items, errors = news_src.fetch_all_news()
                 now_ts = int(time.time())
+                now_str = datetime.fromtimestamp(
+                    now_ts, TZ).strftime("%Y-%m-%d %H:%M:%S")
                 for it in items:
+                    # Stamp first-seen (persisted value wins) so a
+                    # late-arriving item cannot enter an earlier
+                    # evidence replay.
+                    it["first_seen_at"] = (
+                        database.news_first_seen(it.get("hash"))
+                        or it.get("first_seen_at") or now_str)
                     database.save_news(now_ts, it)
                 with self.state.lock:
                     known = {n["hash"] for n in self.state.news}

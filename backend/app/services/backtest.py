@@ -1,7 +1,10 @@
 """M3 strategy lab: daily-bar backtests (research only, no auto trading).
 
-Data: Tencent web.ifzq.gtimg.cn qfq daily bars, Sina daily K as fallback
-(both verified reachable 2026-12-03). Signal is evaluated at close t and
+Data: Tencent web.ifzq.gtimg.cn daily bars fetched BOTH unadjusted
+(raw, for execution) and qfq-adjusted (for indicators), merged by
+date; Sina daily K (unadjusted) as fallback. Adjusted-only bars are
+flagged adjusted=True and never fill: missing raw open means
+unfilled, never a fallback to the adjusted series. Signal is evaluated at close t and
 executed at open t+1 to avoid lookahead. Costs: 0.15% per side
 (commission + slippage estimate), configurable. Signal, intended
 order and unfilled reason are recorded separately (PR2). A position
@@ -42,14 +45,25 @@ def normalize_symbol(symbol):
     return "sz" + code
 
 
-def limit_ratio(symbol):
-    """Daily price-limit ratio by board (for limit-up/down guards)."""
+def limit_ratio(symbol, date="", st=False):
+    """Daily price-limit ratio by board AND historical date.
+
+    ChiNext (300/301) was 10% before the 2020-08-24 reform, 20%
+    after; STAR (688/689) 20% since its 2019-07-22 launch; Beijing
+    30% since the BSE opened 2021-11-15 (10% on the old NEEQ select
+    tier before). ST main-board 5% when st is known for that date;
+    per-bar st flags override the run-level parameter. Where the
+    feed lacks historical ST/suspension status this is stated in
+    the result limitations, not guessed."""
     code = str(symbol)[-6:]
+    d = str(date or "")[:10]
     if code.startswith(("920", "4", "8")):
-        return 0.30
-    if code.startswith(("300", "301", "688", "689")):
+        return 0.30 if (not d or d >= "2021-11-15") else 0.10
+    if code.startswith(("300", "301")):
+        return 0.20 if (not d or d >= "2020-08-24") else 0.10
+    if code.startswith(("688", "689")):
         return 0.20
-    return 0.10
+    return 0.05 if st else 0.10
 
 
 def _fetch(url, timeout=15):
@@ -58,35 +72,81 @@ def _fetch(url, timeout=15):
         return r.read().decode("utf-8", "replace")
 
 
-def parse_tencent(text, symbol):
+def parse_tencent(text, symbol, adjusted=True):
+    """Tencent kline payload -> bars. adjusted=True reads qfqday
+    (indicator series, flagged adjusted); adjusted=False reads the
+    raw day series and fills raw_* execution fields."""
     data = json.loads(text)
     node = (data.get("data") or {}).get(symbol) or {}
-    rows = node.get("qfqday") or node.get("day") or []
+    rows = node.get("qfqday") if adjusted else node.get("day")
     bars = []
-    for r in rows:
-        bars.append({"date": r[0], "open": float(r[1]), "close": float(r[2]),
-                     "high": float(r[3]), "low": float(r[4]),
-                     "volume": float(r[5])})
+    for r in rows or []:
+        bar = {"date": r[0], "open": float(r[1]), "close": float(r[2]),
+               "high": float(r[3]), "low": float(r[4]),
+               "volume": float(r[5])}
+        if adjusted:
+            bar["adjusted"] = True
+        else:
+            bar.update(raw_open=bar["open"], raw_close=bar["close"],
+                       raw_high=bar["high"], raw_low=bar["low"])
+        bars.append(bar)
     return bars
 
 
+def merge_raw_adjusted(adjusted_bars, raw_bars):
+    """Qfq bars for indicators + raw_* execution prices by date.
+    Dates missing from the raw series keep no raw_* fields, so the
+    engine records them unfilled instead of matching on qfq."""
+    raw_by_date = {b["date"]: b for b in raw_bars or []}
+    out = []
+    for bar in adjusted_bars or []:
+        merged = dict(bar)
+        raw = raw_by_date.get(bar["date"])
+        if raw:
+            merged.update(raw_open=raw["open"], raw_close=raw["close"],
+                          raw_high=raw["high"], raw_low=raw["low"])
+        out.append(merged)
+    return out
+
+
 def parse_sina(text):
+    """Sina daily K is unadjusted: it is both indicator and raw
+    execution series."""
     bars = []
     for r in json.loads(text):
-        bars.append({"date": r["day"], "open": float(r["open"]),
-                     "close": float(r["close"]), "high": float(r["high"]),
-                     "low": float(r["low"]), "volume": float(r["volume"])})
+        bar = {"date": r["day"], "open": float(r["open"]),
+               "close": float(r["close"]), "high": float(r["high"]),
+               "low": float(r["low"]), "volume": float(r["volume"])}
+        bar.update(raw_open=bar["open"], raw_close=bar["close"],
+                   raw_high=bar["high"], raw_low=bar["low"])
+        bars.append(bar)
     return bars
 
 
 def fetch_daily(symbol, count=320):
+    """Raw (unadjusted) series is fetched first-class for execution;
+    qfq only drives indicators. If the raw leg fails, bars stay
+    adjusted-only and the engine will not fill on them."""
     sym = normalize_symbol(symbol)
     try:
-        text = _fetch("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-                      f"?param={sym},day,,,{count},qfq")
-        bars = parse_tencent(text, sym)
-        if len(bars) >= 60:
-            return sym, bars, "tencent_qfq"
+        qfq_text = _fetch(
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            f"?param={sym},day,,,{count},qfq")
+        adjusted = parse_tencent(qfq_text, sym, adjusted=True)
+        if len(adjusted) >= 60:
+            try:
+                raw_text = _fetch(
+                    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+                    f"?param={sym},day,,,{count},")
+                raw = parse_tencent(raw_text, sym, adjusted=False)
+            except Exception:
+                logger.warning("tencent raw kline failed; bars stay "
+                               "adjusted-only and will not fill",
+                               exc_info=True)
+                raw = []
+            bars = merge_raw_adjusted(adjusted, raw)
+            source = "tencent_raw+qfq" if raw else "tencent_qfq_only"
+            return sym, bars, source
     except Exception:
         logger.warning("tencent kline failed, falling back to sina", exc_info=True)
     text = _fetch("https://money.finance.sina.com.cn/quotes_service/api/"
@@ -136,16 +196,19 @@ def _signal(strategy, bars, i, lim=0.10):
 def _exit_signal(strategy, bars, i, entry_price, held_days):
     closes = [b["close"] for b in bars]
     c = closes[i]
-    if c <= entry_price * 0.92:  # hard stop -8%
+    # Hard stop compares raw mark to raw entry price; comparing qfq
+    # close to raw entry would fake a crash across ex-dates.
+    mark = bars[i].get("raw_close", c)
+    if mark <= entry_price * 0.92:  # hard stop -8%
         return True
     if strategy in ("ma_breakout", "volume_breakout"):
         ma10 = _ma(closes, i, 10)
         return bool(ma10 and c < ma10)
     if strategy == "canslim_lite":
         ma20 = _ma(closes, i, 20)
-        return bool(ma20 and c < ma20) or c <= entry_price * 0.93
+        return bool(ma20 and c < ma20) or mark <= entry_price * 0.93
     if strategy == "limit_up_next":
-        return held_days >= 5 or c <= entry_price * 0.95
+        return held_days >= 5 or mark <= entry_price * 0.95
     return False
 
 
@@ -156,9 +219,11 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         raise ValueError(f"unknown strategy {strategy}")
     if len(bars) < 60:
         raise ValueError("not enough bars")
-    lim = limit_ratio(symbol) if symbol else 0.10
-    if st and lim == 0.10:
-        lim = 0.05
+    def lim_at(bar):
+        # Historical rule for that bar's date; per-bar ST flag wins.
+        return limit_ratio(symbol, bar.get("date", ""),
+                           st=bool(bar.get("st", st))) if symbol else 0.10
+    lim = lim_at(bars[-1])
     # Strategy-specific gap cap: 涨停次日不高开追买 means a real cap
     # (default +3%), not merely "not quite limit-up".
     if gap_limit is None:
@@ -169,7 +234,14 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
     realised_cash = capital
 
     def exec_price(bar, side):
-        raw = bar.get("raw_open") or bar["open"]
+        # Execution only on unadjusted prices. Adjusted-only bars
+        # (adjusted=True without raw_open) never fill; plain bars
+        # without the flag are treated as raw (synthetic/legacy).
+        raw = bar.get("raw_open")
+        if raw is None:
+            if bar.get("adjusted"):
+                return None
+            raw = bar["open"]
         adj = cost + slippage
         return raw * (1 + adj) if side == "buy" else raw * (1 - adj)
 
@@ -177,12 +249,22 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         return bool(bar.get("suspended")) or not bar.get("volume")
 
     for i, bar in enumerate(bars):
-        prev_close = bars[i - 1]["close"] if i else bar["open"]
-        open_pct = bar["open"] / prev_close - 1 if prev_close else 0
+        lim = lim_at(bar)
+        # Gap/limit checks on raw prices when available (qfq ratios
+        # distort across ex-dates); fall back to series ratios only
+        # for plain raw bars.
+        if i and bar.get("raw_open") is not None and \
+                bars[i - 1].get("raw_close") is not None:
+            open_pct = bar["raw_open"] / bars[i - 1]["raw_close"] - 1
+        else:
+            prev_close = bars[i - 1]["close"] if i else bar["open"]
+            open_pct = bar["open"] / prev_close - 1 if prev_close else 0
         if pending:
             side, order = pending["side"], pending["order"]
             reason = None
-            if suspended(bar):
+            if exec_price(bar, side) is None:
+                reason = "missing_raw_open"
+            elif suspended(bar):
                 reason = "suspended"
             elif side == "buy" and open_pct >= lim - 0.002:
                 reason = "limit_up_open"
@@ -288,9 +370,11 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         "params": {"gap_limit": gap_limit, "cost": cost,
                    "slippage": slippage, "lot_size": lot_size,
                    "limit_ratio": lim, "st": st},
-        "data_limitations": ("指标用复权价、成交用未复权价（数据源提供时）；"
-                             "历史停牌/ST/上市阶段以bar标记与参数为准，"
-                             "数据源未提供时无法核实。"),
+        "data_limitations": ("指标用前复权价、成交只用未复权原始价；"
+                             "缺原始开盘价记未成交不回退复权序列；"
+                             "涨跌幅规则按历史日期匹配（创业板2020-08-24前10%、"
+                             "北交所2021-11-15前10%）；历史停牌/ST/上市阶段"
+                             "以bar标记与参数为准，数据源未提供时无法核实。"),
         "equity_curve": equity,
         "trade_list": trades[-50:],
         "disclaimer": "回测不代表未来收益；末日未平仓仅估值不算成交；"
