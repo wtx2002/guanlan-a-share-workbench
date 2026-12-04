@@ -440,6 +440,116 @@ def build_checks(main, cash, balance, quote=None):
             + ("，增速明显快于营收需警惕回款/积压）" if gap > 10 else "）"),
             "fundamental-01"))
 
+    # ---- 终版人设排雷红黄线（2026-12-04）----
+    # 红线=异常（一票否决），黄线=关注（降级缩仓）。只用已接入的
+    # F10 字段定量核查；质押/解禁/研发资本化无数据源，明确标
+    # 无数据，不编造。字段名经东财 GBALANCE 实测：GOODWILL /
+    # TOTAL_PARENT_EQUITY / MONETARYFUNDS / SHORT_LOAN / LONG_LOAN /
+    # BOND_PAYABLE / SHORT_BOND_PAYABLE / TOTAL_ASSETS。
+    stock_name = str(m.get("SECURITY_NAME_ABBR")
+                     or (quote or {}).get("name") or "")
+    if "ST" in stock_name.upper():
+        checks.append(_check(
+            "退市/ST红线", "异常",
+            f"{stock_name}带ST标记，触及排雷红线，彻底回避",
+            "fundamental-01"))
+    equity = _n(b.get("TOTAL_PARENT_EQUITY")) or _n(b.get("TOTAL_EQUITY"))
+    if bal_state == "misaligned":
+        checks.append(_check(
+            "商誉/净资产（红黄线）", "无数据",
+            f"口径不一致：资产负债表报告期{bal_period or '未知'}"
+            f"与主表报告期{report_period or '未知'}不一致，不作判断",
+            "fundamental-01"))
+    elif "GOODWILL" in b and equity:
+        goodwill = _n(b.get("GOODWILL")) or 0.0
+        gw_ratio = goodwill / equity * 100
+        gw_label = ("异常" if gw_ratio > 50 else
+                    "关注" if gw_ratio >= 30 else "健康")
+        checks.append(_check(
+            "商誉/净资产（红黄线）", gw_label,
+            f"商誉{_yi_str(goodwill)} / 净资产{_yi_str(equity)}"
+            f" = {gw_ratio:.1f}%（>50%红线一票否决，30%-50%黄线"
+            "降级缩仓）", "fundamental-01"))
+    else:
+        checks.append(_check(
+            "商誉/净资产（红黄线）", "无数据",
+            "资产负债表商誉/净资产字段缺失，不编造", "fundamental-01"))
+    total_assets = _n(b.get("TOTAL_ASSETS"))
+    monetary = _n(b.get("MONETARYFUNDS"))
+    debt_parts = [_n(b.get(k)) for k in
+                  ("SHORT_LOAN", "LONG_LOAN", "BOND_PAYABLE",
+                   "SHORT_BOND_PAYABLE")]
+    if (bal_state != "misaligned" and total_assets and monetary is not None
+            and any(v is not None for v in debt_parts)):
+        interest_debt = sum(v or 0.0 for v in debt_parts)
+        debt_ratio = interest_debt / total_assets * 100
+        cash_ratio = monetary / total_assets * 100
+        suspect = debt_ratio > 40 and cash_ratio > 20
+        checks.append(_check(
+            "存贷双高（红黄线）", "关注" if suspect else "健康",
+            f"货币资金{_yi_str(monetary)}（占总资产{cash_ratio:.1f}%），"
+            f"有息负债{_yi_str(interest_debt)}（占总资产"
+            f"{debt_ratio:.1f}%）"
+            + ("；高现金伴随有息负债率>40%，疑似存贷双高，须核"
+               "利息收入收益率，确认异常即红线一票否决"
+               if suspect else "；未见高现金+高有息负债并存"),
+            "fundamental-01"))
+    else:
+        checks.append(_check(
+            "存贷双高（红黄线）", "无数据",
+            "货币资金/有息负债字段缺失或口径不一致，不编造",
+            "fundamental-01"))
+    # 近3年经营现金流/归母净利润：只取年报期、按年份对齐。
+    def _annual(rows, key):
+        out = {}
+        for r in rows or []:
+            name_p = _period_name(r) or ""
+            date_p = _period_date(r) or ""
+            if name_p.endswith("年报") and name_p[:4].isdigit():
+                out[int(name_p[:4])] = _n(r.get(key))
+            elif date_p[5:7] == "12" and date_p[:4].isdigit():
+                out.setdefault(int(date_p[:4]), _n(r.get(key)))
+        return out
+    annual_np = _annual(main, "PARENTNETPROFIT")
+    annual_ocf = _annual(cash, "NETCASH_OPERATE")
+    years = sorted(set(annual_np) & set(annual_ocf), reverse=True)[:3]
+    if financial_sector:
+        checks.append(_check(
+            "近3年现金流覆盖（红黄线）", "无数据",
+            "金融行业口径不适用", "fundamental-03"))
+    elif len(years) == 3 and all(annual_np[y] is not None
+                                 and annual_ocf[y] is not None
+                                 for y in years):
+        sum_np = sum(annual_np[y] for y in years)
+        sum_ocf = sum(annual_ocf[y] for y in years)
+        if sum_np > 0:
+            cover = sum_ocf / sum_np
+            cover_label = ("异常" if cover < 0.5 else
+                           "关注" if cover <= 0.7 else "健康")
+            checks.append(_check(
+                "近3年现金流覆盖（红黄线）", cover_label,
+                f"{years[-1]}-{years[0]}年累计经营现金流"
+                f"{_yi_str(sum_ocf)} / 归母净利{_yi_str(sum_np)}"
+                f" = {cover:.2f}（<0.5红线一票否决，0.5-0.7黄线"
+                "降级缩仓；周期极端谷底需单列说明）",
+                "fundamental-03"))
+        else:
+            checks.append(_check(
+                "近3年现金流覆盖（红黄线）", "关注",
+                f"{years[-1]}-{years[0]}年累计归母净利"
+                f"{_yi_str(sum_np)}非正，覆盖率不可算，按黄线降级",
+                "fundamental-03"))
+    else:
+        checks.append(_check(
+            "近3年现金流覆盖（红黄线）", "无数据",
+            f"年报期对齐数据不足3年（现有{len(years)}年），不编造",
+            "fundamental-03"))
+    checks.append(_check(
+        "质押/解禁/研发资本化（红黄线）", "无数据",
+        "控股股东质押率、30天内解禁、研发资本化率未接入数据源，"
+        "红黄线（质押>70%红线、50%-70%黄线等）暂无法定量核查，"
+        "不编造", "fundamental-01"))
+
     q = quote or {}
     pe, pb = _n(q.get("per")), _n(q.get("pb"))
     if pe is not None or pb is not None:
@@ -531,11 +641,16 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
         "balance": ("RPT_F10_FINANCE_GBALANCE",
                     "REPORT_DATE,REPORT_DATE_NAME,NOTICE_DATE,"
                     "ACCOUNTS_RECE,"
-                    "INVENTORY,TOTAL_ASSETS,TOTAL_LIABILITIES"),
+                    "INVENTORY,TOTAL_ASSETS,TOTAL_LIABILITIES,"
+                    "GOODWILL,TOTAL_PARENT_EQUITY,TOTAL_EQUITY,"
+                    "MONETARYFUNDS,SHORT_LOAN,LONG_LOAN,"
+                    "BOND_PAYABLE,SHORT_BOND_PAYABLE"),
     }
     rows, errors = {}, {}
     with ThreadPoolExecutor(max_workers=3) as ex:
-        futs = {k: ex.submit(_fetch, rep, code, cols)
+        # 16 rows ≈ 4 years of quarters: enough annual periods for
+        # the 近3年现金流覆盖 red/yellow-line check.
+        futs = {k: ex.submit(_fetch, rep, code, cols, page_size=16)
                 for k, (rep, cols) in jobs.items()}
         for k, fut in futs.items():
             try:

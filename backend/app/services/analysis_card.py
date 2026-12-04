@@ -447,8 +447,13 @@ def build_plain_summary(card):
     else:
         position = "仓位轻仓或空仓观察，不加码"
 
-    return (f"{posture}。盯：{'；'.join(watch)}。"
-            f"离场：{exit_text}。{position}。")
+    script = card.get("script") or {}
+    script_note = (f"（{script['label']}）" if script.get("label") else "")
+    # 终版大白话四行：当前姿态/盯盘锚点/离场红线/仓位纪律。
+    return (f"当前姿态：{posture}{script_note}。\n"
+            f"盯盘锚点：盯：{'；'.join(watch)}。\n"
+            f"离场红线：离场：{exit_text}。\n"
+            f"仓位纪律：{position}。")
 
 
 def build_card(quote, financial=None, news=None, anomalies=None,
@@ -671,12 +676,61 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         risks.append("无显著单项风险标记，仍须结合仓位与止损纪律")
 
     score = round(max(0, min(100, score)), 1)
-    verdict = ("纳入观察，右侧趋势跟随待确认" if score >= 65 else
-               "中性观察" if score >= 50 else "高危回避区，偏弱不追")
+    # ---- 终版人设增补（2026-12-04）：双剧本路由 ----
+    # 剧本B 题材/动量博弈：当日大涨/接近涨停/有异动或强催化新闻；
+    # 否则剧本A 价值/景气潜伏。判定依据明示，不冒充确定性分类。
+    has_catalyst = any(
+        n["label"] in ("官方公告", "公司口径", "利好催化")
+        and (n.get("score") or 0) >= 4 for n in news_section)
+    if pct >= 5 or anom_section or has_catalyst:
+        script = {"code": "B", "label": "剧本B 题材/动量博弈",
+                  "basis": "当日涨幅/异动/催化显示短线资金博弈特征；"
+                           "底线排雷，弱化静态PE，重筹码与情绪周期，"
+                           "跌破关键位/板块退潮退出（计入T+1），"
+                           "轻仓并按次日跌停无法卖出倒推仓位"}
+    else:
+        script = {"code": "A", "label": "剧本A 价值/景气潜伏",
+                  "basis": "未见短线题材博弈特征；全套财务排雷，"
+                           "严看估值分位/PEG/股息率，基本面证伪退出，"
+                           "可左侧分批、单笔风险1%-2%"}
+    # ---- 红黄线裁决 + 数据缺失降级锁 ----
+    red_names = ("商誉/净资产（红黄线）", "近3年现金流覆盖（红黄线）",
+                 "退市/ST红线")
+    red_hit = [i["name"] for i in fin_items
+               if i.get("name") in red_names
+               and i.get("status") == "bad"]
+    yellow_hit = [i["name"] for i in fin_items
+                  if "红黄线" in (i.get("name") or "")
+                  and i.get("status") == "warn"]
+    missing_core = []
+    if fin_section["status"] != "已核查":
+        missing_core.append("最新核心财报")
+    if trend_section.get("status") in ("missing", "insufficient_data"):
+        missing_core.append("近期量价/走势数据")
+    if not quote.get("price"):
+        missing_core.append("现价")
+    if red_hit:
+        verdict = "彻底回避（排雷红线：" + "、".join(red_hit) + "）"
+        risks.insert(0, "排雷红线触发（" + "、".join(red_hit)
+                     + "），一票否决，情报强势也不升级")
+    elif score >= 65 and missing_core:
+        # 降级锁：缺核心财报/量价筹码，姿态最高纳入观察。
+        verdict = ("纳入观察（数据缺失降级锁：缺"
+                   + "、".join(missing_core)
+                   + "，最高纳入观察，不给左侧分批/右侧趋势跟随）")
+    elif score >= 65 and yellow_hit:
+        verdict = ("纳入观察（排雷黄线降级："
+                   + "、".join(yellow_hit) + "，降一档并缩仓）")
+    else:
+        verdict = ("纳入观察，右侧趋势跟随待确认" if score >= 65 else
+                   "中性观察" if score >= 50 else "高危回避区，偏弱不追")
+    if yellow_hit and not red_hit:
+        risks.append("排雷黄线：" + "、".join(yellow_hit)
+                     + "，姿态降一档并缩仓")
     card = {
         "symbol": quote.get("symbol"), "code": quote.get("code"),
         "name": quote.get("name"), "quote": quote,
-        "score": score, "verdict": verdict,
+        "score": score, "verdict": verdict, "script": script,
         "sections": {"financial": fin_section, "news": news_section,
                      "anomalies": anom_section, "capital": cap_section,
                      "trend": trend_section,
@@ -785,8 +839,11 @@ def build_report(card):
             + "证伪死穴：" + "；".join(card["risks"][:3]) + "。")
 
     # 5 落纪律：姿态+确认/证伪信号+仓位风控。
+    script = card.get("script") or {}
     dim5 = (f"综合分{card['score']}，姿态：{card['verdict']}。"
-            "放量站稳日内高点且板块同步走强才算确认；跌破日内低点"
+            + (f"{script['label']}：{script['basis']}。"
+               if script.get("label") else "")
+            + "放量站稳日内高点且板块同步走强才算确认；跌破日内低点"
             "或关键位不能收回则逻辑证伪。单票仓位设上限，"
             "执行7%-8%硬止损，不向下摊平，不迎合踏空焦虑追高。")
 
@@ -810,6 +867,7 @@ def build_report(card):
             "hierarchy": "以人设为底，知识库、情报为辅：人设定框架/"
                          "语感/纪律，知识库与情报只作证据支撑",
             "score": card["score"], "verdict": card["verdict"],
+            "script": card.get("script"),
             "plain_summary": plain_summary,
             "sections": sections, "evidence": card["evidence"],
             "knowledge": card["knowledge"], "risks": card["risks"],
