@@ -340,8 +340,11 @@ def test_kb_pdf_size_cap(monkeypatch):
 
 
 def test_requirements_declare_httpx_and_pypdf():
-    req = open(os.path.join(os.path.dirname(__file__), "..",
-                            "requirements.txt")).read()
+    # encoding explicit: requirements.txt has Chinese comments and the
+    # Windows default locale encoding (cp1252) cannot decode them.
+    with open(os.path.join(os.path.dirname(__file__), "..",
+                           "requirements.txt"), encoding="utf-8") as f:
+        req = f.read()
     assert any(line.startswith("httpx") for line in req.splitlines())
     assert any(line.startswith("pypdf") for line in req.splitlines())
     assert time.time() > 0  # keep time import honest
