@@ -38,7 +38,7 @@ def limit_pct(code, name):
 
 def calc_limit_prices(prev_close, code, name):
     """(up_limit, down_limit) rounded half-up to 0.01, or (None, None)."""
-    from decimal import Decimal, ROUND_HALF_UP
+    from decimal import ROUND_HALF_UP, Decimal
     ratio = limit_ratio_pct(code, name)
     if ratio is None or not prev_close or prev_close <= 0:
         return None, None

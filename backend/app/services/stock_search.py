@@ -12,15 +12,15 @@ night. Search now resolves against the whole market:
    (sina.fetch_symbol_list, ~5581 rows incl. quotes) refreshes the cache
    and, when the snapshot is empty, seeds it with the last close.
 """
-import re
 import logging
+import re
 import threading
 import time
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .. import database
 from ..sources import sina
+
 logger = logging.getLogger(__name__)
 
 TZ = ZoneInfo("Asia/Shanghai")

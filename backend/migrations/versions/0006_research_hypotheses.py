@@ -13,8 +13,8 @@ snapshot that produced it; pre-existing rows default to 'unknown'
 Revision ID: 0006_research_hypotheses
 Revises: 0005_kb_imports
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = "0006_research_hypotheses"
 down_revision = "0005_kb_imports"

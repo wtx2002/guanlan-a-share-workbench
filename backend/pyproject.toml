@@ -34,17 +34,13 @@ testpaths = ["tests"]
 # 单个测试超时上限（秒），与 CI 的 --timeout=120 一致；需 pytest-timeout。
 timeout = 120
 
-# Ruff 门禁（增量启用）：先卡语法错误（E9）与 pyflakes（F，未定义名、
-# 重复定义等）。存量问题暂豁免并注明，清理后应逐项收紧：
-# - F401/F841：存量未用 import/变量共 6 处（2026-12-03 盘点），
-#   清理后删除下面两行 ignore；
-# - I（import 排序）存量 26 处、E402 6 处、E731 3 处、B904 24 处，
-#   尚未纳入 select，待后端代码整理时一并开启（B008 是 FastAPI
-#   Query/Body 默认值惯用法，开启 B 时需单独豁免）。
+# Ruff 门禁（2026-12-04 lint 清理后锁定）：语法错误（E9）、
+# pyflakes（F）、import 排序（I）、raise-from（B904）、
+# import 位置（E402）、lambda 赋值（E731）全部 error，零豁免。
+# B008 是 FastAPI Query/Body 默认值惯用法，未纳入 select。
 [tool.ruff]
 target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E9", "F"]
-ignore = ["F401", "F841"]
+select = ["E9", "F", "I", "B904", "E402", "E731"]

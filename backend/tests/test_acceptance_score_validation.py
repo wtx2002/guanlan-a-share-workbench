@@ -9,8 +9,7 @@ os.environ["GUANLAN_DB"] = os.path.join(
     os.path.dirname(__file__), "test_guanlan.db")
 
 from app import database
-from app.services import (acceptance, analysis_card, kb_import,
-                          picks_history, score_validation)
+from app.services import acceptance, analysis_card, kb_import, picks_history, score_validation
 
 
 def _picks(items):
@@ -50,6 +49,7 @@ def test_performance_version_1_vs_2(tmp_path):
 
 def test_performance_api_version_param(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from app.api import research
     from app.main import app
     database.init_db(str(tmp_path / "t.db"))

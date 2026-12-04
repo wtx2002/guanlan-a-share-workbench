@@ -1,15 +1,17 @@
 """2026-12-03 deep-diagnosis Phase 0/1 regression tests."""
 from app.services import trading_calendar as tc
-from app.services.anomaly import (calc_limit_prices, detect, is_limit_up,
-                                  limit_pct, limit_ratio_pct)
+from app.services.anomaly import calc_limit_prices, detect, is_limit_up, limit_pct, limit_ratio_pct
 from app.services.backtest import run_backtest
 from app.services.capital import aggregate_institutions
 from app.services.evidence import story_key
 from app.services.financial import build_checks, is_financial_sector
 from app.services.market import MarketState
-from app.services.symbols import (code_to_symbol, is_index_symbol,
-                                  linked_stock_codes,
-                                  normalize_ashare_symbol)
+from app.services.symbols import (
+    code_to_symbol,
+    is_index_symbol,
+    linked_stock_codes,
+    normalize_ashare_symbol,
+)
 from app.sources import news as news_src
 
 

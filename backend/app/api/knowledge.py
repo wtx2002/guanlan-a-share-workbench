@@ -42,7 +42,7 @@ def knowledge_import(payload: dict = Body(...)):
             filename, payload.get("content_text"),
             payload.get("content_base64"))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     title = str(payload.get("title") or filename).strip()
     return database.kb_import_document(title, filename, fmt, digest,
                                        chunks)

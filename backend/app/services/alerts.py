@@ -77,7 +77,7 @@ def create(symbol, direction, price, name="", note="", stocks=None, trigger_mode
     try:
         price = float(price)
     except (TypeError, ValueError):
-        raise ValueError("price must be a number")
+        raise ValueError("price must be a number") from None
     if not math.isfinite(price) or price <= 0:
         raise ValueError("price must be positive")
     if not name and stocks:

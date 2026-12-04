@@ -1,9 +1,10 @@
 """In-process pub/sub for SSE. Collector threads publish; the SSE
 endpoint subscribes. Bounded queues: slow clients drop oldest events
 instead of blocking collectors."""
-import queue
 import logging
+import queue
 import threading
+
 logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()

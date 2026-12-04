@@ -137,9 +137,6 @@ def evaluate(board="short", date_from="", date_to="",
             else "insufficient_data")
         horizons[str(h)] = entry
 
-    usable = max((horizons[str(h)]["score"]["cohorts"]
-                  for h in picks_history.PERFORMANCE_HORIZONS),
-                 default=0)
     sufficient = any(horizons[str(h)]["status"] == "ok"
                      for h in picks_history.PERFORMANCE_HORIZONS)
     conclusion = None

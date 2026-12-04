@@ -3,8 +3,8 @@
 Revision ID: 0004_alert_trigger_meta
 Revises: 0003_price_alerts
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = "0004_alert_trigger_meta"
 down_revision = "0003_price_alerts"

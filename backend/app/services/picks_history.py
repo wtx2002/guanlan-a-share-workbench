@@ -3,7 +3,9 @@ dates, and render a daily bulletin (new entries / dropouts / rank moves).
 Merged concept from the turn21 package; implemented against this
 package's picks payload and SQLite layer.
 """
+import re as _re
 import time
+from datetime import date as _date_cls
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -168,10 +170,6 @@ def bulletin(date=None):
 # * Benchmark: caller-provided entry+prices keep the originalbasis;
 #   when neither is provided, index daily bars (default sh000001
 #   上证指数) are used and the source is named in the response.
-
-import re as _re
-from datetime import date as _date_cls
-from datetime import timedelta as _timedelta
 
 PERFORMANCE_HORIZONS = (1, 5, 20)
 KNOWN_HOLIDAYS = frozenset()

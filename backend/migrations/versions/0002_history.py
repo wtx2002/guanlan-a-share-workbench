@@ -4,8 +4,8 @@ notes linked to a stock symbol.
 Revision ID: 0002_history
 Revises: 0001_initial
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = "0002_history"
 down_revision = "0001_initial"

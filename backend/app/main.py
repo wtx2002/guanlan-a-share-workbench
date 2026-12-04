@@ -12,13 +12,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from . import config, database, state as _state_mod
+from . import config, database
+from . import state as _state_mod
 from .api import analysis, knowledge, market, research, system
+
 # Re-exported for tests / monkeypatching (same module objects).
 from .services import ai_analysis as ai  # noqa: F401
 from .services.collector_lock import CollectorLock
-from .state import apply_saved_summary, collector, collector_lock
-from .state import readonly_refresher, state  # noqa: F401
+from .state import apply_saved_summary, collector, collector_lock, readonly_refresher, state  # noqa: F401
 
 
 @asynccontextmanager
@@ -31,7 +32,7 @@ async def lifespan(_app):
         database.init_db(config.DB_PATH)
     finally:
         _init_lock.release()
-    state.anomalies = database.recent("anomaly_events", 100)
+    state.anomalies = database.today_anomalies(100)
     state.news = sorted(database.recent("news_events", 100),
                         key=lambda n: n.get("time", ""), reverse=True)
     saved = database.load_state("market_summary")

@@ -97,6 +97,7 @@ def parse_pdf(data):
             f"pdf too large: {len(data)} bytes > cap {MAX_PDF_BYTES}")
     try:
         import io
+
         from pypdf import PdfReader
         reader = PdfReader(io.BytesIO(data))
         if len(reader.pages) > MAX_PDF_PAGES:

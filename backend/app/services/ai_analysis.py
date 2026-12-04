@@ -35,9 +35,8 @@ Cached 60s per snapshot.
 
 Research aid only: not investment advice, never auto-trades.
 """
-import math
 import logging
-import re
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -48,9 +47,10 @@ from ..sources import news as news_src
 from ..sources import sina
 from . import capital as cap
 from . import evidence as ev
-from . import snapshot as snap
-logger = logging.getLogger(__name__)
 from . import knowledge as kb
+from . import snapshot as snap
+
+logger = logging.getLogger(__name__)
 
 DISCLAIMER = ("AI自动分析为知识库规则驱动的透明评分模型，融合行情、"
               "新闻催化、机构动向与量价信号，仅供研究参考，非投资建议；"

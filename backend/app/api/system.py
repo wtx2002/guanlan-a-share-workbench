@@ -8,10 +8,10 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
 from .. import database
+from ..services import acceptance as acceptance_svc
 from ..services import alerts as alert_svc
 from ..services import backtest as bt
 from ..services import events as event_bus
-from ..services import acceptance as acceptance_svc
 from ..services import ops as ops_svc
 from ..state import state
 
@@ -118,7 +118,7 @@ def list_alerts(include_triggered: bool = True, symbol: str = ""):
     try:
         items = alert_svc.listing(stocks, include_triggered, symbol)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     return {"items": items, "directions": list(alert_svc.DIRECTIONS),
             "disclaimer": alert_svc.DISCLAIMER}
 
@@ -134,7 +134,7 @@ def create_alert(payload: dict = Body(...)):
             note=str(payload.get("note") or ""), stocks=stocks,
             trigger_mode=str(payload.get("trigger_mode") or "touch"))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
 
 
 @router.delete("/api/v1/alerts/{alert_id}")
@@ -211,7 +211,7 @@ async def restore(request: Request):
     try:
         database.restore_backup_bytes(data)
     except ValueError as e:
-        raise HTTPException(400, f"invalid backup: {e}")
+        raise HTTPException(400, f"invalid backup: {e}") from e
     # Reload caches/cooldowns from restored DB.
     from ..state import collector
     try:
@@ -237,5 +237,5 @@ def stock_kline(code: str, count: int = Query(120, ge=30, le=800)):
     try:
         sym, bars, source = bt.fetch_daily(code, count)
     except Exception as e:
-        raise HTTPException(502, f"kline data failed: {e}")
+        raise HTTPException(502, f"kline data failed: {e}") from e
     return {"symbol": sym, "source": source, "bars": bars}

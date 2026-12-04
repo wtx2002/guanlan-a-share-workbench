@@ -7,10 +7,7 @@ from .. import database
 from ..services import backtest as bt
 from ..services import capital as cap
 from ..services import financial as fin
-from ..services import fund_flow
-from ..services import picks_history
-from ..services import score_validation
-from ..services import stock_search
+from ..services import fund_flow, picks_history, score_validation, stock_search
 from ..state import state
 
 router = APIRouter()
@@ -23,7 +20,7 @@ def capital_signals(force: bool = False):
     try:
         return cap.get_signals(stocks, force=force)
     except Exception as e:
-        raise HTTPException(502, f"capital data failed: {e}")
+        raise HTTPException(502, f"capital data failed: {e}") from e
 
 
 @router.get("/api/v1/capital/fund-flow/{code}")
@@ -36,7 +33,7 @@ def capital_fund_flow(code: str, force: bool = False):
     try:
         data = fund_flow.get_fund_flow(force=force)
     except Exception as e:
-        raise HTTPException(502, f"fund flow data failed: {e}")
+        raise HTTPException(502, f"fund flow data failed: {e}") from e
     row = (data.get("by_code") or {}).get(code6)
     return {"code": code6, "found": row is not None, "row": row,
             "source": data["source"], "basis": data["basis"],
@@ -62,7 +59,7 @@ def financial_check(code: str, force: bool = False):
     try:
         return fin.get_financial_check(code6, quote=quote, force=force)
     except Exception as e:
-        raise HTTPException(502, f"financial data failed: {e}")
+        raise HTTPException(502, f"financial data failed: {e}") from e
 
 
 # ---- M3: strategy lab backtest (research only, no auto trading) ----
@@ -82,7 +79,7 @@ def backtest(symbol: str, strategy: str = "ma_breakout",
         sym, bars, source = bt.fetch_daily(symbol, count)
         result = bt.run_backtest(bars, strategy, symbol=sym)
     except Exception as e:
-        raise HTTPException(502, f"backtest data failed: {e}")
+        raise HTTPException(502, f"backtest data failed: {e}") from e
     return {"symbol": sym, "source": source, **result}
 
 
@@ -133,7 +130,7 @@ def create_hypothesis(payload: dict = Body(...)):
     try:
         return database.create_hypothesis(**fields)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
 
 
 @router.get("/api/v1/research/hypotheses")
@@ -143,7 +140,7 @@ def list_hypotheses(symbol: str = "", code: str = "", status: str = "",
         items = database.list_hypotheses(
             symbol=symbol, code=code, status=status, limit=limit)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     return {"items": items,
             "statuses": list(database.HYPOTHESIS_STATUSES)}
 
@@ -164,7 +161,7 @@ def patch_hypothesis(hypothesis_id: int, payload: dict = Body(...)):
     try:
         item = database.update_hypothesis(hypothesis_id, **fields)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     if item is None:
         raise HTTPException(404, "hypothesis not found")
     return item
@@ -192,7 +189,7 @@ def _parse_prices_param(raw):
         parsed = json.loads(raw)
     except ValueError:
         raise HTTPException(
-            400, 'prices must be JSON like {"000001":[10.5,11.0]}')
+            400, 'prices must be JSON like {"000001":[10.5,11.0]}') from None
     if not isinstance(parsed, dict):
         raise HTTPException(400, "prices must be a JSON object by code")
     return parsed
@@ -213,7 +210,7 @@ def _parse_benchmark_param(raw):
     except ValueError:
         raise HTTPException(
             400, "benchmark_prices must be a JSON list or"
-                 " comma-separated numbers")
+                 " comma-separated numbers") from None
 
 
 def _board_performance(board, date, prices_by_code,
@@ -232,7 +229,7 @@ def _board_performance(board, date, prices_by_code,
             daily_fetcher=DAILY_FETCHER,
             benchmark_symbol=benchmark_symbol, version=version)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     if result is None:
         raise HTTPException(404, "no snapshot for date/board")
     return result
@@ -324,4 +321,4 @@ def picks_score_validation(board: str = "short", date_from: str = "",
             daily_fetcher=DAILY_FETCHER,
             benchmark_symbol=benchmark_symbol)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e

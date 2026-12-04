@@ -3,8 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from app.sources.sina import (parse_hq_batch, parse_node_page,
-                              parse_sector_table)
+from app.sources.sina import parse_hq_batch, parse_node_page, parse_sector_table
 
 
 def test_parse_node_page():

@@ -26,11 +26,9 @@ from .. import database
 from ..services import ai_analysis as ai
 from ..services import analysis_card as card_svc
 from ..services import capital as cap
-from ..services import financial as fin
 from ..services import evidence as evidence_svc
-from ..services import llm_report
-from ..services import picks_history
-from ..services import stock_search
+from ..services import financial as fin
+from ..services import llm_report, picks_history, stock_search
 from ..services import trend as trend_svc
 from ..state import state
 
@@ -136,7 +134,7 @@ def analysis_picks(force: bool = False,
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(502, f"analysis data failed: {e}")
+        raise HTTPException(502, f"analysis data failed: {e}") from e
 
 
 @router.post("/api/v1/analysis/picks/save")
@@ -144,7 +142,7 @@ def picks_save():
     try:
         return picks_history.save_all(_get_picks())
     except Exception as e:
-        raise HTTPException(502, f"analysis data failed: {e}")
+        raise HTTPException(502, f"analysis data failed: {e}") from e
 
 
 @router.get("/api/v1/analysis/picks/dates")
@@ -191,7 +189,7 @@ def picks_daily():
     try:
         picks_history.save_all(_get_picks())
     except Exception as e:
-        raise HTTPException(502, f"analysis data failed: {e}")
+        raise HTTPException(502, f"analysis data failed: {e}") from e
     return picks_history.bulletin()
 
 
@@ -207,9 +205,13 @@ def _card_context(code, name, moment):
     """Related anomalies/news from state, as-of filtered (news by
     max(published, first_seen) inside build_card / ev.as_of_filter)."""
     with state.lock:
-        anomalies = [a for a in state.anomalies if a.get("code") == code
+        from zoneinfo import ZoneInfo
+        day = (moment.astimezone(ZoneInfo("Asia/Shanghai")).date()
+               if moment is not None else None)
+        anomalies = [a for a in database.filter_day_anomalies(
+                         state.anomalies, day=day)
+                     if a.get("code") == code
                      and (moment is None
-                          or not a.get("ts")
                           or a["ts"] <= moment.timestamp())]
         from ..services.symbols import linked_stock_codes
         news = [n for n in state.news
@@ -384,7 +386,7 @@ def _build_card(symbol, as_of=None):
     try:
         identity = stock_search.resolve_stock(state, symbol)
     except Exception as e:
-        raise HTTPException(502, f"stock search failed: {e}")
+        raise HTTPException(502, f"stock search failed: {e}") from e
     if not identity:
         raise HTTPException(404, "stock not found in full-market listing")
     code = identity["code"]

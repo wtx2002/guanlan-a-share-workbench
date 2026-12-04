@@ -1,7 +1,9 @@
+import json as _json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from app.sources import news as news_mod
 from app.sources.news import score_item
 
 
@@ -33,9 +35,7 @@ def test_a_share_association_boost_only():
 
 
 # --- Extra public channels: announcements / IRM replies / rumors / social ---
-import json as _json
 
-from app.sources import news as news_mod
 
 
 def _fake_fetch_factory(responses):

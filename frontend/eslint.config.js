@@ -1,9 +1,9 @@
-// ESLint flat config（增量门禁）：JS/TS recommended + React Hooks 核心
-// 两条。存量问题先降为 warn 并在 CI 输出中可见，清理后收紧：
-// - @typescript-eslint/no-explicit-any：存量 any 较多，暂 warn；
-// - @typescript-eslint/no-unused-vars：存量 1 处未用 import
-//   （src/App.tsx 的 Pick，2026-12-03 盘点），暂 warn，清理后改 error；
-// - react-hooks/exhaustive-deps：暂 warn（recommended 默认即 warn）。
+// ESLint flat config（已锁定零警告，2026-12-04 lint 清理）：
+// JS/TS recommended + React Hooks 核心两条，any / 未用变量 /
+// exhaustive-deps 均为 error，package.json lint 带 --max-warnings 0。
+// 实测存量：any 0 处（charts 用 EChartsCoreOption），未用 import
+// 1 处已清；exhaustive-deps 有 5 处有意 disable（mount/tab effect，
+// 补齐依赖会引发重复请求/循环），逐处注释保留。
 // eslint-plugin-react-hooks v7 的 recommended 还含 React Compiler
 // 系列规则（set-state-in-effect、immutability 等），存量代码未适配，
 // 暂不整包启用，只开 rules-of-hooks（error）+ exhaustive-deps。
@@ -24,10 +24,10 @@ export default tseslint.config(
     },
     rules: {
       "react-hooks/rules-of-hooks": "error",
-      "react-hooks/exhaustive-deps": "warn",
-      "@typescript-eslint/no-explicit-any": "warn",
+      "react-hooks/exhaustive-deps": "error",
+      "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/no-unused-vars": [
-        "warn",
+        "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
       ],
     },

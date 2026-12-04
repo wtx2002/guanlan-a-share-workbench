@@ -19,7 +19,6 @@ if cfg.config_file_name is not None:
 
 
 def db_url():
-    url = cfg.get_main_option("sqlalchemy.url")
     # config.DB_PATH (env GUANLAN_DB) wins over the ini default.
     return "sqlite:///" + os.path.abspath(config.DB_PATH)
 

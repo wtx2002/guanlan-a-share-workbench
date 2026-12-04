@@ -8,8 +8,8 @@ sequence. Existing rows keep their id/payload and become version 1
 Revision ID: 0009_picks_versions
 Revises: 0008_evidence_archive
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = "0009_picks_versions"
 down_revision = "0008_evidence_archive"

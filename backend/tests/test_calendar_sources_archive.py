@@ -9,8 +9,7 @@ os.environ["GUANLAN_NO_COLLECT"] = "1"
 
 from app import database
 from app.collector import in_collect_window, in_trading_window
-from app.services import (evidence_archive, picks_history, snapshot,
-                          trading_calendar, trend)
+from app.services import evidence_archive, picks_history, snapshot, trading_calendar, trend
 
 TZ = ZoneInfo("Asia/Shanghai")
 

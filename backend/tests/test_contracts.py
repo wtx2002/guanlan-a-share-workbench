@@ -14,8 +14,7 @@ os.environ["GUANLAN_NO_COLLECT"] = "1"
 
 import pytest
 
-from app.services import analysis_card, boards
-from app.services import llm_report
+from app.services import analysis_card, boards, llm_report
 from app.services.collector_lock import CollectorLock
 from app.sources import sina
 
@@ -68,6 +67,7 @@ def test_constituents_invalid_code_rejected():
 
 def test_constituents_api_contract(monkeypatch):
     from fastapi.testclient import TestClient
+
     from app import main
     boards.clear_cache()
     monkeypatch.setattr(boards.sina, "fetch_board_constituents",

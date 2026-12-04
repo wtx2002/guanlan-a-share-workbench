@@ -38,7 +38,7 @@ def readonly_refresher(stop):
     plus periodic market summaries)."""
     while not stop.wait(5):
         try:
-            anomalies = database.recent("anomaly_events", 100)
+            anomalies = database.today_anomalies(100)
             news = sorted(database.recent("news_events", 100),
                           key=lambda n: n.get("time", ""), reverse=True)
             saved = database.load_state("market_summary")

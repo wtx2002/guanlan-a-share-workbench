@@ -11,7 +11,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["GUANLAN_NO_COLLECT"] = "1"
 
-from app.services import analysis_card, financial as fin
+from app.services import analysis_card
+from app.services import financial as fin
 
 QUOTE = {"symbol": "sh600601", "code": "600601", "name": "样本股",
          "price": 10.0, "pct": 1.0, "amount": 5e9,
