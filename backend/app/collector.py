@@ -16,9 +16,9 @@ from zoneinfo import ZoneInfo
 from . import config, database, resilience
 from .resilience import default_registry
 from .services import alerts as price_alerts
+from .services import briefing, trading_calendar, webhook
 from .services import events as event_bus
 from .services import snapshot as snap
-from .services import trading_calendar
 from .services.anomaly import detect
 from .sources import news as news_src
 from .sources import sina
@@ -85,6 +85,20 @@ class Collector:
             self.alerts = {}
         threading.Thread(target=self._market_loop, daemon=True).start()
         threading.Thread(target=self._news_loop, daemon=True).start()
+        threading.Thread(target=self._briefing_loop,
+                         daemon=True).start()
+
+    def _briefing_loop(self):
+        # 09:10/15:10 locked briefings (trading days). Runs
+        # outside the collect gate (09:10 is pre-open); generation
+        # is idempotent via UNIQUE(date, kind) and push is
+        # zero-request when no webhook is configured.
+        while not self._stop.is_set():
+            try:
+                briefing.run_due(self.state)
+            except Exception:
+                logger.warning("briefing loop failed", exc_info=True)
+            self._stop.wait(20)
 
     def stop(self):
         self._stop.set()
@@ -348,8 +362,15 @@ class Collector:
                                              indices)
         # 价格预警：每轮报价后评估触发（只提醒不下单），失败不拖垮采集。
         try:
-            for alert in price_alerts.evaluate(stocks, now_ts=now_ts, snapshot_id=report["snapshot_id"], quote_time=report["quote_time"]):
+            triggered = price_alerts.evaluate(
+                stocks, now_ts=now_ts,
+                snapshot_id=report["snapshot_id"],
+                quote_time=report["quote_time"])
+            for alert in triggered:
                 event_bus.publish("alert", alert)
+            # Optional Feishu/WeCom push; unconfigured = zero
+            # requests, failures circuit-broken in webhook service.
+            webhook.notify_alerts(triggered)
         except Exception:
             logger.warning("price alert evaluate failed", exc_info=True)
         event_bus.publish("market", {

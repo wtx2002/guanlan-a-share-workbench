@@ -1628,3 +1628,69 @@ def list_collector_rounds(date):
         row["ok"] = bool(row["ok"])
         out.append(row)
     return out
+
+
+# ---- locked daily briefings (09:10 / 15:10, hash-verified) ----
+
+def save_briefing(date, kind, generated_at, payload, content_hash,
+                  pushed=False):
+    """Insert one briefing; UNIQUE(date, kind) keeps the scheduler
+    idempotent. Returns the row id, or None when that day's
+    briefing already exists (already generated/locked)."""
+    with _lock:
+        cur = _db().execute(
+            "INSERT OR IGNORE INTO briefings"
+            "(date,kind,generated_at,payload,content_hash,pushed)"
+            " VALUES(?,?,?,?,?,?)",
+            (str(date)[:10], kind, generated_at,
+             json.dumps(payload, ensure_ascii=False, default=str),
+             content_hash, 1 if pushed else 0))
+        _db().commit()
+        # INSERT OR IGNORE leaves lastrowid stale on conflict;
+        # rowcount is the reliable inserted-or-not signal.
+        return cur.lastrowid if cur.rowcount else None
+
+
+def _briefing_row(r, with_payload=True):
+    out = {"id": r[0], "date": r[1], "kind": r[2],
+           "generated_at": r[3], "content_hash": r[5],
+           "pushed": bool(r[6])}
+    if with_payload:
+        out["payload"] = json.loads(r[4] or "null")
+    return out
+
+
+_BRIEFING_COLS = "id,date,kind,generated_at,payload,content_hash,pushed"
+
+
+def get_briefing(briefing_id):
+    with _read_guard():
+        row = _rdb().execute(
+            f"SELECT {_BRIEFING_COLS} FROM briefings WHERE id=?",
+            (briefing_id,)).fetchone()
+    return _briefing_row(row) if row else None
+
+
+def get_briefing_by_day(date, kind):
+    with _read_guard():
+        row = _rdb().execute(
+            f"SELECT {_BRIEFING_COLS} FROM briefings"
+            " WHERE date=? AND kind=?",
+            (str(date)[:10], kind)).fetchone()
+    return _briefing_row(row) if row else None
+
+
+def list_briefings(limit=30):
+    with _read_guard():
+        rows = _rdb().execute(
+            f"SELECT {_BRIEFING_COLS} FROM briefings"
+            " ORDER BY date DESC, kind LIMIT ?",
+            (max(1, min(int(limit), 200)),)).fetchall()
+    return [_briefing_row(r, with_payload=False) for r in rows]
+
+
+def mark_briefing_pushed(briefing_id):
+    with _lock:
+        _db().execute("UPDATE briefings SET pushed=1 WHERE id=?",
+                      (briefing_id,))
+        _db().commit()

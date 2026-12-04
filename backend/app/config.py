@@ -61,3 +61,12 @@ RESTORE_MAX_BYTES = _int_env("GUANLAN_RESTORE_MAX_BYTES",
 # contend for the same lock.
 COLLECTOR_LOCK_PATH = os.environ.get(
     "GUANLAN_COLLECTOR_LOCK", DB_PATH + ".collector.lock")
+
+
+# Optional Feishu/WeCom webhook push (price alerts + 09:10/15:10
+# briefings). Default empty URL = disabled, zero outbound requests.
+# Never commit a real webhook URL; set it only in the environment.
+WEBHOOK_URL = os.environ.get("GUANLAN_WEBHOOK_URL", "").strip()
+WEBHOOK_TYPE = os.environ.get(
+    "GUANLAN_WEBHOOK_TYPE", "feishu").strip().lower()
+WEBHOOK_TIMEOUT = _float_env("GUANLAN_WEBHOOK_TIMEOUT", 5.0)

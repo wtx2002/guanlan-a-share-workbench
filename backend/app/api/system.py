@@ -11,6 +11,7 @@ from .. import database
 from ..services import acceptance as acceptance_svc
 from ..services import alerts as alert_svc
 from ..services import backtest as bt
+from ..services import briefing as briefing_svc
 from ..services import events as event_bus
 from ..services import ops as ops_svc
 from ..state import state
@@ -173,6 +174,22 @@ def system_acceptance(date: str = ""):
     date = date or datetime.now(
         ZoneInfo("Asia/Shanghai")).date().isoformat()
     return acceptance_svc.summarize(date)
+
+
+@router.get("/api/v1/briefings")
+def list_briefings(limit: int = Query(30, ge=1, le=200)):
+    """Locked 09:10/15:10 briefings (metadata; hash per record)."""
+    return {"items": database.list_briefings(limit)}
+
+
+@router.get("/api/v1/briefings/{briefing_id}")
+def get_briefing(briefing_id: int):
+    record = database.get_briefing(briefing_id)
+    if record is None:
+        raise HTTPException(404, "briefing not found")
+    # Lock-and-verify: recompute SHA-256 over the stored payload.
+    record["hash_verified"] = briefing_svc.verify(record)
+    return record
 
 
 @router.get("/api/v1/push/digest")

@@ -38,6 +38,10 @@ services:
       GUANLAN_TUSHARE_TOKEN: ${GUANLAN_TUSHARE_TOKEN:-}
       GUANLAN_TUSHARE_QPS: ${GUANLAN_TUSHARE_QPS:-2.0}
       GUANLAN_TUSHARE_TIMEOUT: ${GUANLAN_TUSHARE_TIMEOUT:-15}
+      # 可选飞书/企微 webhook（默认空=零外发）
+      GUANLAN_WEBHOOK_URL: ${GUANLAN_WEBHOOK_URL:-}
+      GUANLAN_WEBHOOK_TYPE: ${GUANLAN_WEBHOOK_TYPE:-feishu}
+      GUANLAN_WEBHOOK_TIMEOUT: ${GUANLAN_WEBHOOK_TIMEOUT:-5}
     volumes:
       # 持久化 SQLite（含 .db / .db-wal / .db-shm / .collector.lock）
       - guanlan_data:/data

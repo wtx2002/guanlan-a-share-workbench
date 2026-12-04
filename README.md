@@ -314,6 +314,7 @@ a-share-workbench/
 - `GET /api/v1/system/selftest` 系统自检（数据库/行情新鲜度/采集器/数据源）
 - `GET /api/v1/push/digest?minutes=30&limit=10` 自选推送摘要（只含自选）
 - `GET /api/v1/system/backup` 下载在线备份；`POST /api/v1/system/restore` 上传恢复（校验后执行）
+- `GET /api/v1/briefings` / `GET /api/v1/briefings/{id}` 锁定简报（哈希验证）
 - `GET /api/v1/market/history` 涨跌家数分钟聚合；`GET /api/v1/stock/{code}/kline` 日K
 
 ## 数据库迁移（Alembic）
@@ -398,6 +399,61 @@ flat config）、`npm run typecheck`（tsc）。后端契约测试（固定样�
   配置后按 `GUANLAN_TUSHARE_QPS`（默认 2.0）限流 + 24h 缓存接入
   排雷红黄线，缺字段绝不编造。质押为全公司口径（非控股股东口径），
   详情中已注明。
+
+## 本地 MCP 底座 + Webhook 简报（2026-12-04）
+
+### MCP Server（只读，stdio）
+
+把观澜的本地投研数据暴露给任意 MCP 客户端（Claude Desktop/Code、
+Cursor 等），数据不出本机。手写 JSON-RPC 2.0 stdio 协议
+（`initialize`/`tools/list`/`tools/call`），零新依赖。
+只读工具：`market_snapshot`、`stock_quote`、`stock_card`
+（排雷核查+证据编号+降级锁）、`financial_check`、`watchlist`、
+`news_events`（带可信度、传闻标注未证实）、`knowledge_search`
+（带引用）、`picks`、`institution_signals`（量价推断非真实账户）。
+**不暴露任何写操作**：无自选/预警/笔记写入、无备份恢复、无下单。
+缺数据明示无数据，不编造。
+
+客户端配置示例（路径按本机仓库位置改）：
+
+```json
+{
+  "mcpServers": {
+    "guanlan": {
+      "command": "bash",
+      "args": ["/path/to/guanlan-a-share-workbench/scripts/guanlan-mcp.sh"],
+      "env": { "GUANLAN_DB": "/path/to/guanlan.db" }
+    }
+  }
+}
+```
+
+Windows 把 command 换成 `powershell`、args 换成
+`["-File", "C:\\path\\to\\scripts\\guanlan-mcp.ps1"]`。
+也可直接在 `backend/` 下跑 `python -m app.mcp_server`。
+进程启动时从 SQLite 载入采集器落库的市场摘要/异动/新闻；
+全市场实时报价以采集器快照为准，个股/财报/机构按需取数
+与 Web API 同口径。
+
+### Webhook 简报（飞书/企微，可选，默认关）
+
+```bash
+GUANLAN_WEBHOOK_URL=          # 默认空 = 关闭、零外发请求
+GUANLAN_WEBHOOK_TYPE=feishu   # feishu | wecom
+GUANLAN_WEBHOOK_TIMEOUT=5
+```
+
+配置后：价格预警触发即推送（只提醒不下单）；交易日 09:10
+盘前、15:10 盘后自动生成简报（指数/宽度/成交额、自选涨跌、
+快讯催化、排雷提示）并推送。发送走统一 HTTP 出口 + 独立熔断器
+（连续失败开路冷却、推送丢弃），失败不拖垮采集。webhook 地址
+即凭证，切勿提交进仓库。
+
+**复盘锁定**：简报生成时快照落库（`briefings` 表，
+`UNIQUE(date, kind)` 幂等）并存 canonical JSON 的 SHA-256；
+`GET /api/v1/briefings/{id}` 回读时重算哈希返回
+`hash_verified`，事后改内容即验不过——盘前判断不能事后
+改口。未配 webhook 时简报照常生成锁定、只是不外发。
 
 ## 已知限制
 
