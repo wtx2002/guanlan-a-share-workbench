@@ -24,6 +24,22 @@ def _int_env(name, default):
         return default
 
 
+def _float_env(name, default):
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Optional Tushare risk-factor provider (质押/解禁/研发资本化).
+# Zero-key compatible: token defaults empty, provider silently
+# skips and checks stay 无数据 under the downgrade lock. Never
+# commit a real token; set it only in the environment / .env.
+TUSHARE_TOKEN = os.environ.get("GUANLAN_TUSHARE_TOKEN", "")
+TUSHARE_QPS = _float_env("GUANLAN_TUSHARE_QPS", 2.0)
+TUSHARE_TIMEOUT = _float_env("GUANLAN_TUSHARE_TIMEOUT", 15.0)
+
+
 # Storage governance (diagnosis Phase 3). Retention days for the
 # high-volume event tables; <=0 disables pruning for that table
 # (keep forever). Pruning runs at collector start and once per

@@ -1,0 +1,55 @@
+services:
+  guanlan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 如需国内镜像加速，可取消下方注释或通过命令行 --build-arg 覆盖
+        # PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+        # NPM_REGISTRY: https://registry.npmmirror.com
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+    image: guanlan-a-share-workbench:latest
+    container_name: guanlan-workbench
+    restart: unless-stopped
+    ports:
+      - "${GUANLAN_HOST_PORT:-8000}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      GUANLAN_DB: /data/guanlan.db
+      GUANLAN_COLLECTOR_LOCK: /data/guanlan.db.collector.lock
+      GUANLAN_USE_PROXY: ${GUANLAN_USE_PROXY:-0}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+      GUANLAN_MARKET_INTERVAL: ${GUANLAN_MARKET_INTERVAL:-15}
+      GUANLAN_NEWS_INTERVAL: ${GUANLAN_NEWS_INTERVAL:-30}
+      GUANLAN_FORCE_COLLECT: ${GUANLAN_FORCE_COLLECT:-0}
+      GUANLAN_ANOMALY_RETENTION_DAYS: ${GUANLAN_ANOMALY_RETENTION_DAYS:-90}
+      GUANLAN_NEWS_RETENTION_DAYS: ${GUANLAN_NEWS_RETENTION_DAYS:-90}
+      GUANLAN_COLLECTOR_ROUNDS_RETENTION_DAYS: ${GUANLAN_COLLECTOR_ROUNDS_RETENTION_DAYS:-90}
+      GUANLAN_RESTORE_MAX_BYTES: ${GUANLAN_RESTORE_MAX_BYTES:-1073741824}
+      GUANLAN_LLM_ENABLED: ${GUANLAN_LLM_ENABLED:-0}
+      GUANLAN_LLM_API_KEY: ${GUANLAN_LLM_API_KEY:-}
+      GUANLAN_LLM_BASE_URL: ${GUANLAN_LLM_BASE_URL:-https://api.openai.com/v1}
+      GUANLAN_LLM_MODEL: ${GUANLAN_LLM_MODEL:-}
+      GUANLAN_LLM_TIMEOUT: ${GUANLAN_LLM_TIMEOUT:-30}
+      # 可选 Tushare 风险因子源（默认空=零密钥降级，不外发）
+      GUANLAN_TUSHARE_TOKEN: ${GUANLAN_TUSHARE_TOKEN:-}
+      GUANLAN_TUSHARE_QPS: ${GUANLAN_TUSHARE_QPS:-2.0}
+      GUANLAN_TUSHARE_TIMEOUT: ${GUANLAN_TUSHARE_TIMEOUT:-15}
+    volumes:
+      # 持久化 SQLite（含 .db / .db-wal / .db-shm / .collector.lock）
+      - guanlan_data:/data
+    # 优雅停止等待时间，避免 SQLite WAL checkpoint 被强杀
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/system/selftest"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+volumes:
+  guanlan_data:
+    driver: local

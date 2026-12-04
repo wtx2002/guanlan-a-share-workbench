@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .. import database
+from .. import database, resilience
 from . import alerts as alert_svc
 from . import knowledge as kb
 
@@ -88,7 +88,8 @@ def selftest(state, now_ts=None):
             "detail": ("全部正常" if not unhealthy else
                        f"{len(unhealthy)} 个数据源异常："
                        + "、".join(r["source"] for r in unhealthy)),
-            "items": rows})
+            "items": rows,
+            "breakers": resilience.all_breaker_snapshots()})
     except Exception as e:
         checks.append({"name": "sources", "ok": False,
                        "detail": f"{type(e).__name__}: {e}", "items": []})
@@ -101,8 +102,14 @@ def selftest(state, now_ts=None):
         checks.append({"name": "knowledge", "ok": False,
                        "detail": f"{type(e).__name__}: {e}", "entries": 0})
 
+    # Additive only: original ok/checked_at/checks unchanged and
+    # HTTP stays 200 (Docker HEALTHCHECK); degraded breakers
+    # surface as warnings, not a hard failure of the endpoint.
+    source_resilience = resilience.default_registry.selftest_report()
     return {"ok": all(c["ok"] for c in checks),
-            "checked_at": _now_iso(now_ts), "checks": checks}
+            "checked_at": _now_iso(now_ts), "checks": checks,
+            "source_resilience": source_resilience,
+            "warnings": source_resilience["warnings"]}
 
 
 def push_digest(state, minutes=30, limit=10, now_ts=None):

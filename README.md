@@ -114,8 +114,9 @@
 
 ## 环境要求
 
-- Windows 10/11
-- Python 3.11+（安装时勾选 Add to PATH）
+- Windows 10/11（`scripts\dev.ps1`），或 macOS / Linux
+  （`scripts/dev.sh`），或 Docker（见下「Docker 部署」）
+- Python 3.11+（Windows 安装时勾选 Add to PATH）
 - Node.js 20.19+ 或 22+（含 npm；jsdom/eslint 当前版本要求
   `^20.19.0 || ^22.13.0 || >=24`，脚本对低于 20.19 的 20.x 会提示）
 
@@ -149,6 +150,34 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1 -UseChinaMirror
 $env:GUANLAN_FORCE_COLLECT = "1"
 ```
 
+macOS / Linux 对应脚本（参数与 ps1 对齐，另有 `--hot` 热更新模式）：
+
+```bash
+./scripts/dev.sh            # --china-mirror / --force-install / --force-build
+./scripts/check.sh          # 同上，另有 --skip-install
+```
+
+## Docker 部署
+
+多阶段构建（node:22-alpine 构建前端 + python:3.11-slim 运行时，
+非 root 用户 `guanlan`，uvicorn 监听 8000）：
+
+```bash
+cp .env.example .env        # 按需改端口/可选密钥，勿提交 .env
+docker compose up -d --build
+# 浏览器打开 http://127.0.0.1:8000
+docker compose ps           # healthcheck 探活 /api/v1/system/selftest
+```
+
+- 数据持久化在命名卷 `guanlan_data:/data`（SQLite db/wal/shm 与
+  采集锁都在卷内；勿用 NFS/SMB 挂载 WAL 数据库）。
+- `TZ=Asia/Shanghai`、`GUANLAN_USE_PROXY=0`（默认直连，不走系统
+  代理；需代理时在 `.env` 改 1 并填 HTTP_PROXY/HTTPS_PROXY）。
+- `stop_grace_period: 15s` 给 SQLite WAL checkpoint 留优雅停止时间。
+- 构建加速：`PIP_INDEX_URL` / `NPM_REGISTRY` build-arg 可传国内镜像。
+- healthcheck 只探活 HTTP 可达（selftest 降级时仍返回 200）；
+  数据源健康细节看 `/api/v1/system/selftest` 与「数据源状态」页。
+
 ## 检查（lint + 测试 + 构建）
 
 ```powershell
@@ -168,14 +197,17 @@ vite build，但 tsc 每次都跑；`-ForceBuild` 强制重建）。
   （`uv pip compile --universal --python-version 3.11` 生成的跨平台锁，
   含 Windows 必需的 `tzdata`；dev 锁在运行时锁约束下生成，版本一致）。
   改依赖时三处一起改并重新生成两份锁，勿只改一处。
-- `.github/workflows/ci.yml`：push/PR 时在 Ubuntu/Windows 上跑
-  ruff + pytest（Python 3.11/3.12）与 eslint + tsc + vitest + build
-  （Node 20）。**注意：当前 GitHub App 集成无 workflows 权限，
+- `.github/workflows/ci.yml` 三 job：backend（Ubuntu/Windows ×
+  Python 3.11/3.12，ruff + pytest）、frontend（Ubuntu/Windows，
+  eslint + tsc + vitest + build，Node 20）、docker-smoke（构建镜像
+  并启动容器探活 selftest）。**注意：当前 GitHub App 集成无 workflows 权限，
   该文件只能本地留存，需仓库所有者用带 workflow 权限的凭据手动
   推送后才会在 GitHub 上运行。**
-- ruff/eslint 为增量门禁：存量问题（ruff 未用 import/变量 6 处、
-  eslint 未用 import 1 处、any/exhaustive-deps 等）暂以 ignore/warn
-  豁免并在配置文件注释中注明，清理后应逐项收紧。
+- ruff/eslint 已锁定零警告（2026-12-04 lint 清理）：ruff
+  select=[E9,F,I,B904,E402,E731] 无 ignore；eslint any/未用变量/
+  exhaustive-deps 均为 error 且 lint 带 `--max-warnings 0`
+  （5 处有意 exhaustive-deps disable 逐处注释保留；React Compiler
+  系列规则暂不全开）。
 
 ## 手动启动（不用脚本）
 
@@ -306,6 +338,29 @@ $env:GUANLAN_LLM_BASE_URL = "https://api.openai.com/v1"  # 默认值；远程必
 flat config）、`npm run typecheck`（tsc）。后端契约测试（固定样本、
 不访问网络）在 `backend/tests/test_contracts.py`。
 `scripts/check.ps1` 一并跑全部检查。
+
+## 数据源韧性与可选 Tushare（2026-12-04）
+
+设计文档：`docs/data-source-resilience-design.md`。已落地：
+
+- `http_client` 仅幂等 GET 有界短重试：超时 / RemoteProtocolError /
+  502/503/504 最多重试 2 次（0.3s/0.8s + 抖动）；401/403/404/429
+  与非 GET 永不重试。
+- 契约校验（`backend/app/resilience.py`）：新浪批量（sh/sz/bj 前缀、
+  字段 ≥32、有效价 ≥95%）、腾讯日 K 结构、东财 H5 降级判定。
+  漂移抛 `ContractDriftError` 并附截断样本头，不解析垃圾数据。
+- 每数据源独立熔断器 CLOSED/OPEN/HALF_OPEN：连续 3 次失败或单次
+  漂移/403/429 开路，冷却 60→180→600s（漂移 1800s），半开单探针。
+  新浪批量熔断时自动走分页列表，新闻单渠道熔断不拖死其余渠道，
+  东财 H5 熔断时降级 stale/空态标注。健康输出
+  （`/api/v1/system/sources`、selftest）带 `error_type` /
+  `breaker_state` / `sample_payload_head`。
+- 可选 Tushare 风险因子（质押/30 天解禁/研发资本化，
+  `backend/app/services/risk_factors.py`）：`GUANLAN_TUSHARE_TOKEN`
+  默认空 = 零密钥静默跳过、不发请求、检查保持「无数据」降级锁；
+  配置后按 `GUANLAN_TUSHARE_QPS`（默认 2.0）限流 + 24h 缓存接入
+  排雷红黄线，缺字段绝不编造。质押为全公司口径（非控股股东口径），
+  详情中已注明。
 
 ## 已知限制
 

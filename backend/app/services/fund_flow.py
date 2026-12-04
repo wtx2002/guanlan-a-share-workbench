@@ -30,7 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .. import http_client
+from .. import http_client, resilience
+from ..resilience import ContractDriftError, ContractValidator
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,14 @@ def fetch_all(fetcher=None, page_size=PAGE_SIZE,
     tops are computed from what was fetched and labelled as such
     via the complete flag — never silently presented as full."""
     fetcher = fetcher or fetch_page
-    total, rows = parse_page(fetcher(1, page_size))
+    first_payload = fetcher(1, page_size)
+    verdict = ContractValidator.validate_eastmoney_h5(first_payload)
+    if not verdict["ok"] and not verdict["rows"]:
+        # Shape drift with nothing usable: degrade via caller
+        # (stale cache / empty section), never fabricate rows.
+        raise ContractDriftError(
+            f"eastmoney H5 contract degraded: {verdict['reasons']}")
+    total, rows = parse_page(first_payload)
     if total <= 0 or not rows:
         raise RuntimeError(f"fund flow empty: total={total}")
     pages = math.ceil(total / page_size)
@@ -168,7 +176,9 @@ def fetch_all(fetcher=None, page_size=PAGE_SIZE,
         "stale": False,
         "total": total,
         "fetched": len(by_code),
-        "complete": not missing,
+        "complete": not missing and verdict["ok"],
+        "degraded": bool(missing) or not verdict["ok"],
+        "contract_reasons": verdict["reasons"],
         "missing_pages": sorted(missing),
         "errors": errors,
         "main_inflow_top": [_top_row(r) for r in ranked[:top]],
@@ -191,7 +201,7 @@ def section(data):
 def empty_section(error):
     return {"source": SOURCE, "basis": BASIS, "updated_at": "",
             "stale": False, "total": 0, "fetched": 0,
-            "complete": False, "missing_pages": [],
+            "complete": False, "degraded": True, "missing_pages": [],
             "errors": {}, "error": str(error),
             "main_inflow_top": [], "main_outflow_top": [],
             "by_code_count": 0}
@@ -201,18 +211,30 @@ def get_fund_flow(force=False, fetcher=None):
     """Cached (300s) full fund flow incl. by_code map. On fetch
     failure serve the stale cache labelled stale=True; with no
     cache the exception propagates for the caller to label."""
+    breaker = resilience.get_breaker("eastmoney_h5")
     with _lock:
         fresh = _cache["data"] and \
             time.time() - _cache["ts"] < CACHE_TTL
         if fresh and not force:
             return _cache["data"]
+        if fetcher is None and not breaker.allow():
+            if _cache["data"]:
+                return {**_cache["data"], "stale": True,
+                        "degraded": True}
+            raise resilience.CircuitOpenError(
+                "eastmoney_h5 circuit OPEN")
         try:
             data = fetch_all(fetcher=fetcher)
-        except Exception:
+        except Exception as e:
+            if fetcher is None:
+                breaker.record_failure(e)
             logger.warning("fund flow fetch failed", exc_info=True)
             if _cache["data"]:
-                return {**_cache["data"], "stale": True}
+                return {**_cache["data"], "stale": True,
+                        "degraded": True}
             raise
+        if fetcher is None:
+            breaker.record_success()
         _cache.update(ts=time.time(), data=data)
         return data
 

@@ -309,12 +309,30 @@ def fetch_all_news(min_score=4):
     """
     items, errors = [], {}
     sources = _sources()
+    from ..resilience import ContractValidator, default_registry
+
+    def run_channel(name, fn):
+        # Per-channel breaker + contract validator; fallback is
+        # an empty list so one dead channel never blocks others.
+        return default_registry.execute_with_resilience(
+            f"news_{name}", fn,
+            validator=lambda data: ContractValidator
+            .validate_news_channel_items(data, name),
+            fallback_fn=lambda: [])
+
     with ThreadPoolExecutor(max_workers=len(sources)) as ex:
-        futures = {name: ex.submit(fn) for name, fn in sources}
+        futures = {name: ex.submit(run_channel, name, fn)
+                   for name, fn in sources}
         for name, fut in futures.items():
             try:
-                items.extend(fut.result(timeout=20))
-            except Exception as e:  # one source down must not kill others
+                channel_items, meta = fut.result(timeout=20)
+                items.extend(channel_items)
+                if meta["degraded"]:
+                    errors[name] = (
+                        "CircuitOpenError: breaker OPEN"
+                        if meta["short_circuited"] else
+                        meta.get("reason") or "degraded")
+            except Exception as e:  # timeout etc: isolate channel
                 errors[name] = f"{type(e).__name__}: {e}"
     from ..services.evidence import is_clarification_denial, story_key
     seen, out = set(), []

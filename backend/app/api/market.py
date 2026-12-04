@@ -41,7 +41,7 @@ def quotes(sort: str = "pct", direction: str = "desc",
         try:
             items = stock_search.search_stocks(state, q, limit=page_size)
         except Exception as e:
-            raise HTTPException(502, f"stock search failed: {e}")
+            raise HTTPException(502, f"stock search failed: {e}") from e
         return {"total": len(items), "page": 1, "items": items}
     with state.lock:
         rows = list(state.stocks.values())
@@ -57,7 +57,7 @@ def stock_detail(symbol: str):
     try:
         row = stock_search.resolve_stock(state, symbol)
     except Exception as e:
-        raise HTTPException(502, f"stock search failed: {e}")
+        raise HTTPException(502, f"stock search failed: {e}") from e
     if not row:
         raise HTTPException(404, "stock not found in full-market listing")
     code = row["code"]
@@ -85,10 +85,10 @@ def board_constituents(code: str, force: bool = False):
         return boards_svc.get_constituents(code, board_meta=meta,
                                            force=force)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         # No cache to fall back on: say so, never invent constituents.
-        raise HTTPException(502, f"board constituents failed: {e}")
+        raise HTTPException(502, f"board constituents failed: {e}") from e
 
 
 @router.get("/api/v1/ready")
@@ -116,7 +116,8 @@ def movers(limit: int = Query(10, ge=1, le=50)):
 @router.get("/api/v1/anomalies")
 def anomalies(limit: int = Query(50, ge=1, le=100)):
     with state.lock:
-        return {"items": state.anomalies[:limit]}
+        items = database.filter_day_anomalies(state.anomalies)
+    return {"items": items[:limit]}
 
 
 @router.get("/api/v1/anomalies/history")
@@ -144,7 +145,9 @@ def events(limit: int = Query(50, ge=1, le=100)):
 
 @router.get("/api/v1/system/sources")
 def sources():
+    from .. import resilience
     return {"items": database.health_rows(),
+            "breakers": resilience.all_breaker_snapshots(),
             "market_updated_at": state.updated_at,
             "news_updated_at": state.news_updated_at,
             "collector_role": state.collector_role,

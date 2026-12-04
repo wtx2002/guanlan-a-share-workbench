@@ -30,11 +30,22 @@ Semantics preserved from the urllib era:
   breaking collection. A failed httpx request itself is NOT retried
   via urllib: that would double the timeout and mask the failure;
   callers keep their existing per-source fallback handling.
+
+Retry policy (2026-12-04 resilience upgrade): idempotent GETs only,
+at most 2 retries (3 attempts) with 0.3s / 0.8s backoff + jitter,
+and only for timeouts, RemoteProtocolError, and HTTP 502/503/504.
+401/403/404/429 (auth / forbidden / not-found / rate-limited) and
+every non-GET are never retried: repeating them cannot help and a
+429 retry would worsen rate limiting.
 """
 import logging
 import os
+import random
 import threading
+import time
 import urllib.request
+
+from . import resilience
 
 logger = logging.getLogger(__name__)
 
@@ -117,9 +128,23 @@ def _urllib_bytes(method, url, timeout, headers, data):
         return resp.read()
 
 
-def request_bytes(method, url, timeout=12, headers=None, data=None):
-    """One HTTP request -> response body bytes. Raises on transport
-    failure and on HTTP error status (urllib-compatible)."""
+RETRY_BACKOFFS = (0.3, 0.8)  # seconds, + up to 0.1s jitter each
+RETRYABLE_STATUSES = {502, 503, 504}
+NEVER_RETRY_STATUSES = {401, 403, 404, 429}
+_sleep = time.sleep  # injectable for tests
+
+
+def _retryable(method, exc):
+    if str(method or "").upper() != "GET":
+        return False
+    status = resilience.http_status_of(exc)
+    if status is not None:
+        return status in RETRYABLE_STATUSES
+    return resilience.classify_error(exc) in (
+        resilience.ERROR_TIMEOUT, resilience.ERROR_REMOTE_PROTOCOL)
+
+
+def _request_once(method, url, timeout, headers, data):
     try:
         import httpx  # noqa: F401
     except ImportError:
@@ -130,6 +155,26 @@ def request_bytes(method, url, timeout=12, headers=None, data=None):
                                  content=data, timeout=timeout)
     resp.raise_for_status()
     return resp.content
+
+
+def request_bytes(method, url, timeout=12, headers=None, data=None):
+    """One HTTP request -> response body bytes. Raises on transport
+    failure and on HTTP error status (urllib-compatible). GETs get
+    the bounded retry policy documented at module top."""
+    attempt = 0
+    while True:
+        try:
+            return _request_once(method, url, timeout, headers, data)
+        except Exception as exc:
+            if attempt >= len(RETRY_BACKOFFS) \
+                    or not _retryable(method, exc):
+                raise
+            delay = RETRY_BACKOFFS[attempt] + random.uniform(0, 0.1)
+            logger.warning(
+                "retrying GET %s after %s (attempt %d, %.2fs)",
+                url, resilience.classify_error(exc), attempt + 1, delay)
+            _sleep(delay)
+            attempt += 1
 
 
 def request_text(method, url, timeout=12, headers=None, data=None,

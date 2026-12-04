@@ -272,12 +272,28 @@ def recent(table, limit=50):
 
 
 def health_rows():
+    """Persisted health + live breaker state (error_type /
+    breaker_state). Breakers are in-process; a source with no
+    breaker activity reports CLOSED and classifies its stored
+    last_error text. No schema change."""
+    from . import resilience
     with _read_guard():
         rows = _rdb().execute(
             "SELECT source,ok,last_success,last_error,latency_ms"
             " FROM source_health").fetchall()
-    return [{"source": r[0], "ok": bool(r[1]), "last_success": r[2],
-             "last_error": r[3], "latency_ms": r[4]} for r in rows]
+    out = []
+    for r in rows:
+        snap = resilience.breaker_snapshot(r[0])
+        out.append({
+            "source": r[0], "ok": bool(r[1]), "last_success": r[2],
+            "last_error": r[3], "latency_ms": r[4],
+            "error_type": snap["error_type"] or (
+                resilience.classify_error_text(r[3])
+                if not r[1] else None),
+            "breaker_state": snap["breaker_state"],
+            "consecutive_failures": snap["consecutive_failures"],
+            "retry_after_secs": snap["retry_after_secs"]})
+    return out
 
 
 def list_notes(limit=100, symbol=""):
@@ -431,6 +447,35 @@ def _day_bounds(date_str):
     return int(start.timestamp()), int((start + timedelta(days=1)).timestamp())
 
 
+def filter_day_anomalies(items, day=None):
+    """Keep only anomalies whose ts falls on `day` (Asia/Shanghai).
+
+    Default day is today in Asia/Shanghai. Items without a usable ts
+    are dropped: an undated record must never be shown as today's.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Asia/Shanghai")
+    target = day or datetime.now(tz).date()
+    out = []
+    for a in items or []:
+        ts = a.get("ts")
+        try:
+            if ts and datetime.fromtimestamp(float(ts), tz).date() == target:
+                out.append(a)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+    return out
+
+
+def today_anomalies(limit=100):
+    """Today's (Asia/Shanghai) persisted anomalies, newest first."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return anomaly_history(date=today, limit=limit)
+
+
 def anomaly_history(date="", kind="", code="", limit=200):
     sql = "SELECT id,ts,payload FROM anomaly_events WHERE 1=1"
     args = []
@@ -483,7 +528,8 @@ def anomaly_stats(date="", kind=""):
         row["count"] += 1
         if it.get("pct") is not None:
             row["max_pct"] = max(row["max_pct"] or -999, it["pct"])
-    top = lambda b: sorted(b.values(), key=lambda r: -r["count"])[:15]
+    def top(b):
+        return sorted(b.values(), key=lambda r: -r["count"])[:15]
     return {"date": date or None, "total": len(items), "by_kind": by_kind,
             "top_stocks": top(stocks), "top_sectors": top(sectors)}
 
@@ -768,7 +814,7 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
             "window_minutes": window_minutes}
     if moment_str is None:
         return {}, meta
-    from datetime import datetime, timedelta
+    from datetime import datetime
     moment_dt = datetime.strptime(moment_str, "%Y-%m-%d %H:%M:%S")
     day_start = moment_dt.replace(hour=0, minute=0, second=0)
     with _read_guard():

@@ -13,12 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, database
+from . import config, database, resilience
+from .resilience import default_registry
+from .services import alerts as price_alerts
 from .services import events as event_bus
-from .services.anomaly import detect
 from .services import snapshot as snap
 from .services import trading_calendar
-from .services import alerts as price_alerts
+from .services.anomaly import detect
 from .sources import news as news_src
 from .sources import sina
 
@@ -141,14 +142,21 @@ class Collector:
                 "received": None, "expected": None, "quote_time": "",
                 "collected_at": "", "quote_lag_secs": None,
                 "trading_phase": "", "error": ""}
+            breaker = resilience.get_breaker("sina_market")
             try:
+                if not breaker.allow():
+                    raise resilience.CircuitOpenError(
+                        "sina_market circuit OPEN "
+                        f"(retry_after={breaker.snapshot()['retry_after_secs']}s)")
                 self._collect_market()
                 fails = 0
+                breaker.record_success()
                 self._round["ok"] = True
                 database.save_health("sina_market", True, int(time.time()),
                                      latency_ms=int((time.time() - started) * 1000))
             except Exception as e:
                 fails += 1
+                breaker.record_failure(e)
                 self._round["error"] = f"{type(e).__name__}: {e}"[:300]
                 database.save_health("sina_market", False, int(time.time()),
                                      error=f"{type(e).__name__}: {e}")
@@ -178,23 +186,41 @@ class Collector:
         _f_idx = _pool.submit(sina.fetch_indices)
         symbols, cache_ts = database.load_symbols()
         rows, expected, expected_total = [], None, None
+        batch_breaker = resilience.get_breaker("sina_batch")
         if symbols and now_ts - cache_ts <= 36 * 3600:
             expected = symbols
             if self._round is not None:
                 self._round["source_path"] = "batch"
-            try:
-                rows = sina.fetch_quotes_batch(symbols)
-            except Exception as e:
-                logger.warning("batch quotes failed, paginated fallback", exc_info=True)
+            # execute_with_resilience: drift/403/429 opens
+            # sina_batch immediately, short_circuit skips the
+            # batch; either way rows=[] and the checked paginated
+            # listing below serves the round (if that also fails,
+            # the round raises and the last snapshot is reused).
+            rows, batch_meta = \
+                default_registry.execute_with_resilience(
+                    "sina_batch",
+                    lambda: sina.fetch_quotes_batch(symbols),
+                    fallback_fn=lambda: [])
+            if batch_meta["degraded"]:
+                logger.warning(
+                    "batch quotes degraded %s, paginated fallback",
+                    batch_meta)
                 if self._round is not None:
                     self._round["fallback_reason"] = (
-                        f"batch_failed:{type(e).__name__}: {e}")[:300]
+                        "sina_batch_circuit_open"
+                        if batch_meta["short_circuited"] else
+                        f"batch_failed:{batch_meta.get('reason', '')}"
+                    )[:300]
                 rows = []
             report = snap.validate_snapshot(
                 rows, expected_symbols=expected,
                 prev_quote_time=self.state.quote_time,
                 collected_at=collected) if rows else None
             if report is not None and not report["ok"]:
+                batch_breaker.record_failure(
+                    resilience.ERROR_TRANSPORT,
+                    "batch snapshot rejected:"
+                    + ",".join(report["reasons"]))
                 logger.warning("batch snapshot rejected %s, paginated fallback",
                                report["reasons"])
                 if self._round is not None:
@@ -207,7 +233,9 @@ class Collector:
                 self._round["source_path"] = "paginated_fallback"
                 if not self._round.get("fallback_reason"):
                     self._round["fallback_reason"] = (
-                        "no_symbol_cache_or_batch_empty")
+                        "sina_batch_circuit_open"
+                        if batch_breaker.state == resilience.OPEN
+                        else "no_symbol_cache_or_batch_empty")
             rows, expected_total = sina.fetch_symbol_list_checked("hs_a")
             expected = None
             report = snap.validate_snapshot(
@@ -341,7 +369,12 @@ class Collector:
                 self._stop.wait(20)
                 continue
             started = time.time()
+            breaker = resilience.get_breaker("news")
             try:
+                if not breaker.allow():
+                    raise resilience.CircuitOpenError(
+                        "news circuit OPEN "
+                        f"(retry_after={breaker.snapshot()['retry_after_secs']}s)")
                 items, errors = news_src.fetch_all_news()
                 now_ts = int(time.time())
                 now_str = datetime.fromtimestamp(
@@ -370,6 +403,14 @@ class Collector:
                 for it in items:
                     if it.get("hash") not in known:
                         event_bus.publish("news", it)
+                if errors and not items and len(errors) >= 7:
+                    breaker.record_failure(
+                        resilience.ERROR_TRANSPORT,
+                        "; ".join(f"{k}:{v}" for k, v in errors.items()))
+                else:
+                    # Partial channel failure / quiet period: the
+                    # news line itself is alive.
+                    breaker.record_success()
                 database.save_health(
                     "news", not errors, now_ts,
                     error="; ".join(f"{k}:{v}" for k, v in errors.items()),
@@ -379,6 +420,7 @@ class Collector:
                 fails = 0 if items or len(errors) < 7 else fails + 1
             except Exception as e:
                 fails += 1
+                breaker.record_failure(e)
                 database.save_health("news", False, int(time.time()),
                                      error=f"{type(e).__name__}: {e}")
             wait = config.NEWS_INTERVAL

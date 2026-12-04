@@ -134,9 +134,9 @@ def test_batch_defaults_800x16(monkeypatch):
     def fake_fetch(url, timeout=12, encoding="gbk"):
         seen.setdefault("urls", []).append(url)
         syms = url.split("list=")[1].split(",")
-        return "\n".join(
-            f'var hq_str_{s}="测试,10,10,10.5,10.6,9.9,0,0,1000,1000000";'
-            for s in syms)
+        fields = ",".join(["测试", "10", "10", "10.5", "10.6", "9.9"]
+                          + ["0"] * 24 + ["2026-12-04", "10:00:00", "00"])
+        return "\n".join(f'var hq_str_{s}="{fields}";' for s in syms)
 
     monkeypatch.setattr(sina, "fetch_text", fake_fetch)
     symbols = [{"symbol": f"sh600{i:03d}", "code": f"600{i:03d}",

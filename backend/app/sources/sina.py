@@ -13,6 +13,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import http_client
+from ..resilience import ContractValidator
+
 logger = logging.getLogger(__name__)
 
 HEADERS = {
@@ -236,8 +238,12 @@ def fetch_quotes_batch(symbols, batch_size=800, workers=16):
 
     def get(batch):
         url = "https://hq.sinajs.cn/list=" + ",".join(b["symbol"] for b in batch)
-        return parse_hq_batch(fetch_text(url, timeout=10),
-                              {b["symbol"]: b for b in batch})
+        text = fetch_text(url, timeout=10)
+        # Contract: prefix / >=32 fields / >=95% valid prices.
+        # Drift raises ContractDriftError; collector falls back to
+        # the paginated listing and the breaker quarantines.
+        ContractValidator.validate_sina_hq_batch(text)
+        return parse_hq_batch(text, {b["symbol"]: b for b in batch})
 
     rows = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -248,7 +254,9 @@ def fetch_quotes_batch(symbols, batch_size=800, workers=16):
 
 def fetch_indices():
     url = "https://hq.sinajs.cn/list=" + ",".join(INDEX_SYMBOLS)
-    return parse_hq_batch(fetch_text(url, timeout=10))
+    text = fetch_text(url, timeout=10)
+    ContractValidator.validate_sina_hq_batch(text)
+    return parse_hq_batch(text)
 
 
 def fetch_sectors():

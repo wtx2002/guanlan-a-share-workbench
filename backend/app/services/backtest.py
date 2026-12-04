@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import statistics
+
 logger = logging.getLogger(__name__)
 
 HEADERS = {"User-Agent": "Mozilla/5.0 Chrome/126",
@@ -112,6 +113,9 @@ def parse_tencent(text, symbol, adjusted=True):
     (indicator series, flagged adjusted); adjusted=False reads the
     raw day series and fills raw_* execution fields. Volume is
     normalised to shares (see tencent_volume_to_shares)."""
+    from ..resilience import ContractValidator
+    ContractValidator.validate_tencent_kline(text, symbol,
+                                             adjusted=adjusted)
     data = json.loads(text)
     node = (data.get("data") or {}).get(symbol) or {}
     rows = node.get("qfqday") if adjusted else node.get("day")
@@ -178,6 +182,11 @@ def fetch_daily(symbol, count=320):
     date; only when Sina also fails do bars stay adjusted-only
     (tencent_qfq_only, stated in the source) and never fill."""
     sym = normalize_symbol(symbol)
+    from .. import resilience
+    breaker = resilience.get_breaker("tencent_kline")
+    if not breaker.allow():
+        logger.warning("tencent kline breaker OPEN, sina fallback")
+        return sym, _fetch_sina_daily(sym, count), "sina"
     try:
         qfq_text = _fetch(
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
@@ -211,8 +220,10 @@ def fetch_daily(symbol, count=320):
                 source = "tencent_qfq+sina_raw"
             else:
                 source = "tencent_qfq_only"
+            breaker.record_success()
             return sym, bars, source
-    except Exception:
+    except Exception as e:
+        breaker.record_failure(e)
         logger.warning("tencent kline failed, falling back to sina", exc_info=True)
     return sym, _fetch_sina_daily(sym, count), "sina"
 

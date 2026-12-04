@@ -181,8 +181,9 @@ def _direction(before, after, num_text):
     if num_text.strip().startswith("+"):
         return "up"
     # Neutral compounds (涨跌/增减/升降) assert no direction.
-    clean = lambda s: re.sub(r"涨跌幅|涨跌|增减|升降",
-                             lambda m: " " * len(m.group(0)), s)
+    def clean(s):
+        return re.sub(r"涨跌幅|涨跌|增减|升降",
+                      lambda m: " " * len(m.group(0)), s)
     before, after = clean(before), clean(after)
     best = None  # (distance, direction); nearest word to the number
     for direction, words in _DIRECTION_WORDS:
@@ -695,7 +696,7 @@ def build_card(quote, financial=None, news=None, anomalies=None,
                            "可左侧分批、单笔风险1%-2%"}
     # ---- 红黄线裁决 + 数据缺失降级锁 ----
     red_names = ("商誉/净资产（红黄线）", "近3年现金流覆盖（红黄线）",
-                 "退市/ST红线")
+                 "质押/解禁/研发资本化（红黄线）", "退市/ST红线")
     red_hit = [i["name"] for i in fin_items
                if i.get("name") in red_names
                and i.get("status") == "bad"]
@@ -754,7 +755,8 @@ def build_report(card):
     缺数据明说，不编造。
     """
     ev_ids = [e["id"] for e in card["evidence"]]
-    cite = lambda *ids: "".join(f"[{i}]" for i in ids if i in ev_ids)
+    def cite(*ids):
+        return "".join(f"[{i}]" for i in ids if i in ev_ids)
     fin_ids = [e["id"] for e in card["evidence"] if e["kind"] == "financial"]
     news_ids = [e["id"] for e in card["evidence"] if e["kind"] == "news"]
     cap_ids = [e["id"] for e in card["evidence"] if e["kind"] == "capital"]

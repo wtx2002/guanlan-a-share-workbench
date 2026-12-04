@@ -229,7 +229,8 @@ def is_financial_sector(name, quote=None):
     return any(w in str(name or "") for w in _FINANCIAL_NAME_WORDS)
 
 
-def build_checks(main, cash, balance, quote=None):
+def build_checks(main, cash, balance, quote=None, code=None,
+                 risk_provider=None):
     """Pure rule layer (unit-testable). Rows newest-first."""
     checks = []
     if not main:
@@ -544,11 +545,13 @@ def build_checks(main, cash, balance, quote=None):
             "近3年现金流覆盖（红黄线）", "无数据",
             f"年报期对齐数据不足3年（现有{len(years)}年），不编造",
             "fundamental-03"))
-    checks.append(_check(
-        "质押/解禁/研发资本化（红黄线）", "无数据",
-        "控股股东质押率、30天内解禁、研发资本化率未接入数据源，"
-        "红黄线（质押>70%红线、50%-70%黄线等）暂无法定量核查，"
-        "不编造", "fundamental-01"))
+    # 质押/解禁/研发资本化：可插拔 RiskFactorProvider（Tushare
+    # 可选）。无 token 静默跳过 -> 无数据 + 降级锁，绝不编造；
+    # as_of 历史回放不传 code，避免当前数据穿越回过去。
+    from . import risk_factors
+    _rf = risk_factors.risk_factor_check(code, provider=risk_provider)
+    checks.append(_check(_rf["name"], _rf["label"], _rf["detail"],
+                         "fundamental-01"))
 
     q = quote or {}
     pe, pb = _n(q.get("per")), _n(q.get("pb"))
@@ -622,7 +625,8 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
         if rows is not None:
             _with_wiring(cached, build_checks(
                 rows.get("main") or [], rows.get("cash") or [],
-                rows.get("balance") or [], quote))
+                rows.get("balance") or [], quote,
+                code=code if as_of_date is None else None))
             cached["_rows"] = rows
         else:
             _with_wiring(cached, cached.get("checks")
@@ -691,7 +695,9 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
             "debt_ratio": _n(m.get("ZCFZL")),
         },
         "checks": build_checks(main, rows.get("cash") or [],
-                               rows.get("balance") or [], quote),
+                               rows.get("balance") or [], quote,
+                               code=code if as_of_date is None
+                               else None),
         "errors": errors,
         "as_of": as_of_date,
         "source": "东方财富datacenter F10财务报表",
