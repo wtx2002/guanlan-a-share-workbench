@@ -178,6 +178,43 @@ docker compose ps           # healthcheck 探活 /api/v1/system/selftest
 - healthcheck 只探活 HTTP 可达（selftest 降级时仍返回 200）；
   数据源健康细节看 `/api/v1/system/selftest` 与「数据源状态」页。
 
+### 云服务器生产部署（Caddy HTTPS + Basic Auth）
+
+`docker-compose.prod.yml` + `deploy/Caddyfile`：8000 仅绑定
+`127.0.0.1` 不裸露公网，公网入口走 Caddy 自动 HTTPS 证书 +
+全站 Basic Auth，`/api/v1/stream` SSE 关闭代理缓冲
+（`flush_interval -1`）保证实时事件不被卡住。需 Docker
+Compose v2.24+（`!override` 标签）。
+
+1. **域名与防火墙**：域名 A 记录指向服务器公网 IP；云安全组/
+   防火墙仅放行 22（SSH）/80/443，确认 8000 未对外放行。
+2. **生成密码哈希写入 `.env`**（勿提交 `.env`）：
+
+   ```bash
+   docker run --rm caddy:2-alpine caddy hash-password --plaintext '你的强密码'
+   ```
+
+   在 `.env` 填 `GUANLAN_DOMAIN`、`GUANLAN_AUTH_USER`（默认
+   admin）、`GUANLAN_AUTH_HASH`；注意 Compose 把 `$` 当变量
+   引用，bcrypt 哈希里的每个 `$` 须写成 `$$`
+   （如 `$2a$14$xxxx` → `$$2a$$14$$xxxx`）。
+3. **叠加启动并验证监听**：
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+   ss -tlnp | grep 8000   # 应仅监听 127.0.0.1:8000，无 0.0.0.0:8000
+   ```
+4. **验证 HTTPS/鉴权/SSE**：首次启动约 10–30 秒自动签发证书；
+   浏览器打开 `https://你的域名` 应弹出 Basic Auth 登录框，
+   登录后驾驶舱正常加载；开发者工具 Network 面板确认
+   `/api/v1/stream` 为 200 且持续收到实时事件。
+
+**无域名方案**：不启动 caddy，只保留 prod 覆盖段的
+`127.0.0.1:8000` 绑定，本机用 SSH 隧道
+`ssh -N -L 8000:127.0.0.1:8000 user@服务器IP` 后打开
+`http://127.0.0.1:8000`，或装 Tailscale 走内网访问，
+零公网暴露面。
+
 ## 检查（lint + 测试 + 构建）
 
 ```powershell

@@ -1,0 +1,35 @@
+# 云服务器生产覆盖编排：与 docker-compose.yml 叠加启动
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# 8000 仅绑定 127.0.0.1 不裸露公网；公网入口走 Caddy（自动 HTTPS + Basic Auth）。
+services:
+  guanlan:
+    # !override 覆盖基础编排的 ports，防止 8000 继续监听 0.0.0.0
+    # （需 Docker Compose v2.24+ 支持 !override 标签）
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      GUANLAN_USE_PROXY: ${GUANLAN_USE_PROXY:-0}
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: guanlan-caddy
+    restart: unless-stopped
+    depends_on:
+      guanlan:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      GUANLAN_DOMAIN: ${GUANLAN_DOMAIN}
+      GUANLAN_AUTH_USER: ${GUANLAN_AUTH_USER:-admin}
+      GUANLAN_AUTH_HASH: ${GUANLAN_AUTH_HASH}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

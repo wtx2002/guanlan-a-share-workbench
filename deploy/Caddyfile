@@ -1,0 +1,29 @@
+# 观澜生产反向代理：域名/账号/密码哈希由环境变量注入（见 .env.example），
+# 切勿把真实域名与密码哈希写死在此文件提交仓库。
+{$GUANLAN_DOMAIN} {
+	# 基础安全头
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# 全站 HTTP Basic Auth（含 API、备份恢复与前端页面）
+	basic_auth {
+		{$GUANLAN_AUTH_USER} {$GUANLAN_AUTH_HASH}
+	}
+
+	# SSE 实时推送关闭代理缓冲，确保事件实时下发
+	handle /api/v1/stream* {
+		reverse_proxy guanlan:8000 {
+			flush_interval -1
+		}
+	}
+
+	# 其余页面与 REST API
+	handle {
+		encode zstd gzip
+		reverse_proxy guanlan:8000
+	}
+}
