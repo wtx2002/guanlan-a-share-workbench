@@ -30,6 +30,7 @@ const AnalysisPage = lazyPage(() => import("./pages/AnalysisPage"), "AnalysisPag
 const PicksPage = lazyPage(() => import("./pages/PicksPage"), "PicksPage");
 const CapitalPage = lazyPage(() => import("./pages/CapitalPage"), "CapitalPage");
 const PositionsPage = lazyPage(() => import("./pages/FeaturesPages"), "PositionsPage");
+const CalibrationPage = lazyPage(() => import("./pages/FeaturesPages"), "CalibrationPage");
 const BreadthChart = lazyPage(() => import("./charts"), "BreadthChart");
 const SectorBarChart = lazyPage(() => import("./charts"), "SectorBarChart");
 const KlineChart = lazyPage(() => import("./charts"), "KlineChart");
@@ -729,6 +730,7 @@ export default function App() {
 
         
         {tab === "positions" && <PositionsPage />}
+        {tab === "calibration" && <CalibrationPage />}
         {tab === "sources" && (
           <SourcesPage data={sources.data} restoreMsg={restoreMsg}
             onRestore={async (f: File) => {

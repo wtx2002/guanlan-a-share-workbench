@@ -56,3 +56,16 @@ def position_settings(payload: dict = Body(...)):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return discipline.evaluate(stocks=_stocks())
+
+
+# ---- 2) pick win-rate self-calibration (advisory only) ----
+
+@router.get("/api/v1/research/picks/calibration")
+def picks_calibration(board: str = "short", date_from: str = "",
+                      date_to: str = ""):
+    from ..services import calibration
+    try:
+        return calibration.evaluate(board=board, date_from=date_from,
+                                    date_to=date_to)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e

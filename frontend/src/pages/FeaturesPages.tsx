@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api7, type PositionsReport } from "../api";
+import { api7, type Calibration, type PositionsReport } from "../api";
 
 const num = (v: number | null | undefined, digits = 2) =>
   v == null ? "无数据" : v.toFixed(digits);
@@ -87,6 +87,60 @@ export function PositionsPage() {
           {!report.items.length &&
             <div className="muted">暂无持仓记录</div>}
           <div className="muted">{report.disclaimer}</div>
+        </>)}
+    </section>
+  );
+}
+
+/** 2) Pick win-rate self-calibration by signal dimension. */
+export function CalibrationPage() {
+  const [data, setData] = useState<Calibration | null>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => {
+    api7.calibration().then(setData)
+      .catch((e) => setMsg(`校准加载失败：${String(e)}`));
+  }, []);
+  return (
+    <section className="card">
+      <h3>选股胜率自校准</h3>
+      <div className="muted">
+        按行情/新闻/机构/量价四维分段统计1/5/20日胜率与超额；
+        权重建议仅供参考，不自动调整。样本不足明示。
+      </div>
+      {msg && <div className="down">{msg}</div>}
+      {data && (
+        <>
+          <div className="mt-8">
+            样本期 {data.dates[0] ?? "-"} 至{" "}
+            {data.dates[data.dates.length - 1] ?? "-"} ·{" "}
+            {data.cohorts}个选股日 · 状态 {data.status}
+          </div>
+          {data.suggestions.map((s, i) => (
+            <div key={i} className="mt-8">{s.text}</div>))}
+          {!data.suggestions.length && (
+            <div className="muted mt-8">
+              暂无权重调整建议（样本不足或分段差异不显著）
+            </div>)}
+          <table><thead><tr><th>维度</th><th>期限</th>
+            <th>低分段 胜率/超额(n)</th><th>中分段</th>
+            <th>高分段</th></tr></thead>
+            <tbody>
+              {Object.entries(data.dimensions).flatMap(([dim, d]) =>
+                Object.entries(d.horizons).map(([h, buckets]) => (
+                  <tr key={`${dim}-${h}`}>
+                    <td>{d.label}</td><td>{h}日</td>
+                    {(["low", "mid", "high"] as const).map((b) => (
+                      <td key={b}>
+                        {buckets[b].count
+                          ? `${num(buckets[b].win_rate_pct, 1)}% / ` +
+                            `${num(buckets[b].avg_relative_return_pct)}pp` +
+                            ` (${buckets[b].count})`
+                          : "无样本"}
+                      </td>))}
+                  </tr>)))}
+            </tbody></table>
+          {data.limitations.map((t, i) => (
+            <div key={i} className="muted">{t}</div>))}
         </>)}
     </section>
   );

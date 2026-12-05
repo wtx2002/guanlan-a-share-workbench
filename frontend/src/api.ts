@@ -543,7 +543,23 @@ export const api7 = {
     send<PositionsReport>("/api/v1/positions", "POST", body),
   deletePosition: (id: number) =>
     send<PositionsReport>(`/api/v1/positions/${id}`, "DELETE"),
+  calibration: (board = "short") =>
+    get<Calibration>(`/api/v1/research/picks/calibration?board=${board}`),
   positionSettings: (totalAssets: number) =>
     send<PositionsReport>("/api/v1/positions/settings", "PUT",
       { total_assets: totalAssets }),
 };
+export interface CalibrationBucket {
+  count: number; status: string; win_rate_pct: number | null;
+  avg_return_pct: number | null;
+  avg_relative_return_pct: number | null;
+}
+export interface Calibration {
+  board: string; cohorts: number; dates: string[];
+  min_sample: number; bucket_rule: string; status: string;
+  overall: Record<string, CalibrationBucket>;
+  dimensions: Record<string, { label: string;
+    horizons: Record<string, Record<string, CalibrationBucket>> }>;
+  suggestions: { dimension: string; action: string; text: string }[];
+  limitations: string[];
+}
