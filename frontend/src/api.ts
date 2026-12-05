@@ -544,6 +544,8 @@ export const api7 = {
   deletePosition: (id: number) =>
     send<PositionsReport>(`/api/v1/positions/${id}`, "DELETE"),
   auction: () => get<AuctionReport>("/api/v1/auction/latest"),
+  sentiment: (days = 60) =>
+    get<SentimentHistory>(`/api/v1/sentiment/history?days=${days}`),
   calibration: (board = "short") =>
     get<Calibration>(`/api/v1/research/picks/calibration?board=${board}`),
   positionSettings: (totalAssets: number) =>
@@ -576,4 +578,16 @@ export interface AuctionReport {
   stored?: boolean; degraded?: boolean;
   top_pct: AuctionRow[]; top_amount: AuctionRow[];
   top_volume_ratio: AuctionRow[]; watchlist: AuctionRow[];
+}
+export interface SentimentDay {
+  date: string; limit_up: number; limit_down: number;
+  broken_board: number; broken_rate_pct: number | null;
+  max_consecutive: number; up: number; down: number; flat: number;
+  total_amount: number; median_pct: number | null;
+  temperature: number; label: string; updated_at: string;
+}
+export interface SentimentHistory {
+  items: SentimentDay[]; basis: string;
+  current_percentile: number | null; percentile_note: string;
+  temperature_formula: string;
 }

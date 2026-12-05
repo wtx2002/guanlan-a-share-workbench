@@ -1801,3 +1801,56 @@ def latest_auction_snapshot(date=""):
         return None
     return {"date": row[0], "captured_at": row[1], "source": row[2],
             "payload": json.loads(row[3] or "null")}
+
+
+# ---- daily sentiment history ----
+
+_SENTIMENT_COLS = ("date,limit_up,limit_down,broken_board,"
+                   "broken_rate_pct,max_consecutive,up,down,flat,"
+                   "total_amount,median_pct,temperature,"
+                   "limit_up_codes,updated_at")
+
+
+def _sentiment_row(r, with_codes=True):
+    out = {"date": r[0], "limit_up": r[1], "limit_down": r[2],
+           "broken_board": r[3], "broken_rate_pct": r[4],
+           "max_consecutive": r[5], "up": r[6], "down": r[7],
+           "flat": r[8], "total_amount": r[9], "median_pct": r[10],
+           "temperature": r[11], "updated_at": r[13]}
+    if with_codes:
+        out["limit_up_codes"] = json.loads(r[12] or "[]")
+    return out
+
+
+def save_sentiment_daily(row):
+    with _lock:
+        _db().execute(
+            f"INSERT OR REPLACE INTO sentiment_daily"
+            f"({_SENTIMENT_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (row["date"], row["limit_up"], row["limit_down"],
+             row["broken_board"], row.get("broken_rate_pct"),
+             row["max_consecutive"], row["up"], row["down"],
+             row["flat"], row["total_amount"], row.get("median_pct"),
+             row["temperature"],
+             json.dumps(row.get("limit_up_codes") or []),
+             row["updated_at"]))
+        _db().commit()
+
+
+def sentiment_history(days=60):
+    with _read_guard():
+        rows = _rdb().execute(
+            f"SELECT {_SENTIMENT_COLS} FROM sentiment_daily"
+            " ORDER BY date DESC LIMIT ?",
+            (max(1, min(int(days), 500)),)).fetchall()
+    return [_sentiment_row(r, with_codes=False)
+            for r in reversed(rows)]
+
+
+def sentiment_limit_codes_before(date, limit=30):
+    with _read_guard():
+        rows = _rdb().execute(
+            "SELECT date,limit_up_codes FROM sentiment_daily"
+            " WHERE date<? ORDER BY date DESC LIMIT ?",
+            (str(date)[:10], max(1, min(int(limit), 60)))).fetchall()
+    return [(r[0], json.loads(r[1] or "[]")) for r in rows]

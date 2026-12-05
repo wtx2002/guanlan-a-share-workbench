@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from . import config, database, resilience
 from .resilience import default_registry
 from .services import alerts as price_alerts
-from .services import auction, briefing, discipline, trading_calendar, webhook
+from .services import auction, briefing, discipline, sentiment, trading_calendar, webhook
 from .services import events as event_bus
 from .services import snapshot as snap
 from .services.anomaly import detect
@@ -372,6 +372,10 @@ class Collector:
         if minute != self._last_minute and not stale_quote_day:
             self._last_minute = minute
             database.save_minute_aggregate(minute, summary)
+            try:
+                sentiment.record(stocks, now=_now)
+            except Exception:
+                logger.warning("sentiment record failed", exc_info=True)
         database.save_state("market_summary", {
             **summary, "updated_at": self.state.updated_at,
             "indices": indices})

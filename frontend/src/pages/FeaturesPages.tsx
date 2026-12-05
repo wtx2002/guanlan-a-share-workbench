@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api7, type AuctionReport, type AuctionRow, type Calibration,
+  type SentimentHistory,
   type PositionsReport } from "../api";
 
 const num = (v: number | null | undefined, digits = 2) =>
@@ -193,6 +194,63 @@ export function AuctionPage() {
           <AuctionTable title="竞价金额榜" rows={data.top_amount} />
           <AuctionTable title="竞价量占昨量榜"
             rows={data.top_volume_ratio} />
+        </>)}
+    </section>
+  );
+}
+
+/** 4) Sentiment temperature history. */
+export function SentimentPage() {
+  const [data, setData] = useState<SentimentHistory | null>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => {
+    api7.sentiment().then(setData)
+      .catch((e) => setMsg(`情绪加载失败：${String(e)}`));
+  }, []);
+  const items = data?.items ?? [];
+  const points = items.map((d, i) =>
+    `${items.length > 1 ? (i / (items.length - 1)) * 560 : 0},` +
+    `${110 - d.temperature}`).join(" ");
+  const last = items[items.length - 1];
+  return (
+    <section className="card">
+      <h3>情绪温度历史</h3>
+      {msg && <div className="down">{msg}</div>}
+      {data && (
+        <>
+          <div className="mt-8">
+            {last
+              ? `最新 ${last.date} 温度${num(last.temperature, 1)}` +
+                `（${last.label}）涨停${last.limit_up} ` +
+                `跌停${last.limit_down} 炸板率` +
+                `${num(last.broken_rate_pct, 1)}% ` +
+                `连板高度${last.max_consecutive}`
+              : "暂无落库历史（交易时段采集后生成）"}
+            {" · "}历史分位 {num(data.current_percentile, 1)}%
+          </div>
+          <div className="muted">{data.basis}</div>
+          <div className="muted">
+            公式：{data.temperature_formula}；{data.percentile_note}
+          </div>
+          {items.length > 1 && (
+            <svg width="580" height="120" role="img"
+              aria-label="情绪温度曲线">
+              <polyline fill="none" stroke="currentColor"
+                strokeWidth="2" points={points} />
+            </svg>)}
+          <table><thead><tr><th>日期</th><th>温度</th><th>涨停</th>
+            <th>跌停</th><th>炸板率</th><th>连板高</th>
+            <th>涨/跌家数</th><th>成交额</th></tr></thead>
+            <tbody>
+              {[...items].reverse().slice(0, 30).map((d) => (
+                <tr key={d.date}><td>{d.date}</td>
+                  <td>{num(d.temperature, 1)} {d.label}</td>
+                  <td>{d.limit_up}</td><td>{d.limit_down}</td>
+                  <td>{num(d.broken_rate_pct, 1)}%</td>
+                  <td>{d.max_consecutive}</td>
+                  <td>{d.up}/{d.down}</td>
+                  <td>{num(d.total_amount / 1e12)}万亿</td></tr>))}
+            </tbody></table>
         </>)}
     </section>
   );

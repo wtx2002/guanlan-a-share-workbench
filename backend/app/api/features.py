@@ -77,3 +77,11 @@ def picks_calibration(board: str = "short", date_from: str = "",
 def auction_latest():
     from ..services import auction
     return auction.latest(state_stocks=_stocks())
+
+
+# ---- 4) sentiment temperature history ----
+
+@router.get("/api/v1/sentiment/history")
+def sentiment_history(days: int = 60):
+    from ..services import sentiment
+    return sentiment.history(days=days)
