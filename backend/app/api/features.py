@@ -69,3 +69,11 @@ def picks_calibration(board: str = "short", date_from: str = "",
                                     date_to=date_to)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+
+
+# ---- 3) pre-open auction analysis ----
+
+@router.get("/api/v1/auction/latest")
+def auction_latest():
+    from ..services import auction
+    return auction.latest(state_stocks=_stocks())

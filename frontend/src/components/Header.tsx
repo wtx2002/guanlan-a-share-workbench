@@ -7,7 +7,8 @@ const NAV: [Tab, string][] = [["dashboard", "市场驾驶舱"],
   ["capital", "机构与主力信号"], ["notes", "研究笔记"],
   ["lab", "策略实验室"], ["sources", "数据源状态"],
   ["positions", "持仓纪律"],
-  ["calibration", "选股校准"]];
+  ["calibration", "选股校准"],
+  ["auction", "竞价分析"]];
 
 export function Header({ tab, onNavigate, ov, sseLive, downside,
   onDownside }: {

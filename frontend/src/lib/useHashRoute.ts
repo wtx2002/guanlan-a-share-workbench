@@ -3,7 +3,7 @@ import { stockHash, symbolFromHash } from "./stock";
 
 export const TABS = ["dashboard", "boards", "stock", "knowledge",
   "analysis", "picks", "capital", "notes", "lab", "sources",
-  "positions", "calibration"] as const;
+  "positions", "calibration", "auction"] as const;
 export type Tab = (typeof TABS)[number];
 
 export function tabFromHash(hash: string): Tab {

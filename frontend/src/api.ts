@@ -543,6 +543,7 @@ export const api7 = {
     send<PositionsReport>("/api/v1/positions", "POST", body),
   deletePosition: (id: number) =>
     send<PositionsReport>(`/api/v1/positions/${id}`, "DELETE"),
+  auction: () => get<AuctionReport>("/api/v1/auction/latest"),
   calibration: (board = "short") =>
     get<Calibration>(`/api/v1/research/picks/calibration?board=${board}`),
   positionSettings: (totalAssets: number) =>
@@ -562,4 +563,17 @@ export interface Calibration {
     horizons: Record<string, Record<string, CalibrationBucket>> }>;
   suggestions: { dimension: string; action: string; text: string }[];
   limitations: string[];
+}
+export interface AuctionRow {
+  code: string; symbol: string; name: string;
+  auction_price: number; prev_close: number; auction_pct: number;
+  auction_volume: number; auction_amount: number;
+  volume_ratio_pct: number | null;
+}
+export interface AuctionReport {
+  date?: string; captured_at?: string; phase?: string;
+  source: string; basis: string; stock_count: number;
+  stored?: boolean; degraded?: boolean;
+  top_pct: AuctionRow[]; top_amount: AuctionRow[];
+  top_volume_ratio: AuctionRow[]; watchlist: AuctionRow[];
 }

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from . import config, database, resilience
 from .resilience import default_registry
 from .services import alerts as price_alerts
-from .services import briefing, discipline, trading_calendar, webhook
+from .services import auction, briefing, discipline, trading_calendar, webhook
 from .services import events as event_bus
 from .services import snapshot as snap
 from .services.anomaly import detect
@@ -87,6 +87,8 @@ class Collector:
         threading.Thread(target=self._news_loop, daemon=True).start()
         threading.Thread(target=self._briefing_loop,
                          daemon=True).start()
+        threading.Thread(target=self._auction_loop,
+                         daemon=True).start()
 
     def _briefing_loop(self):
         # 09:10/15:10 locked briefings (trading days). Runs
@@ -99,6 +101,23 @@ class Collector:
             except Exception:
                 logger.warning("briefing loop failed", exc_info=True)
             self._stop.wait(20)
+
+    def _auction_loop(self):
+        # 09:15-09:30 pre-open capture (Sina hq indicative price /
+        # matched volume, labelled non-official in the payload).
+        while not self._stop.is_set():
+            try:
+                now = datetime.now(TZ)
+                if auction.in_auction_window(now):
+                    symbols, cache_ts = database.load_symbols()
+                    if symbols:
+                        rows = sina.fetch_quotes_batch(symbols)
+                        watch = [w["code"] for w in
+                                 database.list_watchlist()]
+                        auction.capture(rows, watch, captured_at=now)
+            except Exception:
+                logger.warning("auction capture failed", exc_info=True)
+            self._stop.wait(30)
 
     def stop(self):
         self._stop.set()

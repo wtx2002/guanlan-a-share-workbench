@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api7, type Calibration, type PositionsReport } from "../api";
+import { api7, type AuctionReport, type AuctionRow, type Calibration,
+  type PositionsReport } from "../api";
 
 const num = (v: number | null | undefined, digits = 2) =>
   v == null ? "无数据" : v.toFixed(digits);
@@ -141,6 +142,57 @@ export function CalibrationPage() {
             </tbody></table>
           {data.limitations.map((t, i) => (
             <div key={i} className="muted">{t}</div>))}
+        </>)}
+    </section>
+  );
+}
+
+function AuctionTable({ title, rows }: { title: string;
+  rows: AuctionRow[] }) {
+  return (
+    <>
+      <h4>{title}</h4>
+      <table><thead><tr><th>股票</th><th>竞价价</th><th>竞价涨幅</th>
+        <th>竞价金额</th><th>量占昨量</th></tr></thead>
+        <tbody>
+          {rows.slice(0, 20).map((r) => (
+            <tr key={r.code}><td>{r.name}({r.code})</td>
+              <td>{num(r.auction_price)}</td>
+              <td className={r.auction_pct >= 0 ? "up" : "down"}>
+                {num(r.auction_pct)}%</td>
+              <td>{num(r.auction_amount / 1e8)}亿</td>
+              <td>{num(r.volume_ratio_pct)}%</td></tr>))}
+        </tbody></table>
+      {!rows.length && <div className="muted">暂无数据</div>}
+    </>
+  );
+}
+
+/** 3) Pre-open auction analysis (labelled non-official source). */
+export function AuctionPage() {
+  const [data, setData] = useState<AuctionReport | null>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => {
+    api7.auction().then(setData)
+      .catch((e) => setMsg(`竞价加载失败：${String(e)}`));
+  }, []);
+  return (
+    <section className="card">
+      <h3>竞价分析（09:15-09:30）</h3>
+      {msg && <div className="down">{msg}</div>}
+      {data && (
+        <>
+          <div className="muted">
+            {data.date ?? ""} {data.captured_at ?? ""} ·{" "}
+            {data.phase ?? ""} · 覆盖{data.stock_count}只
+            {data.degraded ? " · 已降级" : ""}
+          </div>
+          <div className="muted">{data.basis}</div>
+          <AuctionTable title="自选竞价" rows={data.watchlist} />
+          <AuctionTable title="竞价涨幅榜" rows={data.top_pct} />
+          <AuctionTable title="竞价金额榜" rows={data.top_amount} />
+          <AuctionTable title="竞价量占昨量榜"
+            rows={data.top_volume_ratio} />
         </>)}
     </section>
   );

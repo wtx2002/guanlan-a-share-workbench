@@ -1768,3 +1768,36 @@ def set_position_alert_state(position_id, alert_state):
             "UPDATE positions SET alert_state=? WHERE id=?",
             (alert_state or "", position_id))
         _db().commit()
+
+
+# ---- pre-open auction snapshots ----
+
+def save_auction_snapshot(date, captured_at, source, payload):
+    with _lock:
+        cur = _db().execute(
+            "INSERT OR REPLACE INTO auction_snapshots"
+            "(date,captured_at,source,payload) VALUES(?,?,?,?)",
+            (str(date)[:10], captured_at, source,
+             json.dumps(payload, ensure_ascii=False, default=str)))
+        _db().commit()
+        return cur.lastrowid
+
+
+def latest_auction_snapshot(date=""):
+    with _read_guard():
+        if date:
+            row = _rdb().execute(
+                "SELECT date,captured_at,source,payload"
+                " FROM auction_snapshots WHERE date=?"
+                " ORDER BY captured_at DESC LIMIT 1",
+                (str(date)[:10],)).fetchone()
+        else:
+            row = _rdb().execute(
+                "SELECT date,captured_at,source,payload"
+                " FROM auction_snapshots"
+                " ORDER BY date DESC, captured_at DESC LIMIT 1"
+            ).fetchone()
+    if not row:
+        return None
+    return {"date": row[0], "captured_at": row[1], "source": row[2],
+            "payload": json.loads(row[3] or "null")}
