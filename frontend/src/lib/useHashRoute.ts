@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { stockHash, symbolFromHash } from "./stock";
 
 export const TABS = ["dashboard", "boards", "stock", "knowledge",
-  "analysis", "picks", "capital", "notes", "lab", "sources"] as const;
+  "analysis", "picks", "capital", "notes", "lab", "sources",
+  "positions"] as const;
 export type Tab = (typeof TABS)[number];
 
 export function tabFromHash(hash: string): Tab {

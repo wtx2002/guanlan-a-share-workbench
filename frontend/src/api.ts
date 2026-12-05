@@ -520,3 +520,30 @@ export const api6 = {
   archiveGet: (id: number) =>
     get<ArchiveRow>(`/api/v1/research/archive/${id}`),
 };
+
+// ---- 2026-12-05 features: discipline/calibration/auction/sentiment/pdf ----
+export interface PositionAlert { kind: string; level: string; text: string;
+  position_id?: number; code?: string; name?: string }
+export interface PositionItem {
+  id: number; symbol: string; code: string; name: string;
+  shares: number; cost: number; stop_loss: number | null; note: string;
+  price: number | null; quote_missing: boolean; cost_value: number;
+  market_value: number | null; pnl: number | null;
+  pnl_pct: number | null; weight_pct: number | null;
+  stop_distance_pct: number | null; alerts: PositionAlert[];
+}
+export interface PositionsReport {
+  total_assets: number | null; total_assets_missing: boolean;
+  market_value_total: number; position_weight_pct: number | null;
+  items: PositionItem[]; alerts: PositionAlert[]; disclaimer: string;
+}
+export const api7 = {
+  positions: () => get<PositionsReport>("/api/v1/positions"),
+  addPosition: (body: Record<string, unknown>) =>
+    send<PositionsReport>("/api/v1/positions", "POST", body),
+  deletePosition: (id: number) =>
+    send<PositionsReport>(`/api/v1/positions/${id}`, "DELETE"),
+  positionSettings: (totalAssets: number) =>
+    send<PositionsReport>("/api/v1/positions/settings", "PUT",
+      { total_assets: totalAssets }),
+};

@@ -1694,3 +1694,77 @@ def mark_briefing_pushed(briefing_id):
         _db().execute("UPDATE briefings SET pushed=1 WHERE id=?",
                       (briefing_id,))
         _db().commit()
+
+
+# ---- manual positions (trading-discipline engine, no broker link) ----
+
+_POSITION_COLS = ("id,symbol,code,name,shares,cost,stop_loss,note,"
+                  "alert_state,created_at,updated_at")
+
+
+def _position_row(r):
+    return {"id": r[0], "symbol": r[1], "code": r[2], "name": r[3] or "",
+            "shares": r[4], "cost": r[5], "stop_loss": r[6],
+            "note": r[7] or "", "alert_state": r[8] or "",
+            "created_at": r[9], "updated_at": r[10]}
+
+
+def list_positions():
+    with _read_guard():
+        rows = _rdb().execute(
+            f"SELECT {_POSITION_COLS} FROM positions ORDER BY id"
+        ).fetchall()
+    return [_position_row(r) for r in rows]
+
+
+def add_position(symbol, code, name, shares, cost, stop_loss=None,
+                 note=""):
+    now = int(time.time())
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO positions(symbol,code,name,shares,cost,"
+            "stop_loss,note,alert_state,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,'',?,?)",
+            (symbol, code, name or "", float(shares), float(cost),
+             stop_loss, note or "", now, now))
+        _db().commit()
+        row = _db().execute(
+            f"SELECT {_POSITION_COLS} FROM positions WHERE id=?",
+            (cur.lastrowid,)).fetchone()
+    return _position_row(row)
+
+
+def update_position(position_id, fields):
+    allowed = {"name", "shares", "cost", "stop_loss", "note"}
+    sets = {k: v for k, v in (fields or {}).items() if k in allowed}
+    if not sets:
+        return None
+    sets["updated_at"] = int(time.time())
+    clause = ",".join(f"{k}=?" for k in sets)
+    with _lock:
+        cur = _db().execute(
+            f"UPDATE positions SET {clause} WHERE id=?",
+            (*sets.values(), position_id))
+        _db().commit()
+        if not cur.rowcount:
+            return None
+        row = _db().execute(
+            f"SELECT {_POSITION_COLS} FROM positions WHERE id=?",
+            (position_id,)).fetchone()
+    return _position_row(row)
+
+
+def delete_position(position_id):
+    with _lock:
+        cur = _db().execute("DELETE FROM positions WHERE id=?",
+                            (position_id,))
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def set_position_alert_state(position_id, alert_state):
+    with _lock:
+        _db().execute(
+            "UPDATE positions SET alert_state=? WHERE id=?",
+            (alert_state or "", position_id))
+        _db().commit()

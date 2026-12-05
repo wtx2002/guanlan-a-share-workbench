@@ -1,0 +1,58 @@
+"""Feature routes added 2026-12-05: discipline/calibration/auction/
+sentiment/announcement-pdf. Kept in one router to avoid touching
+the established route modules for each addition."""
+from fastapi import APIRouter, Body, HTTPException
+
+from .. import database
+from ..services import discipline
+from ..state import state
+
+router = APIRouter()
+
+
+def _stocks():
+    with state.lock:
+        return dict(state.stocks)
+
+
+# ---- 1) trading-discipline engine (manual positions, no broker) ----
+
+@router.get("/api/v1/positions")
+def list_positions():
+    return discipline.evaluate(stocks=_stocks())
+
+
+@router.post("/api/v1/positions")
+def create_position(payload: dict = Body(...)):
+    try:
+        row = discipline.create(payload, stocks=_stocks())
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"item": row, **discipline.evaluate(stocks=_stocks())}
+
+
+@router.patch("/api/v1/positions/{position_id}")
+def update_position(position_id: int, payload: dict = Body(...)):
+    try:
+        row = discipline.update(position_id, payload)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if row is None:
+        raise HTTPException(404, "position not found")
+    return {"item": row, **discipline.evaluate(stocks=_stocks())}
+
+
+@router.delete("/api/v1/positions/{position_id}")
+def delete_position(position_id: int):
+    if not database.delete_position(position_id):
+        raise HTTPException(404, "position not found")
+    return {"ok": True, **discipline.evaluate(stocks=_stocks())}
+
+
+@router.put("/api/v1/positions/settings")
+def position_settings(payload: dict = Body(...)):
+    try:
+        discipline.set_total_assets(payload.get("total_assets"))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return discipline.evaluate(stocks=_stocks())

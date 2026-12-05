@@ -37,7 +37,7 @@ def test_alembic_migration_creates_all_tables_and_version():
     assert {"settings", "app_state", "alert_cooldowns", "watchlist",
             "alembic_version"} <= tables
     version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version[0] == "0012_briefings"
+    assert version[0] == "0013_positions"
     assert "picks_snapshots" in tables
     assert "price_alerts" in tables
     # Re-running init (upgrade head again) is a no-op, not an error.

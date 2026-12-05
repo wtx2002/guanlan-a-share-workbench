@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from . import config, database, resilience
 from .resilience import default_registry
 from .services import alerts as price_alerts
-from .services import briefing, trading_calendar, webhook
+from .services import briefing, discipline, trading_calendar, webhook
 from .services import events as event_bus
 from .services import snapshot as snap
 from .services.anomaly import detect
@@ -371,6 +371,7 @@ class Collector:
             # Optional Feishu/WeCom push; unconfigured = zero
             # requests, failures circuit-broken in webhook service.
             webhook.notify_alerts(triggered)
+            discipline.notify_new_alerts(stocks)
         except Exception:
             logger.warning("price alert evaluate failed", exc_info=True)
         event_bus.publish("market", {
