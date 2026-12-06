@@ -544,6 +544,9 @@ export const api7 = {
   deletePosition: (id: number) =>
     send<PositionsReport>(`/api/v1/positions/${id}`, "DELETE"),
   auction: () => get<AuctionReport>("/api/v1/auction/latest"),
+  announcementPdf: (code: string) =>
+    get<AnnouncementPdfReport>(
+      `/api/v1/stock/${code}/announcements/pdf?limit=3`),
   sentiment: (days = 60) =>
     get<SentimentHistory>(`/api/v1/sentiment/history?days=${days}`),
   calibration: (board = "short") =>
@@ -590,4 +593,14 @@ export interface SentimentHistory {
   items: SentimentDay[]; basis: string;
   current_percentile: number | null; percentile_note: string;
   temperature_formula: string;
+}
+export interface AnnouncementPdfItem {
+  title: string; time: number | null; pdf_url: string;
+  status: string; error: string; text_chars?: number;
+  facts: { kind: string; label: string; value: string;
+    context: string }[];
+}
+export interface AnnouncementPdfReport {
+  code: string; status: string; error: string; basis?: string;
+  items: AnnouncementPdfItem[];
 }

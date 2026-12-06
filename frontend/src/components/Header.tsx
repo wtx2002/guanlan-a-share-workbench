@@ -9,7 +9,8 @@ const NAV: [Tab, string][] = [["dashboard", "市场驾驶舱"],
   ["positions", "持仓纪律"],
   ["calibration", "选股校准"],
   ["auction", "竞价分析"],
-  ["sentiment", "情绪温度"]];
+  ["sentiment", "情绪温度"],
+  ["announcements", "公告解析"]];
 
 export function Header({ tab, onNavigate, ov, sseLive, downside,
   onDownside }: {

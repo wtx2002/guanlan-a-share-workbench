@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api7, type AuctionReport, type AuctionRow, type Calibration,
-  type SentimentHistory,
+  type AnnouncementPdfReport, type SentimentHistory,
   type PositionsReport } from "../api";
 
 const num = (v: number | null | undefined, digits = 2) =>
@@ -252,6 +252,51 @@ export function SentimentPage() {
                   <td>{num(d.total_amount / 1e12)}万亿</td></tr>))}
             </tbody></table>
         </>)}
+    </section>
+  );
+}
+
+/** 5) Cninfo announcement PDF parsing into evidence. */
+export function AnnouncementsPage() {
+  const [code, setCode] = useState("000525");
+  const [data, setData] = useState<AnnouncementPdfReport | null>(null);
+  const [msg, setMsg] = useState("");
+  const load = async () => {
+    setMsg("解析中…");
+    try {
+      setData(await api7.announcementPdf(code.trim()));
+      setMsg("");
+    } catch (e) {
+      setMsg(`公告解析失败：${String(e)}`);
+    }
+  };
+  return (
+    <section className="card">
+      <h3>公告 PDF 解析（巨潮）</h3>
+      <div className="muted">
+        抽营收/净利/回购/增减持/质押等关键数字并带原文上下文；
+        解析失败明示，不推断补数。
+      </div>
+      <div className="row mt-8">
+        <input value={code} onChange={(e) => setCode(e.target.value)}
+          placeholder="股票代码" />
+        <button onClick={load}>解析最新公告</button>
+      </div>
+      {msg && <div className="muted">{msg}</div>}
+      {data?.error && <div className="down">{data.error}</div>}
+      {data?.items.map((item, i) => (
+        <div key={i} className="mt-8">
+          <a href={item.pdf_url} target="_blank" rel="noreferrer">
+            {item.title}</a>
+          <span className="muted"> · {item.status}
+            {item.error ? ` · ${item.error}` : ""}</span>
+          {item.facts.map((f, j) => (
+            <div key={j} className="muted">
+              {f.label}：{f.value}｜{f.context}
+            </div>))}
+          {item.status === "ok" && !item.facts.length && (
+            <div className="muted">未抽到关键数字</div>)}
+        </div>))}
     </section>
   );
 }

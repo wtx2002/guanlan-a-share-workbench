@@ -85,3 +85,11 @@ def auction_latest():
 def sentiment_history(days: int = 60):
     from ..services import sentiment
     return sentiment.history(days=days)
+
+
+# ---- 5) announcement PDF parsing ----
+
+@router.get("/api/v1/stock/{code}/announcements/pdf")
+def announcement_pdf(code: str, limit: int = 3):
+    from ..services import announcement_pdf as pdf_service
+    return pdf_service.parse_latest(code, limit=max(1, min(limit, 5)))
