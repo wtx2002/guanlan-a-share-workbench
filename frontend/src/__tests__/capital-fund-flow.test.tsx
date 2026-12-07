@@ -38,6 +38,29 @@ describe("CapitalPage fund flow (东财H5四档净额)", () => {
     expect(html).toContain("非真实账户/席位数据");
   });
 
+  it("renders Beijing block trade with its own date and amount", () => {
+    const capital: CapitalSignals = { ...base,
+      trade_date: "2026-12-04",
+      block_trade_date: "2026-12-07",
+      block_trade_count: 1,
+      block_trade_amount: 5369000,
+      block_trade_discounts: [{
+        code: "920475", symbol: "bj920475", name: "三友科技",
+        deal_price: 9.1, close_price: 9.25, premium_pct: -1.62,
+        discount_pct: 1.62, amount: 5369000, amount_yi: 0.05,
+        buyer: "买方营业部", seller: "卖方营业部", change_rate: -4.34,
+      }],
+    };
+    const html = renderToString(
+      <CapitalPage capital={capital} error="" onRefresh={() => {}} />);
+    expect(html).toContain("大宗交易日");
+    expect(html).toContain("2026-12-07");
+    expect(html).toContain("1笔");
+    expect(html).toContain("536.9万元");
+    expect(html).toContain("三友科技");
+    expect(html).toContain("#/stock/bj920475");
+  });
+
   it("without fund_flow section renders empty tops, no crash", () => {
     const html = renderToString(
       <CapitalPage capital={base} error="" onRefresh={() => {}} />);

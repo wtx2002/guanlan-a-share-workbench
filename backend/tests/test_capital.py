@@ -53,6 +53,21 @@ def test_parse_block_trades_discount_first():
     assert out[0]["discount_pct"] == 20.0
 
 
+def test_parse_block_trades_includes_beijing_920_code():
+    out = cap.parse_block_trades([{
+        "SECURITY_CODE": "920475", "SECURITY_NAME_ABBR": "三友科技",
+        "PREMIUM_RATIO": -0.016216216216, "DEAL_AMT": 5369000,
+        "DEAL_PRICE": 9.1, "CLOSE_PRICE": 9.25,
+        "BUYER_NAME": "买方营业部", "SELLER_NAME": "卖方营业部",
+        "CHANGE_RATE": -4.3433,
+    }])
+    assert len(out) == 1
+    assert out[0]["code"] == "920475"
+    assert out[0]["symbol"] == "bj920475"
+    assert out[0]["amount"] == 5369000
+    assert out[0]["discount_pct"] == 1.62
+
+
 def test_parse_northbound_raw_only():
     out = cap.parse_northbound({"data": {
         "s2n": ["9:30,0.00,5200000.00", "15:00,1.00,5200000.00"],
@@ -126,6 +141,40 @@ def test_capital_maps_full_and_connect(monkeypatch):
     assert maps["connect"]["000988"]["net_yi"] == 1.0
     assert maps["block"]["000988"]["discount_pct"] == 12.0  # 取最深折价
     assert maps["errors"] == {}
+
+
+def test_block_trades_use_own_latest_date_not_billboard_date(monkeypatch):
+    block_rows = [{
+        "SECURITY_CODE": "920475", "SECURITY_NAME_ABBR": "三友科技",
+        "PREMIUM_RATIO": -0.016216216216, "DEAL_AMT": 5369000,
+        "DEAL_PRICE": 9.1, "CLOSE_PRICE": 9.25,
+        "BUYER_NAME": "买方营业部", "SELLER_NAME": "卖方营业部",
+        "CHANGE_RATE": -4.3433,
+    }]
+    monkeypatch.setattr(cap, "_latest_trade_date",
+                        lambda: ("2026-12-04", []))
+    monkeypatch.setattr(cap, "_latest_block_trades",
+                        lambda: ("2026-12-07", block_rows))
+    monkeypatch.setattr(cap, "fetch_report", lambda report, date_str: [])
+    monkeypatch.setattr(cap, "fetch_json", lambda url: {})
+    monkeypatch.setattr(cap.fund_flow, "get_fund_flow", lambda: {})
+    monkeypatch.setattr(cap.fund_flow, "section", lambda data: {
+        "fetched": 1, "main_inflow_top": [], "main_outflow_top": []})
+
+    stocks = [{"code": f"{i:06d}", "name": "测试", "price": 10,
+               "pct": 0, "amount": 0, "high": 10, "low": 10,
+               "open": 10, "prev_close": 10} for i in range(1000)]
+    data = cap.build_signals(stocks)
+    assert data["trade_date"] == "2026-12-04"
+    assert data["block_trade_date"] == "2026-12-07"
+    assert data["block_trade_count"] == 1
+    assert data["block_trade_amount"] == 5369000
+    assert data["block_trade_discounts"][0]["symbol"] == "bj920475"
+
+    maps = cap.build_capital_maps(stocks)
+    assert maps["trade_date"] == "2026-12-04"
+    assert maps["block_trade_date"] == "2026-12-07"
+    assert maps["block"]["920475"]["amount"] == 5369000
 
 
 def test_capital_api(monkeypatch):

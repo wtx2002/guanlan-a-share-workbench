@@ -89,15 +89,27 @@ export function CapitalPage({ capital, error, onRefresh }: {
                 )}
                 <section className="card">
                   <h3>大宗交易折价榜（折价率大在前）</h3>
+                  {capital?.block_trade_date && (
+                    <div className="muted">
+                      大宗交易日 {capital.block_trade_date}
+                      {capital.block_trade_count != null
+                        ? ` · ${capital.block_trade_count}笔` : ""}
+                      {capital.block_trade_amount != null
+                        ? ` · ${(capital.block_trade_amount / 10000).toFixed(1)}万元`
+                        : ""}
+                    </div>
+                  )}
                   <table><thead><tr><th>股票</th><th>成交价/收盘价</th>
                     <th>折价率</th><th>金额</th><th>买方</th><th>卖方</th></tr></thead>
                     <tbody>
                       {(capital?.block_trade_discounts ?? []).map((r, i) => (
                         <tr key={i}>
-                          <td><StockLink symbol={r.code}>{r.name}{" "}<span className="muted">{r.code}</span></StockLink></td>
+                          <td><StockLink symbol={r.symbol ?? r.code}>{r.name}{" "}<span className="muted">{r.code}</span></StockLink></td>
                           <td>{r.deal_price}/{r.close_price}</td>
                           <td className={cls(-r.discount_pct)}>-{r.discount_pct}%</td>
-                          <td>{r.amount_yi}亿</td>
+                          <td>{r.amount != null && r.amount < 100000000
+                            ? `${(r.amount / 10000).toFixed(1)}万`
+                            : `${r.amount_yi}亿`}</td>
                           <td className="muted">{r.buyer}</td>
                           <td className="muted">{r.seller}</td>
                         </tr>))}

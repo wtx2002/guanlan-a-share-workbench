@@ -181,8 +181,9 @@ export interface InstitutionRow {
   sell_yi: number; seats: number; change_rate: number; close_price: number;
 }
 export interface BlockTrade {
-  code: string; name: string; deal_price: number; close_price: number;
-  premium_pct: number; discount_pct: number; amount_yi: number;
+  code: string; symbol?: string; name: string; deal_price: number;
+  close_price: number; premium_pct: number; discount_pct: number;
+  amount?: number; amount_yi: number;
   buyer: string; seller: string; change_rate: number;
 }
 export interface VolumeSignal {
@@ -207,6 +208,9 @@ export interface CapitalSignals {
   trade_date: string; updated_at: string; stale: boolean;
   institution_net_buy: InstitutionRow[];
   institution_net_sell: InstitutionRow[];
+  block_trade_date?: string;
+  block_trade_count?: number;
+  block_trade_amount?: number;
   block_trade_discounts: BlockTrade[];
   northbound: { note: string } & Record<string, {
     label: string; date: string; points: number;

@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 from .. import http_client
 from ..sources import sina
-from . import fund_flow
+from . import fund_flow, symbols
 
 logger = logging.getLogger(__name__)
 
@@ -153,19 +153,26 @@ def aggregate_connect(buy_rows, sell_rows, name_by_code=None, top=100000):
 
 
 def parse_block_trades(rows, top=15):
-    """Largest-discount block trades first (PREMIUM_RATIO < 0 = discount)."""
+    """Largest-discount block trades first (PREMIUM_RATIO < 0 = discount).
+
+    No exchange/code-prefix filter: Beijing codes (920/4/8) are valid
+    block-trade rows and must be counted like Shanghai/Shenzhen rows.
+    """
     out = []
     for r in rows:
         premium = r.get("PREMIUM_RATIO")
         if premium is None:
             continue
+        code = str(r.get("SECURITY_CODE") or "")
         out.append({
-            "code": str(r.get("SECURITY_CODE") or ""),
+            "code": code,
+            "symbol": symbols.code_to_symbol(code),
             "name": str(r.get("SECURITY_NAME_ABBR") or ""),
             "deal_price": _f(r.get("DEAL_PRICE")),
             "close_price": _f(r.get("CLOSE_PRICE")),
             "premium_pct": round(_f(premium) * 100, 2),
             "discount_pct": round(-_f(premium) * 100, 2),
+            "amount": _f(r.get("DEAL_AMT")),
             "amount_yi": round(_f(r.get("DEAL_AMT")) / 1e8, 2),
             "buyer": str(r.get("BUYER_NAME") or ""),
             "seller": str(r.get("SELLER_NAME") or ""),
@@ -330,16 +337,37 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None,
     return out
 
 
-def _latest_trade_date(fetch=fetch_report, today=None, max_back=7):
-    """Most recent date with billboard data (step back day by day)."""
+def _latest_report_date(report_name, fetch=None, today=None,
+                        max_back=7):
+    """Most recent date with rows for one report (step back day by day)."""
+    fetch = fetch or fetch_report
     day = today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     for _ in range(max_back + 1):
         date_str = day.isoformat()
-        rows = fetch("RPT_BILLBOARD_DAILYDETAILSBUY", date_str)
+        rows = fetch(report_name, date_str)
         if rows:
             return date_str, rows
         day -= timedelta(days=1)
     return day.isoformat(), []
+
+
+def _latest_trade_date(fetch=None, today=None, max_back=7):
+    """Most recent date with billboard data (step back day by day)."""
+    return _latest_report_date(
+        "RPT_BILLBOARD_DAILYDETAILSBUY", fetch=fetch, today=today,
+        max_back=max_back)
+
+
+def _latest_block_trades(fetch=None, today=None, max_back=7):
+    """Latest block-trade date/rows, independent of billboard timing.
+
+    The two post-close reports do not publish at the same moment. Tying
+    block trades to the billboard date hid a same-day Beijing row when
+    billboard seat details still pointed at the previous trading day.
+    """
+    return _latest_report_date(
+        "RPT_DATA_BLOCKTRADE", fetch=fetch, today=today,
+        max_back=max_back)
 
 
 def build_signals(stocks=None):
@@ -353,6 +381,7 @@ def build_signals(stocks=None):
     name_by_code = {str(s.get("code")): s.get("name", "") for s in stocks}
 
     trade_date, net_buy, net_sell, block = "", [], [], []
+    block_trade_date, block_trade_count, block_trade_amount = "", 0, 0.0
     try:
         trade_date, buy_rows = _latest_trade_date()
         sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
@@ -360,12 +389,14 @@ def build_signals(stocks=None):
             buy_rows, sell_rows, name_by_code)
     except Exception as e:
         errors["billboard"] = f"{type(e).__name__}: {e}"
-    if trade_date:
-        try:
-            block = parse_block_trades(
-                fetch_report("RPT_DATA_BLOCKTRADE", trade_date))
-        except Exception as e:
-            errors["block_trade"] = f"{type(e).__name__}: {e}"
+    try:
+        block_trade_date, block_rows = _latest_block_trades()
+        parsed_block = parse_block_trades(block_rows, top=100000)
+        block = parsed_block[:15]
+        block_trade_count = len(parsed_block)
+        block_trade_amount = sum(r["amount"] for r in parsed_block)
+    except Exception as e:
+        errors["block_trade"] = f"{type(e).__name__}: {e}"
 
     northbound = {}
     try:
@@ -389,6 +420,9 @@ def build_signals(stocks=None):
         "stale": False,
         "institution_net_buy": net_buy,
         "institution_net_sell": net_sell,
+        "block_trade_date": block_trade_date,
+        "block_trade_count": block_trade_count,
+        "block_trade_amount": block_trade_amount,
         "block_trade_discounts": block,
         "northbound": northbound,
         "fund_flow": fund,
@@ -412,6 +446,7 @@ def build_capital_maps(stocks=None):
                     for s in (stocks or [])}
     institution, connect, block = {}, {}, {}
     trade_date = ""
+    block_trade_date = ""
     try:
         trade_date, buy_rows = _latest_trade_date()
         sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
@@ -424,17 +459,17 @@ def build_capital_maps(stocks=None):
                 connect[r["code"]] = r
     except Exception as e:
         errors["billboard"] = f"{type(e).__name__}: {e}"
-    if trade_date:
-        try:
-            for r in parse_block_trades(
-                    fetch_report("RPT_DATA_BLOCKTRADE", trade_date),
-                    top=100000):
-                cur = block.get(r["code"])
-                if cur is None or r["discount_pct"] > cur["discount_pct"]:
-                    block[r["code"]] = r
-        except Exception as e:
-            errors["block_trade"] = f"{type(e).__name__}: {e}"
-    return {"trade_date": trade_date, "institution": institution,
+    try:
+        block_trade_date, block_rows = _latest_block_trades()
+        for r in parse_block_trades(block_rows, top=100000):
+            cur = block.get(r["code"])
+            if cur is None or r["discount_pct"] > cur["discount_pct"]:
+                block[r["code"]] = r
+    except Exception as e:
+        errors["block_trade"] = f"{type(e).__name__}: {e}"
+    return {"trade_date": trade_date,
+            "block_trade_date": block_trade_date,
+            "institution": institution,
             "connect": connect, "block": block, "errors": errors}
 
 
