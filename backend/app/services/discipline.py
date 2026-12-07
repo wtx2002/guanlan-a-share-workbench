@@ -1,9 +1,11 @@
 """Trading-discipline engine over manually entered positions.
 
-Rules: single-name weight >30% warning, >50% strong warning,
-price at/below stop line, floating loss >7%. Reminders only --
-no broker account, no order path. Webhook pushes de-duplicated
-per position per day via positions.alert_state.
+Rules: single-name weight >30%/>50%, stop line, floating loss >7%,
+take-profit, trailing lock-in (peak drawdown after activation),
+industry concentration, sentiment-based total position cap, and a
+buy-plan -> close attribution loop feeding calibration. Reminders
+only -- no broker account, no order path. Webhook pushes
+de-duplicated per position per day via positions.alert_state.
 """
 import math
 from datetime import datetime
@@ -50,6 +52,35 @@ def set_total_assets(value):
     return amount
 
 
+PLAN_FIELDS = ("industry", "take_profit_pct", "take_profit_price",
+               "trailing_activate_pct", "trailing_drawdown_pct",
+               "plan_reason", "plan_hold_days", "plan_position_pct",
+               "plan_invalidation", "plan_source", "plan_score",
+               "plan_breakdown")
+_NUMERIC_PLAN = {"take_profit_pct", "take_profit_price",
+                 "trailing_activate_pct", "trailing_drawdown_pct",
+                 "plan_position_pct", "plan_score"}
+
+
+def _plan_from(payload):
+    plan = {}
+    for key in PLAN_FIELDS:
+        if key not in (payload or {}):
+            continue
+        value = payload[key]
+        if key in _NUMERIC_PLAN:
+            plan[key] = _optional_positive(value, key) \
+                if key != "plan_score" else (
+                    float(value) if value not in (None, "") else None)
+        elif key == "plan_hold_days":
+            plan[key] = int(value) if value not in (None, "") else None
+        elif key == "plan_breakdown":
+            plan[key] = value if isinstance(value, dict) else None
+        else:
+            plan[key] = str(value or "")
+    return plan
+
+
 def create(payload, stocks=None):
     payload = payload or {}
     symbol, code = normalize_symbol(payload.get("symbol")
@@ -62,8 +93,9 @@ def create(payload, stocks=None):
         name = ((stocks.get(code) or {}).get("name") or "")
     if payload.get("total_assets") not in (None, ""):
         set_total_assets(payload["total_assets"])
-    return database.add_position(symbol, code, name, shares, cost,
-                                 stop, str(payload.get("note") or ""))
+    return database.add_position(
+        symbol, code, name, shares, cost, stop,
+        str(payload.get("note") or ""), plan=_plan_from(payload))
 
 
 def update(position_id, payload):
@@ -79,14 +111,42 @@ def update(position_id, payload):
     for key in ("name", "note"):
         if key in payload:
             fields[key] = str(payload[key] or "")
+    fields.update(_plan_from(payload))
     if payload.get("total_assets") not in (None, ""):
         set_total_assets(payload["total_assets"])
     return database.update_position(position_id, fields)
 
 
-def evaluate(positions=None, stocks=None, assets=None):
-    positions = database.list_positions() if positions is None \
-        else positions
+def sentiment_cap_pct(temperature):
+    """Transparent mapping; None temperature -> no cap (labelled)."""
+    if temperature is None:
+        return None
+    temp = float(temperature)
+    if temp < 20:
+        return 30.0
+    if temp < 35:
+        return 50.0
+    if temp < 60:
+        return 70.0
+    return 85.0
+
+
+def close(position_id, payload):
+    payload = payload or {}
+    price = _positive(payload.get("close_price"), "close_price")
+    closed_at = str(payload.get("closed_at")
+                    or datetime.now(TZ).date().isoformat())[:10]
+    return database.close_position(
+        position_id, price, str(payload.get("close_reason") or ""),
+        closed_at)
+
+
+def evaluate(positions=None, stocks=None, assets=None,
+             sentiment_temperature=None, persist_peak=False):
+    positions = database.list_positions(status="open") \
+        if positions is None else [
+            p for p in positions
+            if (p.get("status") or "open") == "open"]
     stocks = stocks or {}
     assets = total_assets() if assets is None else assets
     items, alerts = [], []
@@ -123,6 +183,32 @@ def evaluate(positions=None, stocks=None, assets=None):
         if pnl_pct is not None and pnl_pct <= LOSS_WARN_PCT:
             pos_alerts.append({"kind": "loss_warn", "level": "warn",
                                "text": f"浮亏{pnl_pct:.1f}%超过7%提醒线"})
+        tp_price, tp_pct = pos.get("take_profit_price"), \
+            pos.get("take_profit_pct")
+        if price and ((tp_price and price >= tp_price)
+                      or (tp_pct and pnl_pct is not None
+                          and pnl_pct >= tp_pct)):
+            pos_alerts.append({
+                "kind": "take_profit", "level": "warn",
+                "text": f"已达止盈线（现价{price:.2f}，浮盈"
+                        f"{pnl_pct:.1f}%），按计划考虑锁利"})
+        peak = max(float(pos.get("peak_price") or cost),
+                   price or cost, cost)
+        if persist_peak and price and peak > float(
+                pos.get("peak_price") or 0):
+            database.set_position_peak(pos["id"], peak)
+        activate = pos.get("trailing_activate_pct")
+        drawdown = pos.get("trailing_drawdown_pct")
+        trailing_trigger = None
+        if activate and drawdown and price:
+            if (peak / cost - 1) * 100 >= activate:
+                trailing_trigger = peak * (1 - drawdown / 100)
+                if price <= trailing_trigger:
+                    pos_alerts.append({
+                        "kind": "trailing_lock", "level": "strong",
+                        "text": f"移动锁利触发：峰值{peak:.2f}回撤"
+                                f"至{price:.2f}（触发线"
+                                f"{trailing_trigger:.2f}）"})
         name = pos.get("name") or quote.get("name") or ""
         for alert in pos_alerts:
             alerts.append({**alert, "position_id": pos["id"],
@@ -141,8 +227,77 @@ def evaluate(positions=None, stocks=None, assets=None):
             "weight_pct": round(weight, 2) if weight is not None else None,
             "stop_distance_pct": round(stop_distance, 2)
             if stop_distance is not None else None,
+            "industry": pos.get("industry") or quote.get("industry")
+            or quote.get("board_name") or None,
+            "take_profit_pct": pos.get("take_profit_pct"),
+            "take_profit_price": pos.get("take_profit_price"),
+            "trailing_activate_pct": pos.get("trailing_activate_pct"),
+            "trailing_drawdown_pct": pos.get("trailing_drawdown_pct"),
+            "peak_price": round(peak, 3),
+            "trailing_trigger": (round(trailing_trigger, 3)
+                                 if trailing_trigger else None),
+            "plan_reason": pos.get("plan_reason") or "",
+            "plan_hold_days": pos.get("plan_hold_days"),
+            "plan_position_pct": pos.get("plan_position_pct"),
+            "plan_invalidation": pos.get("plan_invalidation") or "",
+            "plan_source": pos.get("plan_source") or "",
+            "plan_score": pos.get("plan_score"),
+            "plan_breakdown": pos.get("plan_breakdown"),
+            "status": "open",
             "alerts": pos_alerts})
+    industry_weights = {}
+    for item in items:
+        if item["market_value"] is None:
+            continue
+        key = item["industry"] or "行业无数据"
+        industry_weights[key] = industry_weights.get(key, 0) \
+            + item["market_value"]
+    industry_concentration = [
+        {"industry": k, "market_value": round(v, 2),
+         "weight_pct": round(v / assets * 100, 2) if assets else None,
+         "share_of_holdings_pct": round(
+             v / market_value_total * 100, 1)
+         if market_value_total else None,
+         "warn": bool(market_value_total
+                      and v / market_value_total > 0.5
+                      and k != "行业无数据")}
+        for k, v in sorted(industry_weights.items(),
+                           key=lambda kv: -kv[1])]
+    cap = sentiment_cap_pct(sentiment_temperature)
+    position_weight = (round(market_value_total / assets * 100, 2)
+                       if assets else None)
+    sentiment_block = {
+        "temperature": sentiment_temperature, "cap_pct": cap,
+        "position_weight_pct": position_weight,
+        "over_cap": bool(cap is not None
+                         and position_weight is not None
+                         and position_weight > cap),
+        "note": ("情绪温度无数据，总仓位上限无数据（不擅自限制或放行）"
+                 if cap is None else
+                 "上限映射：温度<20→30%，20-35→50%，35-60→70%，"
+                 "≥60→85%")}
+    if sentiment_block["over_cap"]:
+        alerts.append({
+            "kind": "sentiment_cap", "level": "strong",
+            "position_id": None, "code": "", "name": "",
+            "text": f"总仓位{position_weight:.1f}%超过情绪上限"
+                    f"{cap:.0f}%（温度{sentiment_temperature}）"})
+    for row in industry_concentration:
+        if row["warn"]:
+            alerts.append({
+                "kind": "industry_concentration", "level": "warn",
+                "position_id": None, "code": "", "name": "",
+                "text": f"行业{row['industry']}占持仓市值"
+                        f"{row['share_of_holdings_pct']:.1f}%，集中度过高"})
+    try:
+        from . import calibration
+        attribution = calibration.discipline_attribution()
+    except Exception:  # noqa: BLE001
+        attribution = {"closed_count": 0, "note": "归因数据不可用"}
     return {"total_assets": assets,
+            "industry_concentration": industry_concentration,
+            "sentiment_cap": sentiment_block,
+            "attribution": attribution,
             "total_assets_missing": not assets,
             "market_value_total": round(market_value_total, 2),
             "position_weight_pct": round(
@@ -150,7 +305,10 @@ def evaluate(positions=None, stocks=None, assets=None):
             "items": items, "alerts": alerts,
             "rules": {"weight_warn_pct": WEIGHT_WARN_PCT,
                       "weight_strong_pct": WEIGHT_STRONG_PCT,
-                      "loss_warn_pct": LOSS_WARN_PCT},
+                      "loss_warn_pct": LOSS_WARN_PCT,
+                      "industry_warn_share_pct": 50,
+                      "sentiment_cap": "温度<20→30%/20-35→50%/"
+                                       "35-60→70%/≥60→85%"},
             "disclaimer": DISCLAIMER}
 
 

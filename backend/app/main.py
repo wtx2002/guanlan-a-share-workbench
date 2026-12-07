@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import config, database
 from . import state as _state_mod
-from .api import analysis, features, knowledge, market, research, system
+from .api import analysis, features, gaps, knowledge, market, research, system
 
 # Re-exported for tests / monkeypatching (same module objects).
 from .services import ai_analysis as ai  # noqa: F401
@@ -62,13 +62,14 @@ async def lifespan(_app):
     collector_lock.release()
 
 
-app = FastAPI(title="观澜 A股实时投研工作台", version="0.3.0",
+app = FastAPI(title="观澜 A股实时投研工作台", version="0.2.0",
               lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173",
                    "http://127.0.0.1:5173"], allow_methods=["*"],
                    allow_headers=["*"])
 for _router in (market.router, knowledge.router, analysis.router,
-                research.router, system.router, features.router):
+                research.router, system.router, features.router,
+                gaps.router):
     app.include_router(_router)
 
 _dist = os.path.join(os.path.dirname(os.path.dirname(

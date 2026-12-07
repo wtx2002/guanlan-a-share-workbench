@@ -82,7 +82,10 @@ export interface BacktestResult {
   sharpe: number; final_equity: number;
   equity_curve: { date: string; equity: number }[];
   trade_list: { date: string; price: number; exit_date: string;
-    exit_price: number; return_pct: number }[];
+    exit_price: number; return_pct: number;
+    gross_return_pct?: number; commission?: number;
+    stamp_tax?: number; entry_fees?: number; exit_fees?: number }[];
+  total_fees?: number; timing_blocked_count?: number;
   // Backend has no benchmark curve field; the lab fetches the index
   // kline separately and states it missing when that fails.
   signals?: { date: string; side: string }[];
@@ -107,7 +110,10 @@ export interface Pick {
   amount: number; turnover: number; per: number; pb: number;
   mktcap_yi: number; score: number; reasons: string[]; risks: string[];
   breakdown: { market: ScorePart; news: ScorePart;
-    institution: ScorePart; volume: ScorePart };
+    institution: ScorePart; volume: ScorePart; resonance?: ScorePart };
+  risk_screen?: { verdict: string; penalty: number; reasons: string[];
+    report_name?: string; notice_date?: string };
+  valuation_coordinate?: Record<string, unknown>;
   knowledge: { id: string; title: string; category: string; core: string }[];
 }
 export interface Picks {
@@ -119,6 +125,11 @@ export interface Picks {
   source_status: Record<string, { ok: boolean; count?: number;
     trade_date?: string; errors: Record<string, string> }>;
   model: string; disclaimer: string;
+  long_excluded?: { code: string; name: string; reasons: string[] }[];
+  long_risk_screen?: { pool: number; excluded: number;
+    financial_found: number; note: string };
+  sentiment_gate?: { temperature: number | null; date?: string;
+    threshold: number | null; filtered: number; note: string };
 }
 export interface AnalyzedNews extends NewsItem {
   tags: string[];
@@ -171,9 +182,10 @@ export const api2 = {
       "/api/v1/backtest/strategies"),
   financialCheck: (code: string) =>
     get<FinancialCheck>(`/api/v1/stock/${code}/financial-check`),
-  backtest: (symbol: string, strategy: string) =>
+  backtest: (symbol: string, strategy: string, extra = "") =>
     get<BacktestResult>(
-      `/api/v1/backtest?symbol=${encodeURIComponent(symbol)}&strategy=${strategy}`),
+      `/api/v1/backtest?symbol=${encodeURIComponent(symbol)}` +
+      `&strategy=${strategy}${extra}`),
 };
 
 export interface InstitutionRow {
@@ -535,11 +547,23 @@ export interface PositionItem {
   market_value: number | null; pnl: number | null;
   pnl_pct: number | null; weight_pct: number | null;
   stop_distance_pct: number | null; alerts: PositionAlert[];
+  industry?: string | null; take_profit_pct?: number | null;
+  trailing_activate_pct?: number | null;
+  trailing_drawdown_pct?: number | null; peak_price?: number;
+  trailing_trigger?: number | null; plan_reason?: string;
+  plan_source?: string; plan_score?: number | null;
 }
 export interface PositionsReport {
   total_assets: number | null; total_assets_missing: boolean;
   market_value_total: number; position_weight_pct: number | null;
   items: PositionItem[]; alerts: PositionAlert[]; disclaimer: string;
+  industry_concentration?: { industry: string;
+    share_of_holdings_pct: number | null; warn: boolean }[];
+  sentiment_cap?: { temperature: number | null; cap_pct: number | null;
+    over_cap: boolean; note: string };
+  attribution?: { closed_count: number; note: string;
+    by_close_reason?: { group: string; count: number; status: string;
+      win_rate_pct: number; avg_realized_pct: number }[] };
 }
 export const api7 = {
   positions: () => get<PositionsReport>("/api/v1/positions"),
@@ -569,7 +593,11 @@ export interface Calibration {
   min_sample: number; bucket_rule: string; status: string;
   overall: Record<string, CalibrationBucket>;
   dimensions: Record<string, { label: string;
-    horizons: Record<string, Record<string, CalibrationBucket>> }>;
+    horizons: Record<string, Record<string, CalibrationBucket>>;
+    bucket_labels?: Record<string, string>; missing_count?: number;
+    thresholds?: { p33: number; p66: number } | null;
+    bucket_rule?: string }>;
+  discipline_attribution?: { closed_count: number; note: string };
   suggestions: { dimension: string; action: string; text: string }[];
   limitations: string[];
 }
@@ -608,3 +636,33 @@ export interface AnnouncementPdfReport {
   code: string; status: string; error: string; basis?: string;
   items: AnnouncementPdfItem[];
 }
+
+// ---- competitor gaps: limit review / reason cards / screener /
+// event calendar / valuation coordinate / portfolio backtest ----
+export type GapRecord = Record<string, unknown>;
+export interface ScreenerCondition {
+  field: string; op: string; value: number | string | boolean;
+  value2?: number; raw?: string; label?: string; unit?: string;
+  source?: string;
+}
+export const api8 = {
+  limitReview: () => get<GapRecord>("/api/v1/market/limit-review"),
+  reasonCards: () => get<GapRecord>("/api/v1/anomalies/reason-cards"),
+  screenerParse: (text: string) =>
+    send<{ text: string; conditions: ScreenerCondition[];
+      unparsed: string[]; note: string }>(
+      "/api/v1/screener/parse", "POST", { text }),
+  screenerRun: (body: Record<string, unknown>) =>
+    send<GapRecord>("/api/v1/screener/run", "POST", body),
+  eventCalendar: (scope: string, days = 30) =>
+    get<GapRecord>(`/api/v1/events/calendar?scope=${scope}&days=${days}`),
+  valuation: (symbol: string) =>
+    get<GapRecord>(
+      `/api/v1/valuation/coordinate?symbol=${encodeURIComponent(symbol)}`),
+  portfolioBacktest: (body: Record<string, unknown>) =>
+    send<GapRecord>("/api/v1/backtest/portfolio", "POST", body),
+  closePosition: (id: number, body: Record<string, unknown>) =>
+    send<PositionsReport>(`/api/v1/positions/${id}/close`, "POST", body),
+  closedPositions: () =>
+    get<{ items: GapRecord[] }>("/api/v1/positions/closed"),
+};

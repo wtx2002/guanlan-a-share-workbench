@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api7, type AuctionReport, type AuctionRow, type Calibration,
+import { api7, api8, type AuctionReport, type AuctionRow, type Calibration,
   type AnnouncementPdfReport, type SentimentHistory,
   type PositionsReport } from "../api";
 
@@ -11,7 +11,9 @@ export function PositionsPage() {
   const [report, setReport] = useState<PositionsReport | null>(null);
   const [msg, setMsg] = useState("");
   const [form, setForm] = useState({ code: "", shares: "", cost: "",
-    stop_loss: "", total_assets: "" });
+    stop_loss: "", total_assets: "", industry: "",
+    take_profit_pct: "", trailing_activate_pct: "",
+    trailing_drawdown_pct: "", plan_reason: "", plan_source: "" });
   const load = useCallback(() => {
     api7.positions().then(setReport)
       .catch((e) => setMsg(`持仓加载失败：${String(e)}`));
@@ -27,6 +29,13 @@ export function PositionsPage() {
       if (form.stop_loss) body.stop_loss = Number(form.stop_loss);
       if (form.total_assets) {
         body.total_assets = Number(form.total_assets);
+      }
+      for (const k of ["take_profit_pct", "trailing_activate_pct",
+                       "trailing_drawdown_pct"] as const) {
+        if (form[k]) body[k] = Number(form[k]);
+      }
+      for (const k of ["industry", "plan_reason", "plan_source"] as const) {
+        if (form[k]) body[k] = form[k];
       }
       setReport(await api7.addPosition(body));
       setMsg("已录入（手动记录，不连接真实账户）");
@@ -52,6 +61,20 @@ export function PositionsPage() {
           onChange={(e) => set("stop_loss", e.target.value)} />
         <input placeholder="总资产(元)" value={form.total_assets}
           onChange={(e) => set("total_assets", e.target.value)} />
+        <input placeholder="行业(可选)" value={form.industry}
+          onChange={(e) => set("industry", e.target.value)} />
+        <input placeholder="止盈%(可选)" value={form.take_profit_pct}
+          onChange={(e) => set("take_profit_pct", e.target.value)} />
+        <input placeholder="移动锁利激活%(可选)"
+          value={form.trailing_activate_pct}
+          onChange={(e) => set("trailing_activate_pct", e.target.value)} />
+        <input placeholder="移动锁利回撤%(可选)"
+          value={form.trailing_drawdown_pct}
+          onChange={(e) => set("trailing_drawdown_pct", e.target.value)} />
+        <input placeholder="买入计划理由(可选)" value={form.plan_reason}
+          onChange={(e) => set("plan_reason", e.target.value)} />
+        <input placeholder="计划来源如长线榜(可选)" value={form.plan_source}
+          onChange={(e) => set("plan_source", e.target.value)} />
         <button onClick={submit}>录入持仓</button>
         <button className="ml-8" onClick={load}>刷新</button>
       </div>
@@ -63,6 +86,17 @@ export function PositionsPage() {
             {" · "}持仓市值 {num(report.market_value_total)}元
             {" · "}总仓位 {num(report.position_weight_pct, 1)}%
           </div>
+          {report.sentiment_cap && (
+            <div className="muted">
+              情绪总仓位上限：{report.sentiment_cap.cap_pct == null
+                ? "无数据" : `${report.sentiment_cap.cap_pct}%`}
+              （{report.sentiment_cap.note}）
+            </div>)}
+          {(report.industry_concentration ?? []).map((r) => (
+            <span key={r.industry} className="tag">
+              {r.industry} 占持仓{num(r.share_of_holdings_pct, 1)}%
+              {r.warn ? "（集中度警告）" : ""}
+            </span>))}
           {report.alerts.map((a, i) => (
             <div key={i} className="down">
               {a.name}({a.code}) {a.text}
@@ -81,13 +115,35 @@ export function PositionsPage() {
                   <td className={(p.pnl ?? 0) >= 0 ? "up" : "down"}>
                     {num(p.pnl)} ({num(p.pnl_pct, 1)}%)</td>
                   <td>{num(p.stop_distance_pct, 1)}%</td>
-                  <td><button onClick={() =>
-                    api7.deletePosition(p.id).then(setReport)
-                      .catch((e) => setMsg(String(e)))}>删除</button></td>
+                  <td>
+                    <button onClick={() => {
+                      const price = window.prompt("平仓价格");
+                      if (!price) return;
+                      const reason = window.prompt(
+                        "平仓原因（如止盈/止损/移动锁利/计划失效）") ?? "";
+                      api8.closePosition(p.id, {
+                        close_price: Number(price),
+                        close_reason: reason }).then(setReport)
+                        .catch((e) => setMsg(String(e)));
+                    }}>平仓</button>
+                    <button className="ml-8" onClick={() =>
+                      api7.deletePosition(p.id).then(setReport)
+                        .catch((e) => setMsg(String(e)))}>删除</button>
+                  </td>
                 </tr>))}
             </tbody></table>
           {!report.items.length &&
             <div className="muted">暂无持仓记录</div>}
+          {report.attribution && (
+            <div className="muted">
+              平仓归因：已平仓{report.attribution.closed_count}笔 ·
+              {report.attribution.note}
+              {(report.attribution.by_close_reason ?? []).map((g) => (
+                <span key={g.group} className="tag">
+                  {g.group} {g.count}笔 胜率{g.win_rate_pct}%
+                  均{g.avg_realized_pct}%（{g.status}）
+                </span>))}
+            </div>)}
           <div className="muted">{report.disclaimer}</div>
         </>)}
     </section>
@@ -106,8 +162,9 @@ export function CalibrationPage() {
     <section className="card">
       <h3>选股胜率自校准</h3>
       <div className="muted">
-        按行情/新闻/机构/量价四维分段统计1/5/20日胜率与超额；
-        权重建议仅供参考，不自动调整。样本不足明示。
+        连续维度按样本33/66分位数三分位，量价按进场/低吸/中性/撤离
+        类别分桶；统计1/5/20日胜率与超额。权重建议仅供参考，
+        不自动调整。样本不足明示。
       </div>
       {msg && <div className="down">{msg}</div>}
       {data && (
@@ -123,22 +180,34 @@ export function CalibrationPage() {
             <div className="muted mt-8">
               暂无权重调整建议（样本不足或分段差异不显著）
             </div>)}
+          <div className="muted">{data.bucket_rule}</div>
+          {data.discipline_attribution && (
+            <div className="muted">
+              纪律平仓归因衔接：已平仓
+              {data.discipline_attribution.closed_count}笔 ·
+              {data.discipline_attribution.note}
+            </div>)}
           <table><thead><tr><th>维度</th><th>期限</th>
-            <th>低分段 胜率/超额(n)</th><th>中分段</th>
-            <th>高分段</th></tr></thead>
+            <th>分桶 胜率/超额(n)</th></tr></thead>
             <tbody>
               {Object.entries(data.dimensions).flatMap(([dim, d]) =>
                 Object.entries(d.horizons).map(([h, buckets]) => (
                   <tr key={`${dim}-${h}`}>
-                    <td>{d.label}</td><td>{h}日</td>
-                    {(["low", "mid", "high"] as const).map((b) => (
-                      <td key={b}>
-                        {buckets[b].count
-                          ? `${num(buckets[b].win_rate_pct, 1)}% / ` +
-                            `${num(buckets[b].avg_relative_return_pct)}pp` +
-                            ` (${buckets[b].count})`
+                    <td>{d.label}
+                      {d.thresholds
+                        ? `（33分位${d.thresholds.p33} / 66分位${d.thresholds.p66}）`
+                        : ""}
+                      {d.missing_count
+                        ? ` 缺失${d.missing_count}` : ""}</td>
+                    <td>{h}日</td>
+                    <td>{Object.entries(buckets).map(([b, v]) => (
+                      <span key={b} className="tag">
+                        {d.bucket_labels?.[b] ?? b}：
+                        {v.count
+                          ? `${num(v.win_rate_pct, 1)}% / ` +
+                            `${num(v.avg_relative_return_pct)}pp (${v.count})`
                           : "无样本"}
-                      </td>))}
+                      </span>))}</td>
                   </tr>)))}
             </tbody></table>
           {data.limitations.map((t, i) => (

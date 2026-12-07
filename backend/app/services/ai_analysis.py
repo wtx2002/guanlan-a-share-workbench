@@ -798,11 +798,114 @@ def _sectors_as_of(sectors, moment, historical=False,
     return out, reason
 
 
+def long_risk_screen(stock, summary):
+    """轻量排雷 for long Top30 pool. Red lines exclude, yellow heavy
+    penalty, missing core data downgrades. summary is a real
+    disclosed financial summary or None."""
+    name = str(stock.get("name") or "")
+    if _is_st(name):
+        return {"verdict": "exclude", "penalty": 0,
+                "reasons": ["ST/退市风险红线"]}
+    if not summary:
+        return {"verdict": "downgrade", "penalty": 8,
+                "reasons": ["财务摘要无数据，观察降级扣8分"]}
+    reasons, penalty, exclude = [], 0, False
+    deducted = summary.get("deducted_profit")
+    net = summary.get("net_profit")
+    ocf = summary.get("ocf")
+    goodwill = summary.get("goodwill_ratio_pct")
+    debt = summary.get("debt_ratio_pct")
+    if deducted is not None and deducted < 0:
+        exclude = True
+        reasons.append("扣非净利润为负（红线）")
+    if goodwill is not None and goodwill > 50:
+        exclude = True
+        reasons.append(f"商誉/净资产{goodwill:.0f}%>50%（红线）")
+    elif goodwill is not None and goodwill > 30:
+        penalty += 10
+        reasons.append(f"商誉/净资产{goodwill:.0f}%>30%扣10分")
+    if ocf is not None and net and net > 0 and ocf < 0:
+        penalty += 12
+        reasons.append("经营现金流为负而净利为正扣12分")
+    elif ocf is not None and net and net > 0 and ocf / net < 0.5:
+        penalty += 6
+        reasons.append("经营现金流/净利<0.5扣6分")
+    cal = summary.get("cash_and_loans") or {}
+    money, assets = cal.get("money"), cal.get("total_assets")
+    loans = (cal.get("short_loan") or 0) + (cal.get("long_loan") or 0)
+    if money and assets and loans:
+        if money / assets > 0.2 and loans / assets > 0.2:
+            penalty += 10
+            reasons.append("存贷双高（货币资金与有息负债均>总资产20%）扣10分")
+    if debt is not None and debt > 80:
+        penalty += 8
+        reasons.append(f"资产负债率{debt:.0f}%>80%扣8分")
+    growth = summary.get("deducted_growth_pct")
+    if growth is not None and growth < -30:
+        penalty += 8
+        reasons.append(f"扣非增速{growth:.0f}%<-30%扣8分")
+    missing = [label for label, value in (
+        ("扣非净利", deducted), ("经营现金流", ocf),
+        ("商誉占比", goodwill)) if value is None]
+    if missing:
+        penalty += 4
+        reasons.append("核心字段缺失（" + "/".join(missing) + "）降级扣4分")
+    if exclude:
+        return {"verdict": "exclude", "penalty": penalty,
+                "reasons": reasons}
+    return {"verdict": "penalty" if penalty else "pass",
+            "penalty": penalty, "reasons": reasons or ["轻量排雷通过"]}
+
+
+def resonance_map(stocks, sectors, sector_members):
+    """code -> resonance slot from real constituent membership.
+
+    Score only when >=2 limit-up stocks share a sector the stock
+    belongs to: min(8, 2*同板块涨停家数). No membership = missing."""
+    from .anomaly import is_limit_up
+    limit_codes = {str(s.get("code")) for s in stocks if is_limit_up(s)}
+    sector_limit = {}
+    members_by_sector = {}
+    for code, sector_codes in (sector_members or {}).items():
+        for scode in sector_codes or []:
+            members_by_sector.setdefault(scode, set()).add(code)
+    for scode, members in members_by_sector.items():
+        sector_limit[scode] = len(members & limit_codes)
+    out = {}
+    for s in stocks:
+        code = str(s.get("code") or "")
+        member_of = (sector_members or {}).get(code)
+        if not member_of:
+            out[code] = {"score": 0.0, "missing": True, "evidence": []}
+            continue
+        best = None
+        for scode in member_of:
+            count = sector_limit.get(scode, 0)
+            sector = (sectors or {}).get(scode) or {}
+            if best is None or count > best[0]:
+                best = (count, scode, sector)
+        count, scode, sector = best
+        score = float(min(8, 2 * count)) if count >= 2 else 0.0
+        out[code] = {
+            "score": score, "missing": False,
+            "evidence": [{
+                "kind": "sector_resonance", "sector_code": scode,
+                "sector_name": sector.get("name"),
+                "sector_pct": sector.get("pct"),
+                "sector_limit_up_count": count,
+                "signal": (f"同板块涨停{count}家共振+{score:.0f}分"
+                           if score else
+                           f"同板块涨停{count}家，未达共振门槛（≥2）")}]}
+    return out
+
+
 def build_picks(stocks, sectors=None, top=15, news_items=None,
                 capital_maps=None, source_status=None, now=None,
                 as_of=None, snapshot_id=None, baseline=None,
                 snapshot_source=None, historical=None,
-                sectors_verified=False):
+                sectors_verified=False, financial_summaries=None,
+                sector_members=None, board_map=None,
+                sentiment_temperature=None, sentiment_date=None):
     """Ranking over normalised rows (testable, no network).
 
     news_items / capital_maps are the fusion inputs; when a source is
@@ -850,14 +953,20 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
             if evidence:
                 fusion["institution"][code] = {"score": score,
                                                "evidence": evidence}
+    resonance = resonance_map(valid, sectors, sector_members)
     short, long_ = [], []
     for s in valid:
         scored = short_score(s)
         if scored and scored[0] > 0:
-            short.append(_pick(s, scored, SHORT_KNOWLEDGE, fusion,
-                               board="short", snapshot_id=snapshot_id,
-                               research_as_of=research_as_of,
-                               moment=moment, historical=historical))
+            pick = _pick(s, scored, SHORT_KNOWLEDGE, fusion,
+                         board="short", snapshot_id=snapshot_id,
+                         research_as_of=research_as_of,
+                         moment=moment, historical=historical)
+            slot = resonance.get(pick["code"]) or {
+                "score": 0.0, "missing": True, "evidence": []}
+            pick["breakdown"]["resonance"] = slot
+            pick["score"] = round(pick["score"] + slot["score"], 1)
+            short.append(pick)
         scored = long_score(s)
         if scored and scored[0] > 0:
             long_.append(_pick(s, scored, LONG_KNOWLEDGE, fusion,
@@ -865,7 +974,62 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
                                research_as_of=research_as_of,
                                moment=moment, historical=historical))
     short.sort(key=lambda x: -x["score"])
+    # 情绪温度过滤: ice raises the short-board entry bar.
+    if sentiment_temperature is None:
+        sentiment_gate = {"temperature": None, "date": sentiment_date,
+                          "threshold": None, "filtered": 0,
+                          "note": "情绪温度无数据，不设门槛（明示）"}
+    else:
+        temp = float(sentiment_temperature)
+        threshold = 45 if temp < 20 else 35 if temp < 35 else None
+        before = len(short)
+        if threshold is not None:
+            short = [p for p in short if p["score"] >= threshold]
+        sentiment_gate = {
+            "temperature": temp, "date": sentiment_date,
+            "threshold": threshold, "filtered": before - len(short),
+            "note": ("冰点（温度<20）短线入选门槛45分" if temp < 20 else
+                     "偏冷（20≤温度<35）短线入选门槛35分" if temp < 35
+                     else "温度≥35，不额外设门槛")}
     long_.sort(key=lambda x: -x["score"])
+    # 长线Top30轻量排雷前置: red-line exclude, penalty re-rank.
+    long_pool = long_[:30]
+    by_code = {str(s.get("code")): s for s in valid}
+    long_excluded = []
+    for pick in long_pool:
+        summary = (financial_summaries or {}).get(pick["code"])
+        screen = long_risk_screen(by_code.get(pick["code"]) or {},
+                                  summary)
+        pick["risk_screen"] = {
+            **screen,
+            "report_name": (summary or {}).get("report_name"),
+            "notice_date": (summary or {}).get("notice_date")}
+        if screen["verdict"] == "exclude":
+            long_excluded.append({
+                "code": pick["code"], "name": pick["name"],
+                "score_before": pick["score"],
+                "reasons": screen["reasons"]})
+        else:
+            pick["score"] = round(pick["score"] - screen["penalty"], 1)
+            if screen["penalty"]:
+                pick["risks"] = list(pick["risks"]) + screen["reasons"]
+        # 同板块估值坐标（中位数偏离）when mapping available.
+        if board_map:
+            from .valuation import industry_median
+            pick["valuation_coordinate"] = industry_median(
+                pick["code"],
+                {str(s.get("code")): s for s in valid}, board_map)
+    long_kept = [p for p in long_pool
+                 if p["risk_screen"]["verdict"] != "exclude"]
+    long_kept.sort(key=lambda x: -x["score"])
+    long_risk_meta = {
+        "pool": len(long_pool), "excluded": len(long_excluded),
+        "financial_found": sum(
+            1 for p in long_pool
+            if (financial_summaries or {}).get(p["code"])),
+        "note": "长线先取Top30候选池做轻量排雷（红线剔除/黄线重扣/"
+                "缺数据降级扣分），再输出Top15；剔除后不足15只不从"
+                "池外补位冒充已排雷"}
     sector_strength = {"industry": [], "concept": []}
     for kind in sector_strength:
         rows = [v for v in (sectors or {}).values() if v.get("kind") == kind]
@@ -877,7 +1041,10 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
             for v in rows[:5]]
     return {
         "stock_count": len(valid),
-        "short": short[:top], "long": long_[:top],
+        "short": short[:top], "long": long_kept[:top],
+        "long_excluded": long_excluded,
+        "long_risk_screen": long_risk_meta,
+        "sentiment_gate": sentiment_gate,
         "sector_strength": sector_strength,
         "research_as_of": research_as_of,
         "as_of": research_as_of,
@@ -1120,6 +1287,67 @@ def insufficient_data_picks(as_of=None, reason=""):
     }
 
 
+def _gap_inputs(stocks, sectors, moment, historical):
+    """Real inputs for 排雷/共振/情绪过滤; each degrades labelled."""
+    out = {"financial_summaries": None, "sector_members": None,
+           "board_map": None, "sentiment_temperature": None,
+           "sentiment_date": None}
+    try:
+        from . import datacenter
+        candidates = []
+        for s in stocks:
+            scored = long_score(s)
+            if scored and scored[0] > 0:
+                candidates.append((scored[0], str(s.get("code"))))
+        candidates.sort(reverse=True)
+        codes = [c for _, c in candidates[:30]]
+        if codes:
+            summaries, _meta = datacenter.financial_summaries(
+                codes, as_of=moment.date().isoformat(),
+                with_balance=True)
+            out["financial_summaries"] = summaries
+        if not historical:
+            mapping, meta = datacenter.board_mapping()
+            if meta.get("ok"):
+                out["board_map"] = mapping
+    except Exception:
+        logger.warning("gap financial inputs failed", exc_info=True)
+    if not historical and sectors:
+        try:
+            from . import boards as boards_svc
+            strong = sorted(
+                sectors.items(), key=lambda kv: -_f(kv[1], "pct"))[:12]
+            members = {}
+            for scode, _row in strong:
+                try:
+                    result = boards_svc.get_constituents(scode)
+                except Exception:
+                    continue
+                for row in result.get("items") or []:
+                    code = str(row.get("code") or "")
+                    if code:
+                        members.setdefault(code, []).append(scode)
+            out["sector_members"] = members or None
+        except Exception:
+            logger.warning("sector members failed", exc_info=True)
+    try:
+        from .. import database as _db
+        rows = _db.sentiment_rows_with_codes(days=10)
+        usable = [r for r in rows
+                  if str(r.get("date")) <= moment.date().isoformat()]
+        if usable:
+            latest = usable[-1]
+            age = (moment.date()
+                   - datetime.fromisoformat(
+                       str(latest["date"])).date()).days
+            if age <= 5:
+                out["sentiment_temperature"] = latest.get("temperature")
+                out["sentiment_date"] = latest.get("date")
+    except Exception:
+        logger.warning("sentiment gate input failed", exc_info=True)
+    return out
+
+
 def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
                 collector_snapshot=None, baseline=None,
                 strict_as_of=False):
@@ -1314,7 +1542,8 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
         now=moment, as_of=moment, snapshot_id=actual_snapshot_id,
         baseline=baseline, snapshot_source=snapshot_source,
         historical=historical,
-        sectors_verified=bool(sectors_bundle))
+        sectors_verified=bool(sectors_bundle),
+        **_gap_inputs(stocks, sectors, moment, historical))
     data["snapshot"] = report
     data["snapshot_source"] = snapshot_source
     data["quote_time"] = report.get("quote_time")

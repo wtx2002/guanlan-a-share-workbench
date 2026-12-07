@@ -1698,35 +1698,75 @@ def mark_briefing_pushed(briefing_id):
 
 # ---- manual positions (trading-discipline engine, no broker link) ----
 
-_POSITION_COLS = ("id,symbol,code,name,shares,cost,stop_loss,note,"
-                  "alert_state,created_at,updated_at")
+_POSITION_FIELDS = [
+    "id", "symbol", "code", "name", "shares", "cost", "stop_loss",
+    "note", "alert_state", "created_at", "updated_at", "industry",
+    "take_profit_pct", "take_profit_price", "trailing_activate_pct",
+    "trailing_drawdown_pct", "peak_price", "plan_reason",
+    "plan_hold_days", "plan_position_pct", "plan_invalidation",
+    "plan_source", "plan_score", "plan_breakdown", "status",
+    "closed_at", "close_price", "close_reason", "realized_pnl",
+    "realized_pct"]
+_POSITION_COLS = ",".join(_POSITION_FIELDS)
 
 
 def _position_row(r):
-    return {"id": r[0], "symbol": r[1], "code": r[2], "name": r[3] or "",
-            "shares": r[4], "cost": r[5], "stop_loss": r[6],
-            "note": r[7] or "", "alert_state": r[8] or "",
-            "created_at": r[9], "updated_at": r[10]}
+    out = dict(zip(_POSITION_FIELDS, r))
+    out["name"] = out.get("name") or ""
+    out["note"] = out.get("note") or ""
+    out["alert_state"] = out.get("alert_state") or ""
+    out["status"] = out.get("status") or "open"
+    try:
+        out["plan_breakdown"] = json.loads(out.get("plan_breakdown") or "null")
+    except (TypeError, ValueError):
+        out["plan_breakdown"] = None
+    return out
 
 
-def list_positions():
+def list_positions(status=None):
+    clause = ""
+    params = ()
+    if status in ("open", "closed"):
+        clause = " WHERE COALESCE(status,'open')=?"
+        params = (status,)
     with _read_guard():
         rows = _rdb().execute(
-            f"SELECT {_POSITION_COLS} FROM positions ORDER BY id"
-        ).fetchall()
+            f"SELECT {_POSITION_COLS} FROM positions{clause} ORDER BY id",
+            params).fetchall()
     return [_position_row(r) for r in rows]
 
 
+_POSITION_PLAN_FIELDS = {
+    "industry", "take_profit_pct", "take_profit_price",
+    "trailing_activate_pct", "trailing_drawdown_pct", "peak_price",
+    "plan_reason", "plan_hold_days", "plan_position_pct",
+    "plan_invalidation", "plan_source", "plan_score", "plan_breakdown"}
+
+
+def _plan_values(fields):
+    out = {}
+    for key, value in (fields or {}).items():
+        if key not in _POSITION_PLAN_FIELDS:
+            continue
+        out[key] = (json.dumps(value, ensure_ascii=False)
+                    if key == "plan_breakdown" and value is not None
+                    else value)
+    return out
+
+
 def add_position(symbol, code, name, shares, cost, stop_loss=None,
-                 note=""):
+                 note="", plan=None):
     now = int(time.time())
+    extra = _plan_values(plan)
+    cols = ["symbol", "code", "name", "shares", "cost", "stop_loss",
+            "note", "alert_state", "created_at", "updated_at", "status",
+            *extra]
+    vals = [symbol, code, name or "", float(shares), float(cost),
+            stop_loss, note or "", "", now, now, "open", *extra.values()]
     with _lock:
         cur = _db().execute(
-            "INSERT INTO positions(symbol,code,name,shares,cost,"
-            "stop_loss,note,alert_state,created_at,updated_at)"
-            " VALUES(?,?,?,?,?,?,?,'',?,?)",
-            (symbol, code, name or "", float(shares), float(cost),
-             stop_loss, note or "", now, now))
+            f"INSERT INTO positions({','.join(cols)})"
+            f" VALUES({','.join('?' * len(cols))})", vals)
         _db().commit()
         row = _db().execute(
             f"SELECT {_POSITION_COLS} FROM positions WHERE id=?",
@@ -1737,6 +1777,7 @@ def add_position(symbol, code, name, shares, cost, stop_loss=None,
 def update_position(position_id, fields):
     allowed = {"name", "shares", "cost", "stop_loss", "note"}
     sets = {k: v for k, v in (fields or {}).items() if k in allowed}
+    sets.update(_plan_values(fields))
     if not sets:
         return None
     sets["updated_at"] = int(time.time())
@@ -1760,6 +1801,43 @@ def delete_position(position_id):
                             (position_id,))
         _db().commit()
         return cur.rowcount > 0
+
+
+def close_position(position_id, close_price, close_reason, closed_at):
+    """Close an open manual position; realized PnL excludes fees."""
+    with _lock:
+        row = _db().execute(
+            f"SELECT {_POSITION_COLS} FROM positions WHERE id=?",
+            (position_id,)).fetchone()
+        if not row:
+            return None
+        pos = _position_row(row)
+        if pos.get("status") == "closed":
+            return pos
+        price = float(close_price)
+        pnl = round((price - float(pos["cost"])) * float(pos["shares"]), 2)
+        pct = (round((price / float(pos["cost"]) - 1) * 100, 2)
+               if float(pos["cost"]) else None)
+        _db().execute(
+            "UPDATE positions SET status='closed',closed_at=?,"
+            "close_price=?,close_reason=?,realized_pnl=?,realized_pct=?,"
+            "updated_at=? WHERE id=?",
+            (str(closed_at)[:10], price, close_reason or "", pnl, pct,
+             int(time.time()), position_id))
+        _db().commit()
+        row = _db().execute(
+            f"SELECT {_POSITION_COLS} FROM positions WHERE id=?",
+            (position_id,)).fetchone()
+    return _position_row(row)
+
+
+def set_position_peak(position_id, peak_price):
+    with _lock:
+        _db().execute(
+            "UPDATE positions SET peak_price=? WHERE id=? AND"
+            " COALESCE(status,'open')='open'",
+            (float(peak_price), position_id))
+        _db().commit()
 
 
 def set_position_alert_state(position_id, alert_state):
@@ -1854,3 +1932,36 @@ def sentiment_limit_codes_before(date, limit=30):
             " WHERE date<? ORDER BY date DESC LIMIT ?",
             (str(date)[:10], max(1, min(int(limit), 60)))).fetchall()
     return [(r[0], json.loads(r[1] or "[]")) for r in rows]
+
+
+def sentiment_rows_with_codes(days=60, before=None):
+    """Sentiment rows including limit-up codes, oldest first."""
+    clause = " WHERE date<?" if before else ""
+    params = ((str(before)[:10],) if before else ()) + (
+        max(1, min(int(days), 500)),)
+    with _read_guard():
+        rows = _rdb().execute(
+            f"SELECT {_SENTIMENT_COLS} FROM sentiment_daily{clause}"
+            " ORDER BY date DESC LIMIT ?", params).fetchall()
+    return [_sentiment_row(r, with_codes=True) for r in reversed(rows)]
+
+
+def latest_sentiment_row():
+    rows = sentiment_rows_with_codes(days=1)
+    return rows[-1] if rows else None
+
+
+def news_since(ts, limit=3000):
+    """Persisted news first seen at/after ts, newest first."""
+    with _read_guard():
+        rows = _rdb().execute(
+            "SELECT payload FROM news_events WHERE ts>=?"
+            " ORDER BY ts DESC LIMIT ?",
+            (int(ts), max(1, min(int(limit), 10000)))).fetchall()
+    out = []
+    for (payload,) in rows:
+        try:
+            out.append(json.loads(payload or "{}"))
+        except ValueError:
+            continue
+    return out

@@ -34,6 +34,11 @@ const CalibrationPage = lazyPage(() => import("./pages/FeaturesPages"), "Calibra
 const AuctionPage = lazyPage(() => import("./pages/FeaturesPages"), "AuctionPage");
 const SentimentPage = lazyPage(() => import("./pages/FeaturesPages"), "SentimentPage");
 const AnnouncementsPage = lazyPage(() => import("./pages/FeaturesPages"), "AnnouncementsPage");
+const LimitReviewPage = lazyPage(() => import("./pages/GapsPages"), "LimitReviewPage");
+const ReasonCardsPage = lazyPage(() => import("./pages/GapsPages"), "ReasonCardsPage");
+const ScreenerPage = lazyPage(() => import("./pages/GapsPages"), "ScreenerPage");
+const EventCalendarPage = lazyPage(() => import("./pages/GapsPages"), "EventCalendarPage");
+const ValuationPage = lazyPage(() => import("./pages/GapsPages"), "ValuationPage");
 const BreadthChart = lazyPage(() => import("./charts"), "BreadthChart");
 const SectorBarChart = lazyPage(() => import("./charts"), "SectorBarChart");
 const KlineChart = lazyPage(() => import("./charts"), "KlineChart");
@@ -737,6 +742,11 @@ export default function App() {
         {tab === "auction" && <AuctionPage />}
         {tab === "sentiment" && <SentimentPage />}
         {tab === "announcements" && <AnnouncementsPage />}
+        {tab === "limitreview" && <LimitReviewPage />}
+        {tab === "reasons" && <ReasonCardsPage />}
+        {tab === "screener" && <ScreenerPage />}
+        {tab === "events" && <EventCalendarPage />}
+        {tab === "valuation" && <ValuationPage />}
         {tab === "sources" && (
           <SourcesPage data={sources.data} restoreMsg={restoreMsg}
             onRestore={async (f: File) => {

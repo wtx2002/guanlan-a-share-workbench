@@ -15,11 +15,24 @@ def _stocks():
         return dict(state.stocks)
 
 
+def _evaluate():
+    temperature = None
+    try:
+        row = database.latest_sentiment_row()
+        if row:
+            temperature = row.get("temperature")
+    except Exception:  # noqa: BLE001 - cap labelled no-data
+        temperature = None
+    return discipline.evaluate(stocks=_stocks(),
+                               sentiment_temperature=temperature,
+                               persist_peak=True)
+
+
 # ---- 1) trading-discipline engine (manual positions, no broker) ----
 
 @router.get("/api/v1/positions")
 def list_positions():
-    return discipline.evaluate(stocks=_stocks())
+    return _evaluate()
 
 
 @router.post("/api/v1/positions")
@@ -28,7 +41,7 @@ def create_position(payload: dict = Body(...)):
         row = discipline.create(payload, stocks=_stocks())
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    return {"item": row, **discipline.evaluate(stocks=_stocks())}
+    return {"item": row, **_evaluate()}
 
 
 @router.patch("/api/v1/positions/{position_id}")
@@ -39,14 +52,30 @@ def update_position(position_id: int, payload: dict = Body(...)):
         raise HTTPException(400, str(e)) from e
     if row is None:
         raise HTTPException(404, "position not found")
-    return {"item": row, **discipline.evaluate(stocks=_stocks())}
+    return {"item": row, **_evaluate()}
 
 
 @router.delete("/api/v1/positions/{position_id}")
 def delete_position(position_id: int):
     if not database.delete_position(position_id):
         raise HTTPException(404, "position not found")
-    return {"ok": True, **discipline.evaluate(stocks=_stocks())}
+    return {"ok": True, **_evaluate()}
+
+
+@router.post("/api/v1/positions/{position_id}/close")
+def close_position(position_id: int, payload: dict = Body(...)):
+    try:
+        row = discipline.close(position_id, payload)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if row is None:
+        raise HTTPException(404, "position not found")
+    return {"item": row, **_evaluate()}
+
+
+@router.get("/api/v1/positions/closed")
+def closed_positions():
+    return {"items": database.list_positions(status="closed")}
 
 
 @router.put("/api/v1/positions/settings")
@@ -55,7 +84,7 @@ def position_settings(payload: dict = Body(...)):
         discipline.set_total_assets(payload.get("total_assets"))
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    return discipline.evaluate(stocks=_stocks())
+    return _evaluate()
 
 
 # ---- 2) pick win-rate self-calibration (advisory only) ----

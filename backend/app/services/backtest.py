@@ -87,6 +87,60 @@ def _adj_price(bar, raw_price, entry_factor):
     return raw_price
 
 
+def mark_price(bar, entry_factor=None):
+    """Ex-rights-continuous mark for stop/equity/open-position.
+
+    raw_close present: raw * f_now / f_entry. Only qfq close present:
+    qfq / f_entry (qfq = raw * f_now, so this equals the same
+    continuous price). Mixing qfq close with a raw entry price
+    directly would fake a crash/gain across ex-dates."""
+    raw = bar.get("raw_close")
+    if raw:
+        return _adj_price(bar, raw, entry_factor)
+    close = bar.get("close")
+    if close and entry_factor:
+        return close / entry_factor
+    return close
+
+
+DEFAULT_COST_MODEL = {"commission_rate": 0.00025, "stamp_tax_rate": 0.0005,
+                      "min_commission": 5.0, "min_commission_on": True}
+
+
+def _fees(amount, side, cost_model):
+    """(commission, stamp_tax) cash fees for a trade amount."""
+    if not cost_model:
+        return 0.0, 0.0
+    commission = amount * float(cost_model.get("commission_rate") or 0)
+    if cost_model.get("min_commission_on"):
+        commission = max(commission,
+                         float(cost_model.get("min_commission") or 0))
+    stamp = (amount * float(cost_model.get("stamp_tax_rate") or 0)
+             if side == "sell" else 0.0)
+    return round(commission, 2), round(stamp, 2)
+
+
+def _timing_pass(timing, day):
+    """(allowed, reason). Missing timing data blocks new entries."""
+    if not timing or timing.get("mode") in (None, "", "none"):
+        return True, None
+    series = timing.get("series") or {}
+    value = series.get(day)
+    if value is None:
+        return False, "timing_data_missing"
+    if timing["mode"] == "index_ma20":
+        if isinstance(value, dict):
+            close, ma20 = value.get("close"), value.get("ma20")
+            if close is None or ma20 is None:
+                return False, "timing_data_missing"
+            return close > ma20, "index_below_ma20"
+        return bool(value), "index_below_ma20"
+    if timing["mode"] == "sentiment":
+        threshold = float(timing.get("threshold") or 50)
+        return float(value) >= threshold, "sentiment_below_threshold"
+    return True, None
+
+
 def _fetch(url, timeout=15):
     from .. import http_client
     return http_client.get_text(url, timeout=timeout, headers=HEADERS)
@@ -280,8 +334,7 @@ def _exit_signal(strategy, bars, i, entry_price, held_days,
     c = closes[i]
     # Hard stop on the ex-rights-continuous mark: a split halving
     # raw_close must not fake a -50% crash / stop-out.
-    mark = _adj_price(bars[i], bars[i].get("raw_close", c),
-                      entry_factor)
+    mark = mark_price(bars[i], entry_factor)
     if mark <= entry_price * 0.92:  # hard stop -8%
         return True
     if strategy in ("ma_breakout", "volume_breakout"):
@@ -297,7 +350,7 @@ def _exit_signal(strategy, bars, i, entry_price, held_days,
 
 def run_backtest(bars, strategy, capital=100000.0, symbol="",
                  gap_limit=None, cost=COST, slippage=0.0,
-                 lot_size=100, st=False):
+                 lot_size=100, st=False, cost_model=None, timing=None):
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy {strategy}")
     if len(bars) < 60:
@@ -315,6 +368,7 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
     pending = None  # {side, signal_date, order}
     trades, equity, signals, orders = [], [], [], []
     realised_cash = capital
+    timing_blocked = []
 
     def exec_price(bar, side):
         # Execution only on unadjusted prices. Adjusted-only bars
@@ -325,6 +379,11 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
             if bar.get("adjusted"):
                 return None
             raw = bar["open"]
+        if cost_model:
+            # Real asymmetric costs are cash fees (see _fees);
+            # only slippage moves the execution price.
+            return raw * (1 + slippage) if side == "buy" \
+                else raw * (1 - slippage)
         adj = cost + slippage
         return raw * (1 + adj) if side == "buy" else raw * (1 - adj)
 
@@ -369,34 +428,55 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                 qty = cash / price
                 if lot_size:
                     qty = int(qty // lot_size) * lot_size
+                # Cash fees must also be affordable.
+                while qty > 0:
+                    commission, _ = _fees(qty * price, "buy", cost_model)
+                    if qty * price + commission <= cash + 1e-9:
+                        break
+                    qty -= lot_size or 1
                 if qty <= 0:
                     order.update(status="unfilled",
                                  reason="insufficient_cash_for_lot")
                 else:
-                    shares, cash = float(qty), cash - qty * price
+                    commission, _ = _fees(qty * price, "buy", cost_model)
+                    shares = float(qty)
+                    cash -= qty * price + commission
                     entry = {"date": bar["date"], "price": round(price, 3),
                              "index": i, "shares": shares,
-                             "factor": _factor(bar)}
+                             "factor": _factor(bar),
+                             "entry_fees": commission,
+                             "entry_amount": round(qty * price, 2)}
                     order.update(status="filled", fill_date=bar["date"],
-                                 fill_price=round(price, 3))
+                                 fill_price=round(price, 3),
+                                 fees=commission)
                 pending = None
             elif side == "sell" and shares:
                 # Continuous pricing: split/dividend-adjusted sell
                 # price so proceeds include the expanded share count.
                 price = _adj_price(bar, exec_price(bar, "sell"),
                                    (entry or {}).get("factor"))
-                proceeds = shares * price
+                gross = shares * price
+                commission, stamp = _fees(gross, "sell", cost_model)
+                proceeds = gross - commission - stamp
                 cash += proceeds
                 realised_cash = cash
-                trades.append({**entry, "exit_date": bar["date"],
-                               "exit_price": round(price, 3),
-                               "return_pct": round(
-                                   (price / entry["price"] - 1) * 100, 2)})
+                entry_total = (entry.get("entry_amount")
+                               or shares * entry["price"]) \
+                    + (entry.get("entry_fees") or 0)
+                trades.append({
+                    **entry, "exit_date": bar["date"],
+                    "exit_price": round(price, 3),
+                    "gross_return_pct": round(
+                        (price / entry["price"] - 1) * 100, 2),
+                    "exit_fees": commission + stamp,
+                    "commission": commission, "stamp_tax": stamp,
+                    "return_pct": round(
+                        (proceeds / entry_total - 1) * 100, 2)})
                 order.update(status="filled", fill_date=bar["date"],
-                             fill_price=round(price, 3))
+                             fill_price=round(price, 3),
+                             fees=commission + stamp)
                 shares, entry, pending = 0.0, None, None
-        mark = _adj_price(bar, bar.get("raw_close") or bar["close"],
-                          (entry or {}).get("factor"))
+        mark = mark_price(bar, (entry or {}).get("factor"))
         equity.append({"date": bar["date"],
                        "equity": round(cash + shares * mark, 2)})
         if i == len(bars) - 1:
@@ -411,11 +491,16 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                 signals.append({"date": bar["date"], "side": "sell"})
                 pending = {"side": "sell", "order": order}
         elif not shares and not pending and _signal(strategy, bars, i, lim):
-            order = {"side": "buy", "signal_date": bar["date"],
-                     "status": "pending", "attempts": []}
-            orders.append(order)
-            signals.append({"date": bar["date"], "side": "buy"})
-            pending = {"side": "buy", "order": order}
+            allowed, why = _timing_pass(timing, bar["date"])
+            if not allowed:
+                timing_blocked.append({"date": bar["date"],
+                                       "reason": why})
+            else:
+                order = {"side": "buy", "signal_date": bar["date"],
+                         "status": "pending", "attempts": []}
+                orders.append(order)
+                signals.append({"date": bar["date"], "side": "buy"})
+                pending = {"side": "buy", "order": order}
     if pending and pending["order"]["status"] == "pending":
         pending["order"]["status"] = "unfilled"
         pending["order"]["reason"] = (
@@ -423,9 +508,7 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
             if pending["order"]["attempts"] else "end_of_data")
     open_position = None
     if shares:
-        mark = _adj_price(bars[-1],
-                          bars[-1].get("raw_close") or bars[-1]["close"],
-                          (entry or {}).get("factor"))
+        mark = mark_price(bars[-1], (entry or {}).get("factor"))
         open_position = {
             **entry, "mark_date": bars[-1]["date"],
             "mark_price": round(mark, 3),
@@ -461,16 +544,253 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         "orders": orders[-50:],
         "params": {"gap_limit": gap_limit, "cost": cost,
                    "slippage": slippage, "lot_size": lot_size,
-                   "limit_ratio": lim, "st": st},
+                   "limit_ratio": lim, "st": st,
+                   "cost_model": cost_model,
+                   "timing": ({"mode": timing.get("mode"),
+                               "threshold": timing.get("threshold")}
+                              if timing else None)},
+        "timing_blocked": timing_blocked[-50:],
+        "timing_blocked_count": len(timing_blocked),
+        "total_fees": round(sum(
+            (t.get("entry_fees") or 0) + (t.get("exit_fees") or 0)
+            for t in trades), 2),
         "data_limitations": ("指标用前复权价、成交只用未复权原始价；"
                              "腾讯日K成交量已归一为股（688/689原为股、"
                              "其余手×100，与新浪股口径一致）；"
                              "缺原始开盘价记未成交不回退复权序列；"
                              "涨跌幅规则按历史日期匹配（创业板2020-08-24前10%、"
                              "北交所2021-11-15前10%）；历史停牌/ST/上市阶段"
-                             "以bar标记与参数为准，数据源未提供时无法核实。"),
+                             "以bar标记与参数为准，数据源未提供时无法核实。"
+                             "现金分红以除权连续价近似计入总收益，"
+                             "未显式记现金分红到账、未扣分红税。"),
         "equity_curve": equity,
         "trade_list": trades[-50:],
         "disclaimer": "回测不代表未来收益；末日未平仓仅估值不算成交；"
                       "涨跌停/停牌无法成交已按规则模拟；本工具不自动下单。",
+    }
+
+
+def run_portfolio(bars_by_symbol, strategy, capital=100000.0,
+                  max_positions=3, max_position_pct=0.4,
+                  cost_model=None, timing=None, slippage=0.0,
+                  lot_size=100, gap_limit=None):
+    """Multi-stock portfolio backtest, same signal/execution rules.
+
+    Signals at close t execute at the symbol's next bar open;
+    T+1, limit/suspension/missing-raw unfilled rules, ex-rights
+    continuous marks and asymmetric cash fees all apply. Timing
+    gates new entries only (never forces exits); missing timing
+    data blocks entries and is counted.
+    """
+    if strategy not in STRATEGIES:
+        raise ValueError(f"unknown strategy {strategy}")
+    series = {}
+    for symbol, bars in (bars_by_symbol or {}).items():
+        if len(bars or []) >= 60:
+            series[symbol] = sorted(bars, key=lambda b: b["date"])
+    if not series:
+        raise ValueError("not enough bars")
+    dates = sorted({b["date"] for bars in series.values() for b in bars})
+    index = {sym: {b["date"]: i for i, b in enumerate(bars)}
+             for sym, bars in series.items()}
+    cash = float(capital)
+    positions = {}   # symbol -> entry dict
+    pending = {}     # symbol -> {side, order, signal_date}
+    trades, orders, equity, timing_blocked = [], [], [], []
+    last_mark = {}
+
+    def raw_open(bar):
+        if bar.get("raw_open") is not None:
+            return bar["raw_open"]
+        return None if bar.get("adjusted") else bar.get("open")
+
+    for day in dates:
+        # Execute pending orders on today's bar for that symbol.
+        for symbol in list(pending):
+            i = index[symbol].get(day)
+            if i is None:
+                continue
+            bar, bars = series[symbol][i], series[symbol]
+            pend = pending[symbol]
+            if pend["signal_date"] >= day:
+                continue
+            side, order = pend["side"], pend["order"]
+            lim = limit_ratio(symbol, day, st=bool(bar.get("st")))
+            gap = gap_limit if gap_limit is not None else (
+                0.03 if strategy == "limit_up_next" else lim)
+            if i and bar.get("raw_open") is not None and \
+                    bars[i - 1].get("raw_close") is not None and \
+                    _factor(bar) == _factor(bars[i - 1]):
+                open_pct = bar["raw_open"] / bars[i - 1]["raw_close"] - 1
+            elif i and bars[i - 1].get("close"):
+                open_pct = bar["open"] / bars[i - 1]["close"] - 1
+            else:
+                open_pct = 0.0
+            reason = None
+            if raw_open(bar) is None:
+                reason = "missing_raw_open"
+            elif bar.get("suspended") or not bar.get("volume"):
+                reason = "suspended"
+            elif side == "buy" and open_pct >= lim - 0.002:
+                reason = "limit_up_open"
+            elif side == "buy" and open_pct > gap:
+                reason = "gap_limit"
+            elif side == "sell" and open_pct <= -(lim - 0.002):
+                reason = "limit_down_open"
+            if reason:
+                order["attempts"].append({"date": day, "reason": reason})
+                if side == "buy":
+                    order.update(status="unfilled", reason=reason)
+                    del pending[symbol]
+                continue
+            if side == "buy":
+                if symbol in positions or \
+                        len(positions) >= max_positions:
+                    order.update(status="unfilled",
+                                 reason="max_positions")
+                    del pending[symbol]
+                    continue
+                price = raw_open(bar) * (1 + slippage)
+                budget = min(cash, capital * max_position_pct)
+                qty = int((budget / price) // lot_size) * lot_size \
+                    if lot_size else budget / price
+                while qty > 0:
+                    commission, _ = _fees(qty * price, "buy", cost_model)
+                    if qty * price + commission <= budget + 1e-9:
+                        break
+                    qty -= lot_size or 1
+                if qty <= 0:
+                    order.update(status="unfilled",
+                                 reason="insufficient_cash_for_lot")
+                else:
+                    commission, _ = _fees(qty * price, "buy", cost_model)
+                    cash -= qty * price + commission
+                    positions[symbol] = {
+                        "symbol": symbol, "date": day,
+                        "price": round(price, 3), "index": i,
+                        "shares": float(qty), "factor": _factor(bar),
+                        "entry_fees": commission,
+                        "entry_amount": round(qty * price, 2)}
+                    order.update(status="filled", fill_date=day,
+                                 fill_price=round(price, 3),
+                                 fees=commission)
+                del pending[symbol]
+            else:
+                entry = positions.get(symbol)
+                if not entry:
+                    del pending[symbol]
+                    continue
+                price = _adj_price(
+                    bar, raw_open(bar) * (1 - slippage),
+                    entry.get("factor"))
+                gross = entry["shares"] * price
+                commission, stamp = _fees(gross, "sell", cost_model)
+                proceeds = gross - commission - stamp
+                cash += proceeds
+                entry_total = entry["entry_amount"] + entry["entry_fees"]
+                trades.append({
+                    **entry, "exit_date": day,
+                    "exit_price": round(price, 3),
+                    "gross_return_pct": round(
+                        (price / entry["price"] - 1) * 100, 2),
+                    "exit_fees": commission + stamp,
+                    "commission": commission, "stamp_tax": stamp,
+                    "return_pct": round(
+                        (proceeds / entry_total - 1) * 100, 2)})
+                order.update(status="filled", fill_date=day,
+                             fill_price=round(price, 3),
+                             fees=commission + stamp)
+                del positions[symbol]
+                del pending[symbol]
+        # Mark to market.
+        holdings_value = 0.0
+        for symbol, entry in positions.items():
+            i = index[symbol].get(day)
+            if i is not None:
+                last_mark[symbol] = mark_price(
+                    series[symbol][i], entry.get("factor"))
+            holdings_value += entry["shares"] * (
+                last_mark.get(symbol) or entry["price"])
+        total = cash + holdings_value
+        equity.append({"date": day, "equity": round(total, 2),
+                       "cash": round(cash, 2),
+                       "cash_ratio_pct": round(
+                           cash / total * 100, 1) if total else None,
+                       "positions": len(positions)})
+        # Signals at today's close.
+        for symbol, bars in series.items():
+            i = index[symbol].get(day)
+            if i is None or i == len(bars) - 1 or symbol in pending:
+                continue
+            lim = limit_ratio(symbol, day, st=bool(bars[i].get("st")))
+            if symbol in positions:
+                entry = positions[symbol]
+                if entry["index"] < i and _exit_signal(
+                        strategy, bars, i, entry["price"],
+                        i - entry["index"],
+                        entry_factor=entry.get("factor")):
+                    order = {"symbol": symbol, "side": "sell",
+                             "signal_date": day, "status": "pending",
+                             "attempts": []}
+                    orders.append(order)
+                    pending[symbol] = {"side": "sell", "order": order,
+                                       "signal_date": day}
+            elif _signal(strategy, bars, i, lim):
+                allowed, why = _timing_pass(timing, day)
+                if not allowed:
+                    timing_blocked.append({"date": day, "symbol": symbol,
+                                           "reason": why})
+                    continue
+                order = {"symbol": symbol, "side": "buy",
+                         "signal_date": day, "status": "pending",
+                         "attempts": []}
+                orders.append(order)
+                pending[symbol] = {"side": "buy", "order": order,
+                                   "signal_date": day}
+    for pend in pending.values():
+        if pend["order"]["status"] == "pending":
+            pend["order"]["status"] = "unfilled"
+            pend["order"]["reason"] = (
+                pend["order"]["attempts"][-1]["reason"]
+                if pend["order"]["attempts"] else "end_of_data")
+    values = [e["equity"] for e in equity]
+    peak, max_dd = values[0], 0.0
+    for v in values:
+        peak = max(peak, v)
+        max_dd = min(max_dd, v / peak - 1)
+    wins = sum(1 for t in trades if t["return_pct"] > 0)
+    return {
+        "strategy": strategy, "strategy_label": STRATEGIES[strategy],
+        "symbols": sorted(series), "bars": len(dates),
+        "start": dates[0], "end": dates[-1],
+        "trades": len(trades),
+        "win_rate": round(wins / len(trades) * 100, 1) if trades else 0.0,
+        "total_return_pct": round((values[-1] / capital - 1) * 100, 2),
+        "max_drawdown_pct": round(max_dd * 100, 2),
+        "final_equity": values[-1], "cash": round(cash, 2),
+        "avg_cash_ratio_pct": round(statistics.mean(
+            [e["cash_ratio_pct"] for e in equity
+             if e["cash_ratio_pct"] is not None]), 1),
+        "open_positions": [
+            {**e, "mark_price": round(
+                last_mark.get(sym) or e["price"], 3),
+             "note": "末日未平仓，仅估值不计成交/胜率"}
+            for sym, e in positions.items()],
+        "orders": orders[-100:], "trade_list": trades[-100:],
+        "timing_blocked": timing_blocked[-50:],
+        "timing_blocked_count": len(timing_blocked),
+        "total_fees": round(sum(
+            (t.get("entry_fees") or 0) + (t.get("exit_fees") or 0)
+            for t in trades), 2),
+        "params": {"max_positions": max_positions,
+                   "max_position_pct": max_position_pct,
+                   "cost_model": cost_model, "slippage": slippage,
+                   "timing": ({"mode": timing.get("mode"),
+                               "threshold": timing.get("threshold")}
+                              if timing else None)},
+        "equity_curve": equity,
+        "data_limitations": "信号收盘确认、次日开盘成交；T+1/涨跌停/"
+                            "停牌/缺原始价记未成交；除权连续价估值，"
+                            "现金分红近似计入未扣分红税；择时只闸新开仓",
+        "disclaimer": "回测不代表未来收益；末日未平仓仅估值；不自动下单。",
     }

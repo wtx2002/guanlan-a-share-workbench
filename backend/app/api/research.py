@@ -70,17 +70,109 @@ def backtest_strategies():
                       for k, v in bt.STRATEGIES.items()]}
 
 
+def _cost_model(real_costs, commission_rate, stamp_tax_rate,
+                min_commission_on):
+    if not real_costs:
+        return None
+    return {"commission_rate": commission_rate,
+            "stamp_tax_rate": stamp_tax_rate,
+            "min_commission": 5.0,
+            "min_commission_on": bool(min_commission_on)}
+
+
+def _timing(timing_mode, timing_threshold, count):
+    if timing_mode in ("", "none", None):
+        return None
+    if timing_mode == "index_ma20":
+        _sym, bars, _src = bt.fetch_daily("sh000300", count + 30)
+        closes = [b["close"] for b in bars]
+        series = {}
+        for i, bar in enumerate(bars):
+            if i >= 19:
+                series[bar["date"]] = {
+                    "close": bar["close"],
+                    "ma20": sum(closes[i - 19:i + 1]) / 20}
+        return {"mode": "index_ma20", "series": series,
+                "index": "沪深300"}
+    if timing_mode == "sentiment":
+        from .. import database
+        rows = database.sentiment_history(days=500)
+        return {"mode": "sentiment",
+                "threshold": timing_threshold,
+                "series": {r["date"]: r["temperature"] for r in rows
+                           if r.get("temperature") is not None}}
+    raise HTTPException(400, "unknown timing mode")
+
+
 @router.get("/api/v1/backtest")
 def backtest(symbol: str, strategy: str = "ma_breakout",
-             count: int = Query(320, ge=120, le=800)):
+             count: int = Query(320, ge=120, le=800),
+             real_costs: bool = False,
+             commission_rate: float = Query(0.00025, ge=0, le=0.01),
+             stamp_tax_rate: float = Query(0.0005, ge=0, le=0.01),
+             min_commission_on: bool = True,
+             slippage: float = Query(0.0, ge=0, le=0.05),
+             timing_mode: str = "none",
+             timing_threshold: float = Query(50, ge=0, le=100)):
     if strategy not in bt.STRATEGIES:
         raise HTTPException(400, "unknown strategy")
     try:
         sym, bars, source = bt.fetch_daily(symbol, count)
-        result = bt.run_backtest(bars, strategy, symbol=sym)
+        result = bt.run_backtest(
+            bars, strategy, symbol=sym, slippage=slippage,
+            cost_model=_cost_model(real_costs, commission_rate,
+                                   stamp_tax_rate, min_commission_on),
+            timing=_timing(timing_mode, timing_threshold, count))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"backtest data failed: {e}") from e
     return {"symbol": sym, "source": source, **result}
+
+
+@router.post("/api/v1/backtest/portfolio")
+def backtest_portfolio(payload: dict = Body(...)):
+    strategy = payload.get("strategy") or "ma_breakout"
+    if strategy not in bt.STRATEGIES:
+        raise HTTPException(400, "unknown strategy")
+    symbols = [str(x) for x in payload.get("symbols") or []][:20]
+    if not symbols:
+        raise HTTPException(400, "symbols required")
+    count = max(120, min(int(payload.get("count") or 320), 800))
+    bars_by_symbol, sources, errors = {}, {}, {}
+    for symbol in symbols:
+        try:
+            sym, bars, source = bt.fetch_daily(symbol, count)
+            bars_by_symbol[sym] = bars
+            sources[sym] = source
+        except Exception as e:  # noqa: BLE001 - per-symbol labelled
+            errors[symbol] = f"{type(e).__name__}: {e}"[:160]
+    if not bars_by_symbol:
+        raise HTTPException(502, f"backtest data failed: {errors}")
+    try:
+        result = bt.run_portfolio(
+            bars_by_symbol, strategy,
+            capital=float(payload.get("capital") or 100000),
+            max_positions=max(1, min(int(
+                payload.get("max_positions") or 3), 20)),
+            max_position_pct=max(0.05, min(float(
+                payload.get("max_position_pct") or 0.4), 1.0)),
+            cost_model=_cost_model(
+                payload.get("real_costs", True),
+                float(payload.get("commission_rate") or 0.00025),
+                float(payload.get("stamp_tax_rate")
+                      if payload.get("stamp_tax_rate") is not None
+                      else 0.0005),
+                payload.get("min_commission_on", True)),
+            slippage=float(payload.get("slippage") or 0),
+            timing=_timing(payload.get("timing_mode") or "none",
+                           float(payload.get("timing_threshold")
+                                 or 50), count))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"portfolio backtest failed: {e}") from e
+    return {"sources": sources, "symbol_errors": errors, **result}
 
 
 # ---- research hypotheses: falsifiable claims with audit trail ----

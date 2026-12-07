@@ -43,6 +43,23 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                           ? `（龙虎榜交易日 ${st.trade_date}，盘后披露）` : ""}
                       </div>);
                   })}
+                  {picks?.sentiment_gate && (
+                    <div className="muted">
+                      情绪温度过滤：{picks.sentiment_gate.note}
+                      {picks.sentiment_gate.filtered
+                        ? ` · 已过滤${picks.sentiment_gate.filtered}只`
+                        : ""}
+                    </div>)}
+                  {picks?.long_risk_screen && (
+                    <div className="muted">
+                      长线排雷：候选池{picks.long_risk_screen.pool}只 ·
+                      红线剔除{picks.long_risk_screen.excluded}只 ·
+                      财务摘要取到{picks.long_risk_screen.financial_found}只
+                    </div>)}
+                  {(picks?.long_excluded ?? []).map((x) => (
+                    <div key={x.code} className="down">
+                      长线剔除 {x.name}({x.code})：{x.reasons.join("；")}
+                    </div>))}
                   {error && <div className="down">{error}</div>}
                   <button className="mt-8" onClick={onRefresh}>重新分析</button>
                   <button className="mt-8 ml-8" onClick={onDaily}>存当日榜单并生成播报</button>
@@ -81,7 +98,10 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                             {([["行情", p.breakdown.market],
                                ["新闻催化", p.breakdown.news],
                                ["机构动向", p.breakdown.institution],
-                               ["量价信号", p.breakdown.volume]] as const)
+                               ["量价信号", p.breakdown.volume],
+                               ...(p.breakdown.resonance
+                                 ? [["板块共振", p.breakdown.resonance]]
+                                 : [])] as [string, typeof p.breakdown.market][])
                               .map(([label, part]) => (
                                 <span className="tag" key={label}>
                                   {label}{part.missing ? "缺失" :
@@ -109,6 +129,15 @@ export function PicksPage({ picks, error, bulletin, onRefresh, onDaily }: {
                               📊 {e.signal}：{e.reason}
                               {e.points != null ? ` ${e.points >= 0 ? "+" : ""}${e.points}分` : ""}
                             </div>))}
+                          {p.risk_screen && (
+                            <div className="muted">
+                              排雷：{p.risk_screen.verdict}
+                              {p.risk_screen.penalty
+                                ? ` 扣${p.risk_screen.penalty}分` : ""}
+                              （{p.risk_screen.reasons.join("；")}
+                              {p.risk_screen.report_name
+                                ? ` · ${p.risk_screen.report_name}` : ""}）
+                            </div>)}
                           <div>{p.reasons.map((r) =>
                             <span className="tag" key={r}>{r}</span>)}</div>
                           {p.risks.map((r) => (

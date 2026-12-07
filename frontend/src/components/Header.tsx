@@ -10,7 +10,10 @@ const NAV: [Tab, string][] = [["dashboard", "市场驾驶舱"],
   ["calibration", "选股校准"],
   ["auction", "竞价分析"],
   ["sentiment", "情绪温度"],
-  ["announcements", "公告解析"]];
+  ["announcements", "公告解析"],
+  ["limitreview", "涨停复盘"], ["reasons", "异动原因"],
+  ["screener", "条件选股"], ["events", "事件日历"],
+  ["valuation", "估值坐标"]];
 
 export function Header({ tab, onNavigate, ov, sseLive, downside,
   onDownside }: {
