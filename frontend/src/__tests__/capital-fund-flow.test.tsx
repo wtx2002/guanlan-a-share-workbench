@@ -6,7 +6,7 @@ import { CapitalPage } from "../pages/CapitalPage";
 const base: CapitalSignals = {
   trade_date: "2026-12-03", updated_at: "2026-12-03T22:30:00",
   stale: false, institution_net_buy: [], institution_net_sell: [],
-  block_trade_discounts: [], northbound: { note: "口径待核" },
+  block_trade_discounts: [], northbound: { status: "discontinued", note: "北向每日净买官方已停止披露" },
   volume_signals: { main_entry: [], dip_buy: [], main_exit: [] },
   stock_count: 5566, errors: {}, disclaimer: "仅供研究参考",
 };

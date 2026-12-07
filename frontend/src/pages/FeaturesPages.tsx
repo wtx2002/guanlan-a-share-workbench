@@ -176,6 +176,13 @@ export function CalibrationPage() {
           </div>
           {data.suggestions.map((s, i) => (
             <div key={i} className="mt-8">{s.text}</div>))}
+          {data.sample_progress && (
+            <div className="muted mt-8">
+              样本进度 {data.sample_progress.cohort_days}/
+              {data.sample_progress.target_days}个交易日
+              （还差{data.sample_progress.remaining_days}日；
+              {data.sample_progress.note}）
+            </div>)}
           {!data.suggestions.length && (
             <div className="muted mt-8">
               暂无权重调整建议（样本不足或分段差异不显著）

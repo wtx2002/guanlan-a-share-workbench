@@ -24,6 +24,7 @@ BUCKET_LABELS = {"low": "低分段（≤33分位）", "mid": "中分段",
                  "neutral": "中性/未确认", "exit": "主力撤离"}
 VOLUME_BUCKETS = ("entry", "dip", "neutral", "exit")
 MIN_SAMPLE = 20
+TARGET_COHORT_DAYS = 20
 
 
 def _dimension_score(item, dimension):
@@ -185,7 +186,7 @@ def evaluate(board="short", date_from="", date_to="",
                 and low["avg_relative_return_pct"] is not None:
             diff = round(high["avg_relative_return_pct"]
                          - low["avg_relative_return_pct"], 4)
-            if abs(diff) >= 1.0:
+            if abs(diff) >= 1.0 and cohorts >= TARGET_COHORT_DAYS:
                 increase = diff > 0
                 suggestions.append({
                     "dimension": dim,
@@ -209,6 +210,15 @@ def evaluate(board="short", date_from="", date_to="",
         "overall": {str(h): _stats(overall[h], min_sample)
                     for h in picks_history.PERFORMANCE_HORIZONS},
         "dimensions": dimensions, "suggestions": suggestions,
+        "sample_progress": {
+            "cohort_days": cohorts,
+            "target_days": TARGET_COHORT_DAYS,
+            "remaining_days": max(0, TARGET_COHORT_DAYS - cohorts),
+            "ready_for_weight_review":
+                cohorts >= TARGET_COHORT_DAYS,
+            "note": ("样本未满20个交易日，不给调权建议"
+                     if cohorts < TARGET_COHORT_DAYS else
+                     "样本已满20个交易日，可复核调权建议")},
         "discipline_attribution": discipline_attribution(),
         "status": "ok" if suggestions or any(
             _stats(overall[h], min_sample)["status"] == "ok"

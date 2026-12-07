@@ -124,7 +124,15 @@ export function SourcesPage({ data, restoreMsg, onRestore }: {
                   {acceptance.lunch_resume.delay_secs_after_1300 != null
                     ? `（13:00后${acceptance.lunch_resume
                         .delay_secs_after_1300}s）` : ""}</td>
-                <td>错误</td>
+                <td>熔断/自愈</td>
+                <td>{acceptance.resilience
+                  ? `熔断拒绝${acceptance.resilience.circuit_open_rounds}轮 · 回退${acceptance.resilience.fallback_rounds}轮 · 最长失败连串${acceptance.resilience.longest_failure_streak}轮 · 恢复${acceptance.resilience.recovery_count}次${acceptance.resilience.unrecovered_at_day_end ? " · 日终未恢复" : ""} · 结论${acceptance.verdict ?? "-"}`
+                  : "-"}</td></tr>
+              <tr><td>样本积累</td>
+                <td colSpan={3}>{acceptance.sample_progress
+                  ? `选股快照${acceptance.sample_progress.picks_snapshot_days}日 · 情绪温度${acceptance.sample_progress.sentiment_days}日 · 已平仓${acceptance.sample_progress.closed_positions}笔 · 进度${acceptance.sample_progress.accumulated_days}/${acceptance.sample_progress.target_days}个交易日（${acceptance.sample_progress.note}）`
+                  : "-"}</td></tr>
+              <tr><td>错误</td>
                 <td className="muted">
                   {acceptance.errors.length
                     ? acceptance.errors.join("；") : "无"}</td></tr>

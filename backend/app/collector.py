@@ -15,8 +15,18 @@ from zoneinfo import ZoneInfo
 
 from . import config, database, resilience
 from .resilience import default_registry
+from .services import (
+    acceptance,
+    ai_analysis,
+    auction,
+    briefing,
+    discipline,
+    picks_history,
+    sentiment,
+    trading_calendar,
+    webhook,
+)
 from .services import alerts as price_alerts
-from .services import auction, briefing, discipline, sentiment, trading_calendar, webhook
 from .services import events as event_bus
 from .services import snapshot as snap
 from .services.anomaly import detect
@@ -90,6 +100,52 @@ class Collector:
         threading.Thread(target=self._auction_loop,
                          daemon=True).start()
 
+    def _daily_validation(self, now=None):
+        """Post-close sample accumulation (trading days, from
+        15:10): persist today's picks snapshot once (if the day
+        has none yet and the collector snapshot is today's) and
+        the acceptance daily report. Sentiment already records
+        intraday each minute; closed-position attribution is
+        stored on close. Failures are logged, never fatal."""
+        now = now or datetime.now(TZ)
+        if not trading_calendar.is_trading_day(now):
+            return
+        if (now.hour, now.minute) < (15, 10):
+            return
+        date = now.date().isoformat()
+        try:
+            acceptance.persist_daily_report(date, now=now)
+        except Exception:
+            logger.warning("acceptance report persist failed",
+                           exc_info=True)
+        try:
+            if date in database.picks_dates(limit=5):
+                return
+            with self.state.lock:
+                report = self.state.snapshot
+                stocks = [dict(r) for r in self.state.stocks.values()]
+                sectors = {k: dict(v)
+                           for k, v in self.state.sectors.items()}
+            if not stocks or not report or not report.get("ok"):
+                logger.warning(
+                    "daily picks snapshot skipped: no collector snapshot")
+                return
+            if str(report.get("quote_time") or "")[:10] != date:
+                logger.warning(
+                    "daily picks snapshot skipped: quote_time %s != %s",
+                    report.get("quote_time"), date)
+                return
+            bundle = {"stocks": stocks, "sectors": sectors,
+                      "snapshot": {**report,
+                                   "snapshot_source":
+                                   "collector_snapshot"}}
+            picks = ai_analysis.get_picks(
+                snapshot_id=report.get("snapshot_id"),
+                collector_snapshot=bundle)
+            picks_history.save_all(picks, date=date)
+        except Exception:
+            logger.warning("daily picks snapshot failed", exc_info=True)
+
     def _briefing_loop(self):
         # 09:10/15:10 locked briefings (trading days). Runs
         # outside the collect gate (09:10 is pre-open); generation
@@ -98,6 +154,7 @@ class Collector:
         while not self._stop.is_set():
             try:
                 briefing.run_due(self.state)
+                self._daily_validation()
             except Exception:
                 logger.warning("briefing loop failed", exc_info=True)
             self._stop.wait(20)

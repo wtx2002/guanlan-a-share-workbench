@@ -14,7 +14,7 @@ export function CapitalPage({ capital, error, onRefresh }: {
                     {capital
                       ? `龙虎榜交易日 ${capital.trade_date} · 更新 ${capital.updated_at}` +
                         (capital.stale ? " · 数据源暂时失败，显示缓存" : "")
-                      : "正在抓取龙虎榜/大宗/北向与全市场快照…"}
+                      : "正在抓取龙虎榜/大宗与全市场快照…"}
                   </div>
                   {error && <div className="down">{error}</div>}
                   {capital && Object.entries(capital.errors).map(([k, v]) => (
@@ -22,13 +22,7 @@ export function CapitalPage({ capital, error, onRefresh }: {
                   <button className="mt-8" onClick={onRefresh}>重新抓取</button>
                   {capital && (
                     <div className="muted mt-10">
-                      北向资金：{capital.northbound.note}
-                      {(["s2n", "n2s"] as const).map((k) => {
-                        const v = capital.northbound[k];
-                        return typeof v === "object" ? (
-                          <div key={k}>{v.label} {v.date} · {v.points} 个点 ·
-                            末值原始序列 {v.last_raw || "-"}</div>) : null;
-                      })}
+北向资金：{capital.northbound.note}
                     </div>
                   )}
                 </section>

@@ -11,6 +11,8 @@ close round (last ok round, incl. the 15:00-15:02 grace capture).
 This module only summarises recorded rounds; it never claims a day
 was run. A date with no rounds is insufficient_data.
 """
+import hashlib
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -94,6 +96,43 @@ def summarize(date, rounds=None, interval_secs=None):
             gaps.append((t2 - t1).total_seconds())
     completeness = (round(min(1.0, len(ok_rounds) / expected), 4)
                     if expected else None)
+    # Resilience audit derived from recorded rounds: circuit-open
+    # rejections, fallback use, failure streaks and fail->ok
+    # self-healing recoveries (with time to recover).
+    circuit_open = [r for r in rounds
+                    if "circuit OPEN" in str(r.get("error") or "")
+                    or "circuit_open" in str(
+                        r.get("fallback_reason") or "")]
+    streak = longest_streak = 0
+    recoveries = []
+    fail_since = None
+    for r in rounds:
+        if r.get("ok"):
+            if fail_since is not None:
+                started = _parse(r.get("started_at"))
+                recoveries.append({
+                    "recovered_at": r.get("started_at"),
+                    "downtime_secs": (
+                        round((started - fail_since).total_seconds(), 1)
+                        if started and fail_since else None),
+                    "failed_rounds": streak})
+                fail_since = None
+            streak = 0
+        else:
+            if fail_since is None:
+                fail_since = _parse(r.get("started_at"))
+            streak += 1
+            longest_streak = max(longest_streak, streak)
+    resilience = {
+        "circuit_open_rounds": len(circuit_open),
+        "fallback_rounds": len(fallbacks),
+        "longest_failure_streak": longest_streak,
+        "recovery_count": len(recoveries),
+        "recoveries": recoveries[:20],
+        "unrecovered_at_day_end": fail_since is not None,
+        "note": "由落库轮次推导：熔断拒绝/分页回退/失败连串/"
+                "失败后恢复；无故障日恢复次数为0不代表未验证熔断逻辑",
+    }
     is_session = trading_calendar.is_trading_day(date)
     return {
         "date": date,
@@ -143,6 +182,13 @@ def summarize(date, rounds=None, interval_secs=None):
               "collected_at", "source_path", "received",
               "expected")}
             if close_last else None),
+        "resilience": resilience,
+        "sample_progress": sample_progress(),
+        "verdict": (
+            "insufficient_data" if not rounds else
+            "complete_day" if completeness is not None
+            and completeness >= 0.95 and close_last else
+            "partial_day"),
         "errors": [r.get("error") for r in failed
                    if r.get("error")][:20],
         "method": (
@@ -156,3 +202,36 @@ def summarize(date, rounds=None, interval_secs=None):
             "No rounds recorded -> insufficient_data; this summary "
             "never claims a day ran without recorded rounds."),
     }
+
+
+def persist_daily_report(date, now=None):
+    """Summarise and persist the day's acceptance report.
+
+    Idempotent per date (upsert). A day with no recorded rounds is
+    still persisted as insufficient_data so the gap is explicit,
+    never dressed up as a completed acceptance run."""
+    now = now or datetime.now(TZ)
+    payload = summarize(date)
+    digest = hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        default=str).encode("utf-8")).hexdigest()
+    generated_at = now.isoformat(timespec="seconds")
+    database.save_acceptance_report(
+        date, generated_at, payload, digest)
+    return {"date": str(date)[:10], "generated_at": generated_at,
+            "content_hash": digest, "payload": payload}
+
+
+def sample_progress(target_days=20):
+    """20+ trading-day accumulation progress; no weight tuning
+    is advised before the target is reached."""
+    counts = database.sample_progress()
+    days = min(counts["picks_snapshot_days"],
+               counts["sentiment_days"])
+    return {**counts, "target_days": target_days,
+            "accumulated_days": days,
+            "remaining_days": max(0, target_days - days),
+            "ready_for_weight_review": days >= target_days,
+            "note": ("样本未满20个交易日，不调权"
+                     if days < target_days else
+                     "样本已满20个交易日，可复核调权（仍须看超额与覆盖）")}

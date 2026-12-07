@@ -224,9 +224,7 @@ export interface CapitalSignals {
   block_trade_count?: number;
   block_trade_amount?: number;
   block_trade_discounts: BlockTrade[];
-  northbound: { note: string } & Record<string, {
-    label: string; date: string; points: number;
-    first_raw: string; last_raw: string } | string>;
+  northbound: { status?: string; note: string };
   fund_flow?: FundFlowSection;
   volume_signals: { main_entry: VolumeSignal[]; dip_buy: VolumeSignal[];
     main_exit: VolumeSignal[] };
@@ -483,6 +481,16 @@ export interface Acceptance {
   max_gap_secs_same_session: number | null; gaps_over_60s: number;
   lunch_resume: { first_ok_at: string | null;
     delay_secs_after_1300: number | null };
+  resilience?: { circuit_open_rounds: number;
+    fallback_rounds: number; longest_failure_streak: number;
+    recovery_count: number; unrecovered_at_day_end: boolean;
+    note: string };
+  verdict?: string;
+  sample_progress?: { picks_snapshot_days: number;
+    sentiment_days: number; closed_positions: number;
+    target_days: number; accumulated_days: number;
+    remaining_days: number; ready_for_weight_review: boolean;
+    note: string };
   errors: string[]; method: string;
 }
 export interface ArchiveRow {
@@ -597,6 +605,9 @@ export interface Calibration {
     bucket_labels?: Record<string, string>; missing_count?: number;
     thresholds?: { p33: number; p66: number } | null;
     bucket_rule?: string }>;
+  sample_progress?: { cohort_days: number; target_days: number;
+    remaining_days: number; ready_for_weight_review: boolean;
+    note: string };
   discipline_attribution?: { closed_count: number; note: string };
   suggestions: { dimension: string; action: string; text: string }[];
   limitations: string[];

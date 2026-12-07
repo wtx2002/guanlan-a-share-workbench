@@ -5,9 +5,10 @@ Sources (verified 2026-12-03):
   SELL, filter OPERATEDEPT_NAME containing 「机构」, aggregate NET by
   SECURITY_CODE (deduped across the two reports). Post-close data.
 - 大宗交易: RPT_DATA_BLOCKTRADE, largest discounts first.
-- 北向资金: push2 kamt.rtmin s2n/n2s raw series. Field semantics are
-  not confirmed here, so only the raw last values are shown, labelled
-  口径待核 — no fabricated net-inflow amounts.
+- 北向资金: 官方自2024-08-19起盘后只披露成交总额/总笔数/ETF
+  成交总额/前十大活跃证券及季度持股，不再披露每日净买；盘中实时
+  买卖额更早停止。东财kamt原始序列无官方字段口径，已下线展示，
+  不换算净流入。
 - 资金流四档净额: Eastmoney H5 getZDYLBData via
   services/fund_flow.py (push2 clist returned 502 in this
   environment 2026-12-03; H5 verified live). 分档统计非真实
@@ -39,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；资金流四档净额为东财H5"
               "按单笔金额分档统计、量价信号为全市场快照推断，均非真实"
-              "账户/席位数据；北向为原始序列、口径待核。"
+              "账户/席位数据；北向每日净买官方已停止披露。"
               "仅供研究参考，非投资建议，不自动下单。")
 
 HEADERS = {
@@ -49,8 +50,6 @@ HEADERS = {
     "Accept": "*/*",
 }
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
-KAMT_URL = ("https://push2.eastmoney.com/api/qt/kamt.rtmin/get"
-            "?fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55,f56")
 
 _cache = {"ts": 0.0, "data": None}
 _lock = threading.Lock()
@@ -182,21 +181,18 @@ def parse_block_trades(rows, top=15):
     return out[:top]
 
 
-def parse_northbound(data):
-    """Raw s2n/n2s series tails; semantics unconfirmed, do not invent
-    net-inflow amounts."""
-    d = (data or {}).get("data") or {}
-    out = {"note": "北向原始序列（字段口径待核，不换算净流入金额）"}
-    for key, label in (("s2n", "沪股通"), ("n2s", "深股通")):
-        series = [s for s in (d.get(key) or []) if s]
-        out[key] = {
-            "label": label,
-            "date": d.get(f"{key}Date") or "",
-            "points": len(series),
-            "first_raw": series[0] if series else "",
-            "last_raw": series[-1] if series else "",
-        }
-    return out
+NORTHBOUND_NOTE = (
+    "北向每日净买官方已停止披露（2024-08-19起盘后只披露成交总额/"
+    "总笔数/ETF成交总额/前十大活跃证券，持股季度披露）；"
+    "原始序列无官方口径，已下线，不换算净流入")
+
+
+def parse_northbound(data=None):
+    """Northbound daily net-buy disclosure was discontinued.
+
+    Kept as a compatibility shim returning only the accurate
+    disclosure note; the undocumented raw series is not shown."""
+    return {"status": "discontinued", "note": NORTHBOUND_NOTE}
 
 
 # Same-time baseline volume-ratio gate for 进场/撤离: below this the
@@ -398,11 +394,7 @@ def build_signals(stocks=None):
     except Exception as e:
         errors["block_trade"] = f"{type(e).__name__}: {e}"
 
-    northbound = {}
-    try:
-        northbound = parse_northbound(fetch_json(KAMT_URL))
-    except Exception as e:
-        errors["northbound"] = f"{type(e).__name__}: {e}"
+    northbound = parse_northbound()
 
     # 资金流 (东财H5四档净额): independent leg; failure is labelled
     # in errors + an empty section, never drags down the rest and

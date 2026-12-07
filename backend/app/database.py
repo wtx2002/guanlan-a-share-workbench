@@ -1630,6 +1630,54 @@ def list_collector_rounds(date):
     return out
 
 
+def save_acceptance_report(date, generated_at, payload, content_hash):
+    """Upsert one daily acceptance report (regeneration after close
+    replaces the same date; rounds remain the source of truth)."""
+    with _lock:
+        _db().execute(
+            "INSERT INTO acceptance_reports"
+            "(date,generated_at,payload,content_hash) VALUES(?,?,?,?)"
+            " ON CONFLICT(date) DO UPDATE SET"
+            " generated_at=excluded.generated_at,"
+            " payload=excluded.payload,"
+            " content_hash=excluded.content_hash",
+            (str(date)[:10], generated_at,
+             json.dumps(payload, ensure_ascii=False, default=str),
+             content_hash))
+        _db().commit()
+
+
+def get_acceptance_report(date):
+    with _read_guard():
+        row = _rdb().execute(
+            "SELECT date,generated_at,payload,content_hash"
+            " FROM acceptance_reports WHERE date=?",
+            (str(date)[:10],)).fetchone()
+    if not row:
+        return None
+    return {"date": row[0], "generated_at": row[1],
+            "payload": json.loads(row[2] or "{}"),
+            "content_hash": row[3]}
+
+
+def sample_progress():
+    """Counts for the 20+ trading-day out-of-sample accumulation."""
+    with _read_guard():
+        picks = _rdb().execute(
+            "SELECT COUNT(DISTINCT date) FROM picks_snapshots"
+        ).fetchone()[0]
+        sentiment = _rdb().execute(
+            "SELECT COUNT(DISTINCT date) FROM sentiment_daily"
+        ).fetchone()[0]
+        closed = _rdb().execute(
+            "SELECT COUNT(*) FROM positions"
+            " WHERE COALESCE(status,'open')='closed'"
+        ).fetchone()[0]
+    return {"picks_snapshot_days": picks,
+            "sentiment_days": sentiment,
+            "closed_positions": closed}
+
+
 # ---- locked daily briefings (09:10 / 15:10, hash-verified) ----
 
 def save_briefing(date, kind, generated_at, payload, content_hash,

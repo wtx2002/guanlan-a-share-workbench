@@ -144,7 +144,7 @@ def test_score_validation_synthetic(tmp_path):
             prices["sh000001"][day] = 100.0
         prices["sh000001"][date] = 100.0
     result = score_validation.evaluate(
-        board="short", top_n=1, cost_bps=15,
+        board="short", top_n=1, cost_bps=15, min_cohorts=5,
         daily_fetcher=_synthetic_daily(prices))
     assert result["status"] == "ok"
     assert result["cohorts_total"] == 6
@@ -212,3 +212,27 @@ def test_acceptance_summary(tmp_path):
     empty = acceptance.summarize("2026-12-07")
     assert empty["status"] == "insufficient_data"
     assert empty["rounds_attempted"] == 0
+
+
+def test_acceptance_resilience_and_daily_report(tmp_path):
+    database.init_db(str(tmp_path / "t2.db"))
+    rows = [
+        _round("2026-12-04T09:30:00", ok=False,
+               error="CircuitOpenError: sina_market circuit OPEN"),
+        _round("2026-12-04T09:30:15", ok=False, error="boom"),
+        _round("2026-12-04T09:31:00"),
+    ]
+    for r in rows:
+        database.save_collector_round(r)
+    out = acceptance.summarize("2026-12-04")
+    assert out["resilience"]["circuit_open_rounds"] == 1
+    assert out["resilience"]["longest_failure_streak"] == 2
+    assert out["resilience"]["recovery_count"] == 1
+    assert out["resilience"]["recoveries"][0]["downtime_secs"] == 60.0
+    assert out["verdict"] == "partial_day"
+    report = acceptance.persist_daily_report("2026-12-04")
+    saved = database.get_acceptance_report("2026-12-04")
+    assert saved["content_hash"] == report["content_hash"]
+    assert saved["payload"]["sample_progress"]["target_days"] == 20
+    assert saved["payload"]["sample_progress"][
+        "ready_for_weight_review"] is False

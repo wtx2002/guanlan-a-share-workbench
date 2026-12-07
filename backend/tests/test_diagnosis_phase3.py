@@ -186,7 +186,7 @@ def test_migration_0011_indexes_and_pragmas():
             "uq_evidence_archive_symbol_hash"} <= indexes
     version = conn.execute(
         "SELECT version_num FROM alembic_version").fetchone()[0]
-    assert version == "0016_discipline_plan"
+    assert version == "0017_acceptance_reports"
     conn.close()
     main_conn = database._db()
     assert main_conn.execute(

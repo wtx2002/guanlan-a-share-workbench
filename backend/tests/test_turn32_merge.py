@@ -100,7 +100,7 @@ def test_migration_0003_fresh_and_preexisting_db(tmp_path):
     version = conn.execute("SELECT version_num FROM alembic_version"
                            ).fetchone()[0]
     conn.close()
-    assert "price_alerts" in tables and version == "0016_discipline_plan"
+    assert "price_alerts" in tables and version == "0017_acceptance_reports"
     # Pre-Alembic style DB (only an old table) upgrades without data loss.
     old = str(tmp_path / "old.db")
     conn = sqlite3.connect(old)

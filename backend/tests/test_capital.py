@@ -68,14 +68,11 @@ def test_parse_block_trades_includes_beijing_920_code():
     assert out[0]["discount_pct"] == 1.62
 
 
-def test_parse_northbound_raw_only():
-    out = cap.parse_northbound({"data": {
-        "s2n": ["9:30,0.00,5200000.00", "15:00,1.00,5200000.00"],
-        "n2s": ["9:00,0.00,4200000.00"],
-        "s2nDate": "12-02", "n2sDate": "12-02"}})
-    assert out["s2n"]["last_raw"].startswith("15:00")
-    assert out["s2n"]["points"] == 2
-    assert "口径待核" in out["note"]
+def test_parse_northbound_discontinued():
+    out = cap.parse_northbound({"data": {"s2n": ["x"], "n2s": ["y"]}})
+    assert out["status"] == "discontinued"
+    assert "2024-08-19" in out["note"]
+    assert "s2n" not in out and "n2s" not in out
 
 
 def _stock(**kw):
@@ -180,7 +177,7 @@ def test_block_trades_use_own_latest_date_not_billboard_date(monkeypatch):
 def test_capital_api(monkeypatch):
     fake = {"trade_date": "2026-12-02", "institution_net_buy": [],
             "institution_net_sell": [], "block_trade_discounts": [],
-            "northbound": {"note": "口径待核"},
+            "northbound": cap.parse_northbound(),
             "volume_signals": {"main_entry": [], "dip_buy": [],
                                "main_exit": []},
             "disclaimer": cap.DISCLAIMER}

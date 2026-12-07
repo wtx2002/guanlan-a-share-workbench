@@ -20,7 +20,7 @@ selection from the universe; that limitation is in the response.
 from .. import database
 from . import picks_history
 
-MIN_COHORTS = 5
+MIN_COHORTS = 20
 DEFAULT_TOP_N = 10
 DEFAULT_COST_BPS = 15  # per side; round trip = 2x
 
@@ -168,6 +168,14 @@ def evaluate(board="short", date_from="", date_to="",
         "round_trip_cost_pp": round(cost_pct, 4),
         "min_cohorts": int(min_cohorts),
         "benchmark_symbol": benchmark_symbol,
+        "sample_progress": {
+            "cohort_days": len(cohorts),
+            "target_days": int(min_cohorts),
+            "remaining_days": max(0, int(min_cohorts) - len(cohorts)),
+            "ready_for_weight_review": len(cohorts) >= int(min_cohorts),
+            "note": ("样本未满20个交易日，不下调权结论"
+                     if len(cohorts) < int(min_cohorts) else
+                     "样本已满20个交易日，可复核结论")},
         "status": "ok" if sufficient else "insufficient_data",
         "horizons": horizons,
         "conclusion": conclusion,
