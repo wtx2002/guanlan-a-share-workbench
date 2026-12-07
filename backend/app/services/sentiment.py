@@ -17,10 +17,11 @@ Definitions, all labelled in the API response:
   probability. Percentile is versus stored history only.
 """
 import statistics
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .. import database
+from . import trading_calendar
 from .anomaly import calc_limit_prices
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -32,6 +33,19 @@ BASIS = ("涨跌停按板块涨跌停价判定；炸板=日内高点触及涨停
 
 def _clamp(value, low=0.0, high=1.0):
     return max(low, min(high, value))
+
+
+def _prev_trading_day(day):
+    """Most recent A-share trading day before `day`."""
+    cur = day - timedelta(days=1)
+    for _ in range(31):
+        if trading_calendar.is_covered(cur):
+            if trading_calendar.is_trading_day(cur):
+                return cur
+        elif cur.weekday() < 5:
+            return cur
+        cur -= timedelta(days=1)
+    return day - timedelta(days=1)
 
 
 def compute(stocks, date_str, prev_code_sets=(), updated_at=None):
@@ -59,11 +73,25 @@ def compute(stocks, date_str, prev_code_sets=(), updated_at=None):
     # common code survives each previous stored day.
     height = 1 if limit_up_codes else 0
     survivors = set(limit_up_codes)
-    for _date, codes in prev_code_sets:
+    try:
+        expected_prev = _prev_trading_day(
+            date.fromisoformat(str(date_str)[:10]))
+    except ValueError:
+        expected_prev = None
+    for prev_date_str, codes in prev_code_sets:
+        try:
+            prev_d = date.fromisoformat(str(prev_date_str)[:10])
+        except ValueError:
+            break
+        if prev_d != expected_prev:
+            # Missing stored trading day (e.g. collector downtime):
+            # truncate instead of stitching across the gap.
+            break
         survivors &= set(codes)
         if not survivors:
             break
         height += 1
+        expected_prev = _prev_trading_day(prev_d)
     median_pct = round(statistics.median(
         [float(s.get("pct") or 0) for s in rows]), 2) if rows else None
     breadth = up / (up + down) if (up + down) else 0.5

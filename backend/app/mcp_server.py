@@ -6,7 +6,7 @@ can query the local 观澜 data base in natural language without
 the data leaving the machine. Hand-written JSON-RPC 2.0 over
 stdio (initialize / ping / tools/list / tools/call) instead of
 the official mcp SDK: zero new dependencies, nothing to add to
-the lock files, and the surface is eight read-only tools.
+the lock files, and the surface is nine read-only tools.
 
 Hard boundary: READ ONLY. No watchlist/alert/note writes, no
 backup/restore, no order placement -- those routes exist in the
@@ -23,7 +23,12 @@ search/financial/capital fetches behave exactly like the API.
 """
 import json
 import logging
+import os
 import sys
+import time
+
+from . import config, database
+from .services.collector_lock import CollectorLock
 
 logger = logging.getLogger(__name__)
 
@@ -88,18 +93,55 @@ TOOLS = [
 ]
 
 
-def _hydrate():
-    """Load collector-persisted summary/anomalies/news from DB."""
-    from . import config, database
+_REFRESH_INTERVAL_SEC = float(
+    os.environ.get("GUANLAN_MCP_REFRESH_INTERVAL", "5.0"))
+_last_refresh_ts = 0.0
+_db_initialized = False
+
+
+def _init_db_locked():
+    """Serialize init_db with main.py via the same .init.lock."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    init_lock = CollectorLock(config.DB_PATH + ".init.lock")
+    try:
+        init_lock.acquire(blocking=True, timeout=60)
+        database.init_db(config.DB_PATH)
+        _db_initialized = True
+    finally:
+        init_lock.release()
+
+
+def _refresh_state(*, force=False, now=None):
+    """Re-hydrate summary/anomalies/news from SQLite (TTL-gated).
+
+    Returns True when a refresh actually ran. Stdio is a
+    single-threaded request/response loop, so on-demand TTL
+    refresh avoids a background thread and idle DB polling.
+    """
+    global _last_refresh_ts
+    ts = time.monotonic() if now is None else now
+    if not force and _last_refresh_ts > 0 and \
+            (ts - _last_refresh_ts) < _REFRESH_INTERVAL_SEC:
+        return False
     from .state import apply_saved_summary, state
-    database.init_db(config.DB_PATH)
     state.anomalies = database.today_anomalies(100)
     state.news = sorted(database.recent("news_events", 100),
-                        key=lambda n: n.get("time", ""), reverse=True)
+                        key=lambda n: str(n.get("time") or ""),
+                        reverse=True)
     saved = database.load_state("market_summary")
     if saved:
         apply_saved_summary(saved)
     state.collector_role = "mcp-readonly"
+    _last_refresh_ts = ts
+    return True
+
+
+def _hydrate():
+    """Load collector-persisted summary/anomalies/news from DB."""
+    _init_db_locked()
+    _refresh_state(force=True)
 
 
 def _call_tool(name, args):
@@ -107,6 +149,7 @@ def _call_tool(name, args):
     from fastapi import HTTPException
 
     from .api import analysis, knowledge, market, research, system
+    _refresh_state()
     args = args or {}
     try:
         if name == "market_snapshot":
