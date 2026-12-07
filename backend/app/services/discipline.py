@@ -19,6 +19,11 @@ TZ = ZoneInfo("Asia/Shanghai")
 WEIGHT_WARN_PCT = 30.0
 WEIGHT_STRONG_PCT = 50.0
 LOSS_WARN_PCT = -7.0
+# Threshold comparisons carry a 1e-9 epsilon: exact-boundary cases
+# like cost 10 -> price 9.3 compute pnl as -6.999999999999995 in
+# binary floating point and would silently miss the -7% line
+# (same for +7% take-profit, 20% trailing activation, 11.4 trigger).
+EPS = 1e-9
 DISCLAIMER = "持仓为手动录入，纪律提醒只提示不下单、不连接真实账户。"
 
 
@@ -171,24 +176,24 @@ def evaluate(positions=None, stocks=None, assets=None,
         stop_distance = (price / stop - 1) * 100 \
             if price and stop else None
         pos_alerts = []
-        if weight is not None and weight > WEIGHT_STRONG_PCT:
+        if weight is not None and weight > WEIGHT_STRONG_PCT + EPS:
             pos_alerts.append({"kind": "weight_strong",
                                "level": "strong",
                                "text": f"单票仓位{weight:.1f}%超过50%，强警告"})
-        elif weight is not None and weight > WEIGHT_WARN_PCT:
+        elif weight is not None and weight > WEIGHT_WARN_PCT + EPS:
             pos_alerts.append({"kind": "weight_warn", "level": "warn",
                                "text": f"单票仓位{weight:.1f}%超过30%，警告"})
-        if price and stop and price <= stop:
+        if price and stop and price <= stop + EPS:
             pos_alerts.append({"kind": "stop_broken", "level": "strong",
                                "text": f"现价{price:.2f}已破止损线{stop:.2f}"})
-        if pnl_pct is not None and pnl_pct <= LOSS_WARN_PCT:
+        if pnl_pct is not None and pnl_pct <= LOSS_WARN_PCT + EPS:
             pos_alerts.append({"kind": "loss_warn", "level": "warn",
                                "text": f"浮亏{pnl_pct:.1f}%超过7%提醒线"})
         tp_price, tp_pct = pos.get("take_profit_price"), \
             pos.get("take_profit_pct")
-        if price and ((tp_price and price >= tp_price)
+        if price and ((tp_price and price >= tp_price - EPS)
                       or (tp_pct and pnl_pct is not None
-                          and pnl_pct >= tp_pct)):
+                          and pnl_pct >= tp_pct - EPS)):
             # tp_price can trigger while pnl_pct is None (cost<=0
             # legacy/manual row); never format None as a percent.
             pnl_text = (f"浮盈{pnl_pct:.1f}%"
@@ -206,9 +211,9 @@ def evaluate(positions=None, stocks=None, assets=None,
         drawdown = pos.get("trailing_drawdown_pct")
         trailing_trigger = None
         if activate and drawdown and price and cost > 0:
-            if (peak / cost - 1) * 100 >= activate:
+            if (peak / cost - 1) * 100 >= activate - EPS:
                 trailing_trigger = peak * (1 - drawdown / 100)
-                if price <= trailing_trigger:
+                if price <= trailing_trigger + EPS:
                     pos_alerts.append({
                         "kind": "trailing_lock", "level": "strong",
                         "text": f"移动锁利触发：峰值{peak:.2f}回撤"
@@ -264,7 +269,7 @@ def evaluate(positions=None, stocks=None, assets=None,
              v / market_value_total * 100, 1)
          if market_value_total else None,
          "warn": bool(market_value_total
-                      and v / market_value_total > 0.5
+                      and v / market_value_total > 0.5 + EPS
                       and k != "行业无数据")}
         for k, v in sorted(industry_weights.items(),
                            key=lambda kv: -kv[1])]
@@ -276,7 +281,7 @@ def evaluate(positions=None, stocks=None, assets=None,
         "position_weight_pct": position_weight,
         "over_cap": bool(cap is not None
                          and position_weight is not None
-                         and position_weight > cap),
+                         and position_weight > cap + EPS),
         "note": ("情绪温度无数据，总仓位上限无数据（不擅自限制或放行）"
                  if cap is None else
                  "上限映射：温度<20→30%，20-35→50%，35-60→70%，"
@@ -327,9 +332,22 @@ def notify_new_alerts(stocks, now=None):
     report = evaluate(positions, stocks)
     by_id = {p["id"]: p for p in positions}
     fresh = []
+    # Global alerts (sentiment cap / industry concentration) carry
+    # position_id=None; dedupe those via a settings key instead of
+    # crashing on by_id[None] and losing the whole push.
+    global_seen = {k for k in str(database.get_setting(
+        "discipline_global_alert_state", "") or "").split(",")
+        if k.startswith(day + ":")}
+    global_dirty = False
     for alert in report["alerts"]:
-        pos = by_id[alert["position_id"]]
         key = f"{day}:{alert['kind']}"
+        pos = by_id.get(alert.get("position_id"))
+        if pos is None:
+            if key not in global_seen:
+                global_seen.add(key)
+                global_dirty = True
+                fresh.append(alert)
+            continue
         seen = {k for k in (pos.get("alert_state") or "").split(",")
                 if k.startswith(day + ":")}
         if key not in seen:
@@ -338,6 +356,9 @@ def notify_new_alerts(stocks, now=None):
             database.set_position_alert_state(pos["id"], state)
             pos["alert_state"] = state
             fresh.append(alert)
+    if global_dirty:
+        database.set_setting("discipline_global_alert_state",
+                             ",".join(sorted(global_seen)))
     if not fresh:
         return {"status": "none", "sent": False}
     text = "\n".join(

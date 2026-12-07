@@ -296,9 +296,19 @@ def _ma(values, i, n):
     return sum(values[i - n + 1:i + 1]) / n
 
 
-def _signal(strategy, bars, i, lim=0.10):
-    closes = [b["close"] for b in bars]
-    vols = [b["volume"] for b in bars]
+def _series(bars):
+    """(closes, vols, highs) extracted once per run.
+
+    _signal/_exit_signal used to rebuild these lists on every bar,
+    making an 800-bar run O(n^2) in list construction and a
+    20-symbol portfolio ~0.9s of pure overhead."""
+    return ([b["close"] for b in bars],
+            [b["volume"] for b in bars],
+            [b["high"] for b in bars])
+
+
+def _signal(strategy, bars, i, lim=0.10, series=None):
+    closes, vols, highs = series if series is not None else _series(bars)
     c = closes[i]
     if strategy == "ma_breakout":
         ma20, ma20_prev = _ma(closes, i, 20), _ma(closes, i - 1, 20)
@@ -307,14 +317,14 @@ def _signal(strategy, bars, i, lim=0.10):
     if strategy == "volume_breakout":
         if i < 20:
             return False
-        prior_high = max(b["high"] for b in bars[i - 20:i])
+        prior_high = max(highs[i - 20:i])
         avg_vol = sum(vols[i - 20:i]) / 20
         return c > prior_high and avg_vol > 0 and vols[i] > 2 * avg_vol
     if strategy == "canslim_lite":
         if i < 150:
             return False
         ma50, ma150 = _ma(closes, i, 50), _ma(closes, i, 150)
-        high120 = max(b["high"] for b in bars[i - 119:i + 1])
+        high120 = max(highs[i - 119:i + 1])
         avg_vol = sum(vols[i - 20:i]) / 20
         ret60 = c / closes[i - 60] - 1
         return bool(ma50 and ma150 and c > ma50 > ma150
@@ -337,8 +347,8 @@ def _signal(strategy, bars, i, lim=0.10):
 
 
 def _exit_signal(strategy, bars, i, entry_price, held_days,
-                 entry_factor=None):
-    closes = [b["close"] for b in bars]
+                 entry_factor=None, series=None):
+    closes = series[0] if series is not None else _series(bars)[0]
     c = closes[i]
     # Hard stop on the ex-rights-continuous mark: a split halving
     # raw_close must not fake a -50% crash / stop-out.
@@ -373,6 +383,7 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
     if gap_limit is None:
         gap_limit = 0.03 if strategy == "limit_up_next" else lim
     cash, shares, entry = capital, 0.0, None
+    arrays = _series(bars)
     pending = None  # {side, signal_date, order}
     trades, equity, signals, orders = [], [], [], []
     realised_cash = capital
@@ -492,13 +503,15 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
         if shares and not pending and entry["index"] < i:  # T+1
             if _exit_signal(strategy, bars, i, entry["price"],
                             i - entry["index"],
-                            entry_factor=entry.get("factor")):
+                            entry_factor=entry.get("factor"),
+                            series=arrays):
                 order = {"side": "sell", "signal_date": bar["date"],
                          "status": "pending", "attempts": []}
                 orders.append(order)
                 signals.append({"date": bar["date"], "side": "sell"})
                 pending = {"side": "sell", "order": order}
-        elif not shares and not pending and _signal(strategy, bars, i, lim):
+        elif not shares and not pending and _signal(
+                strategy, bars, i, lim, series=arrays):
             allowed, why = _timing_pass(timing, bar["date"])
             if not allowed:
                 timing_blocked.append({"date": bar["date"],
@@ -570,7 +583,9 @@ def run_backtest(bars, strategy, capital=100000.0, symbol="",
                              "北交所2021-11-15前10%）；历史停牌/ST/上市阶段"
                              "以bar标记与参数为准，数据源未提供时无法核实。"
                              "现金分红以除权连续价近似计入总收益，"
-                             "未显式记现金分红到账、未扣分红税。"),
+                             "未显式记现金分红到账、未扣分红税。"
+                             "样本仅含传入标的的历史K线，退市/长期停牌股"
+                             "不在样本内，存在幸存者偏差，不代表全市场。"),
         "equity_curve": equity,
         "trade_list": trades[-50:],
         "disclaimer": "回测不代表未来收益；末日未平仓仅估值不算成交；"
@@ -601,6 +616,8 @@ def run_portfolio(bars_by_symbol, strategy, capital=100000.0,
     dates = sorted({b["date"] for bars in series.values() for b in bars})
     index = {sym: {b["date"]: i for i, b in enumerate(bars)}
              for sym, bars in series.items()}
+    arrays_by_symbol = {sym: _series(bars)
+                        for sym, bars in series.items()}
     cash = float(capital)
     positions = {}   # symbol -> entry dict
     pending = {}     # symbol -> {side, order, signal_date}
@@ -736,14 +753,16 @@ def run_portfolio(bars_by_symbol, strategy, capital=100000.0,
                 if entry["index"] < i and _exit_signal(
                         strategy, bars, i, entry["price"],
                         i - entry["index"],
-                        entry_factor=entry.get("factor")):
+                        entry_factor=entry.get("factor"),
+                        series=arrays_by_symbol[symbol]):
                     order = {"symbol": symbol, "side": "sell",
                              "signal_date": day, "status": "pending",
                              "attempts": []}
                     orders.append(order)
                     pending[symbol] = {"side": "sell", "order": order,
                                        "signal_date": day}
-            elif _signal(strategy, bars, i, lim):
+            elif _signal(strategy, bars, i, lim,
+                         series=arrays_by_symbol[symbol]):
                 allowed, why = _timing_pass(timing, day)
                 if not allowed:
                     timing_blocked.append({"date": day, "symbol": symbol,
@@ -799,6 +818,8 @@ def run_portfolio(bars_by_symbol, strategy, capital=100000.0,
         "equity_curve": equity,
         "data_limitations": "信号收盘确认、次日开盘成交；T+1/涨跌停/"
                             "停牌/缺原始价记未成交；除权连续价估值，"
-                            "现金分红近似计入未扣分红税；择时只闸新开仓",
+                            "现金分红近似计入未扣分红税；择时只闸新开仓；"
+                            "样本仅含传入标的，退市股不在内，"
+                            "存在幸存者偏差",
         "disclaimer": "回测不代表未来收益；末日未平仓仅估值；不自动下单。",
     }

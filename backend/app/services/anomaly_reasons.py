@@ -26,12 +26,14 @@ BASIS = ("证据窗=异动时刻前48小时至后2小时（按有效时间"
          "板块归属来自东财板块映射/成分股成员关系，取不到明示无数据")
 
 
-def _direct(item, code, name):
-    codes = linked_stock_codes(item)
+def _direct(item, code, name, codes=None, text=None):
+    if codes is None:
+        codes = linked_stock_codes(item)
     if codes:
         return code in codes
     return bool(name and len(name) >= 3
-                and name in str(item.get("text") or ""))
+                and name in (text if text is not None
+                             else str(item.get("text") or "")))
 
 
 def build_cards(anomalies, news_items, sectors=None, board_map=None,
@@ -41,6 +43,18 @@ def build_cards(anomalies, news_items, sectors=None, board_map=None,
     sector_members = sector_members or {}
     items = evidence.link_clarifications(
         evidence.dedupe_news(list(news_items or [])))
+    # Precompute per-item facts once: the card loop is
+    # codes x items, and effective_time parsing + linked-code
+    # extraction per pair dominated (500x500 measured ~4.5s).
+    prepared = []
+    for item in items:
+        when = evidence.effective_time(item)
+        if when is None:
+            continue
+        prepared.append((
+            item, when, linked_stock_codes(item),
+            str(item.get("text") or ""),
+            item.get("credibility") in ("policy", "local_policy")))
     by_code = {}
     for event in anomalies or []:
         if str(event.get("kind") or "").startswith("sector"):
@@ -57,17 +71,13 @@ def build_cards(anomalies, news_items, sectors=None, board_map=None,
             int(latest.get("ts") or time.time()), TZ)
         board = (board_map.get(code) or {}).get("board_name")
         direct, policy = [], []
-        for item in items:
-            when = evidence.effective_time(item)
-            if when is None:
+        window_start = anchor - timedelta(hours=window_hours)
+        window_end = anchor + timedelta(hours=2)
+        for item, when, codes, text, is_policy in prepared:
+            if not (window_start <= when <= window_end):
                 continue
-            if not (anchor - timedelta(hours=window_hours) <= when
-                    <= anchor + timedelta(hours=2)):
-                continue
-            is_policy = item.get("credibility") in ("policy",
-                                                    "local_policy")
-            hit = _direct(item, code, name)
-            board_hit = bool(board and board in str(item.get("text") or ""))
+            hit = _direct(item, code, name, codes=codes, text=text)
+            board_hit = bool(board and board in text)
             if is_policy and (hit or board_hit):
                 policy.append((item, when))
             elif hit and not is_policy:
@@ -100,9 +110,17 @@ def build_cards(anomalies, news_items, sectors=None, board_map=None,
                 "存在澄清否认",
                 "已有澄清否认，相关传闻不作利好；异动原因不能归于被否认事项")
         elif has_catalyst:
+            # Evidence published only after the anomaly must not be
+            # worded as known beforehand (no lookahead in wording).
+            known_before = any(
+                e["relation"] == "异动前已知" for e in direct_ev
+                if e["label"] not in ("传闻未证实", "澄清否认", "舆情"))
             conclusion, detail = (
                 "有明确催化",
-                "异动前窗内有公告/公司口径/媒体催化证据（见出处与可信度）")
+                "异动前窗内有公告/公司口径/媒体催化证据（见出处与可信度）"
+                if known_before else
+                "催化证据为异动后发布，不能倒推为异动前已知原因"
+                "（见出处与可信度）")
         elif has_rumor:
             conclusion, detail = (
                 "仅传闻未证实",

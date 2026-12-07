@@ -1,5 +1,6 @@
 """Capital signals, financial check and backtest routes."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
@@ -140,13 +141,20 @@ def backtest_portfolio(payload: dict = Body(...)):
         raise HTTPException(400, "symbols required")
     count = max(120, min(int(payload.get("count") or 320), 800))
     bars_by_symbol, sources, errors = {}, {}, {}
-    for symbol in symbols:
-        try:
-            sym, bars, source = bt.fetch_daily(symbol, count)
-            bars_by_symbol[sym] = bars
-            sources[sym] = source
-        except Exception as e:  # noqa: BLE001 - per-symbol labelled
-            errors[symbol] = f"{type(e).__name__}: {e}"[:160]
+    # Per-symbol daily fetches are independent (2-3 requests each);
+    # sequential fetching made a 20-symbol portfolio wait ~20x a
+    # single fetch. Parallelise capped at 5, assemble in request
+    # order so sources/errors stay deterministic.
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futures = [ex.submit(bt.fetch_daily, symbol, count)
+                   for symbol in symbols]
+        for symbol, fut in zip(symbols, futures):
+            try:
+                sym, bars, source = fut.result()
+                bars_by_symbol[sym] = bars
+                sources[sym] = source
+            except Exception as e:  # noqa: BLE001 - per-symbol labelled
+                errors[symbol] = f"{type(e).__name__}: {e}"[:160]
     if not bars_by_symbol:
         raise HTTPException(502, f"backtest data failed: {errors}")
     try:

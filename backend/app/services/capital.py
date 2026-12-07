@@ -29,6 +29,7 @@ import logging
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -201,27 +202,40 @@ def parse_northbound(data=None):
 VOLUME_RATIO_MIN = 1.2
 
 
-def _sector_pct_for(stock, sectors):
-    """(sector_pct, sector_name, basis) from stock field or sectors.
+def _sector_index(sectors):
+    """key -> sector row index, built once per volume_signals call.
 
-    sectors may be {code: sector row} (collector shape) or a list of
-    sector rows; the stock links via sector_pct directly, or via
-    sector_code/sector/industry_code/sector_name keys."""
-    if stock.get("sector_pct") is not None:
-        return (_f(stock.get("sector_pct")),
-                str(stock.get("sector_name") or ""), "stock.sector_pct")
-    if not sectors:
-        return None, "", "缺板块涨幅，未计算相对强弱"
-    rows = sectors.values() if isinstance(sectors, dict) else sectors
+    Rebuilding this inside _sector_pct_for made the full-market scan
+    O(stocks x sectors) in dict construction alone (5581 x ~221)."""
     by_key = {}
     if isinstance(sectors, dict):
         by_key.update({str(k): v for k, v in sectors.items()})
+        rows = sectors.values()
+    else:
+        rows = sectors
     for v in rows or []:
         if not isinstance(v, dict):
             continue
         for key in (v.get("code"), v.get("name")):
             if key:
                 by_key.setdefault(str(key), v)
+    return by_key
+
+
+def _sector_pct_for(stock, sectors, by_key=None):
+    """(sector_pct, sector_name, basis) from stock field or sectors.
+
+    sectors may be {code: sector row} (collector shape) or a list of
+    sector rows; the stock links via sector_pct directly, or via
+    sector_code/sector/industry_code/sector_name keys. Callers
+    scanning many stocks pass a prebuilt _sector_index as by_key."""
+    if stock.get("sector_pct") is not None:
+        return (_f(stock.get("sector_pct")),
+                str(stock.get("sector_name") or ""), "stock.sector_pct")
+    if not sectors:
+        return None, "", "缺板块涨幅，未计算相对强弱"
+    if by_key is None:
+        by_key = _sector_index(sectors)
     for field in ("sector_code", "sector", "industry_code",
                   "sector_name", "industry"):
         key = stock.get(field)
@@ -247,6 +261,7 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None,
     checkable fields: volume_ratio, near_high, distance_to_high_pct,
     high_pct, fade_pp (high_pct - pct), relative_strength."""
     entry, dip, exit_, rejected = [], [], [], []
+    sector_by_key = _sector_index(sectors) if sectors else {}
     for s in stocks:
         name = str(s.get("name") or "")
         if "ST" in name.upper():
@@ -266,7 +281,8 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None,
                     f"（进场/撤离阈值≥{VOLUME_RATIO_MIN}倍）"
                     if ratio is not None
                     else "绝对成交额口径，未做同时间基线对照")
-        sector_pct, sector_name, rs_basis = _sector_pct_for(s, sectors)
+        sector_pct, sector_name, rs_basis = _sector_pct_for(
+            s, sectors, by_key=sector_by_key)
         high_pct = (high / prev - 1) * 100 if prev > 0 else pct
         distance_to_high = (1 - price / high) * 100
         row = {"code": code, "name": name,
@@ -366,44 +382,65 @@ def _latest_block_trades(fetch=None, today=None, max_back=7):
         max_back=max_back)
 
 
+def _billboard_rows():
+    trade_date, buy_rows = _latest_trade_date()
+    sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
+    return trade_date, buy_rows, sell_rows
+
+
 def build_signals(stocks=None):
+    # Independent legs (snapshot / billboard / block / fund-flow)
+    # fetch in parallel; assembly below runs in a fixed order so
+    # error keys and aggregation stay deterministic. Each leg still
+    # fails independently into errors, never dragging down the rest.
     errors = {}
     stocks = stocks or []
-    if len(stocks) < 1000:
-        try:
-            stocks = sina.fetch_symbol_list("hs_a")
-        except Exception as e:
-            errors["snapshot"] = f"{type(e).__name__}: {e}"
+    legs = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        if len(stocks) < 1000:
+            legs["snapshot"] = ex.submit(sina.fetch_symbol_list, "hs_a")
+        legs["billboard"] = ex.submit(_billboard_rows)
+        legs["block_trade"] = ex.submit(_latest_block_trades)
+        # 资金流 (东财H5四档净额): failure is labelled in errors + an
+        # empty section, never feeds AI scoring weights.
+        legs["fund_flow"] = ex.submit(
+            lambda: fund_flow.section(fund_flow.get_fund_flow()))
+        results = {}
+        for name in ("snapshot", "billboard", "block_trade",
+                     "fund_flow"):
+            if name not in legs:
+                continue
+            try:
+                results[name] = legs[name].result()
+            except Exception as e:  # noqa: BLE001 - per-leg isolation
+                errors[name] = f"{type(e).__name__}: {e}"
+    if "snapshot" in results:
+        stocks = results["snapshot"]
     name_by_code = {str(s.get("code")): s.get("name", "") for s in stocks}
 
     trade_date, net_buy, net_sell, block = "", [], [], []
     block_trade_date, block_trade_count, block_trade_amount = "", 0, 0.0
-    try:
-        trade_date, buy_rows = _latest_trade_date()
-        sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
-        net_buy, net_sell = aggregate_institutions(
-            buy_rows, sell_rows, name_by_code)
-    except Exception as e:
-        errors["billboard"] = f"{type(e).__name__}: {e}"
-    try:
-        block_trade_date, block_rows = _latest_block_trades()
-        parsed_block = parse_block_trades(block_rows, top=100000)
-        block = parsed_block[:15]
-        block_trade_count = len(parsed_block)
-        block_trade_amount = sum(r["amount"] for r in parsed_block)
-    except Exception as e:
-        errors["block_trade"] = f"{type(e).__name__}: {e}"
+    if "billboard" in results:
+        try:
+            trade_date, buy_rows, sell_rows = results["billboard"]
+            net_buy, net_sell = aggregate_institutions(
+                buy_rows, sell_rows, name_by_code)
+        except Exception as e:  # noqa: BLE001 - labelled degradation
+            errors["billboard"] = f"{type(e).__name__}: {e}"
+    if "block_trade" in results:
+        try:
+            block_trade_date, block_rows = results["block_trade"]
+            parsed_block = parse_block_trades(block_rows, top=100000)
+            block = parsed_block[:15]
+            block_trade_count = len(parsed_block)
+            block_trade_amount = sum(r["amount"] for r in parsed_block)
+        except Exception as e:  # noqa: BLE001 - labelled degradation
+            errors["block_trade"] = f"{type(e).__name__}: {e}"
 
     northbound = parse_northbound()
-
-    # 资金流 (东财H5四档净额): independent leg; failure is labelled
-    # in errors + an empty section, never drags down the rest and
-    # never feeds AI scoring weights.
-    try:
-        fund = fund_flow.section(fund_flow.get_fund_flow())
-    except Exception as e:
-        errors["fund_flow"] = f"{type(e).__name__}: {e}"
-        fund = fund_flow.empty_section(errors["fund_flow"])
+    fund = results.get("fund_flow")
+    if fund is None:
+        fund = fund_flow.empty_section(errors.get("fund_flow", ""))
 
     return {
         "trade_date": trade_date,
@@ -439,26 +476,40 @@ def build_capital_maps(stocks=None):
     institution, connect, block = {}, {}, {}
     trade_date = ""
     block_trade_date = ""
-    try:
-        trade_date, buy_rows = _latest_trade_date()
-        sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
-        for rows in aggregate_institutions(buy_rows, sell_rows, name_by_code,
-                                           top=100000):
-            for r in rows:
-                institution[r["code"]] = r
-        for rows in aggregate_connect(buy_rows, sell_rows, name_by_code):
-            for r in rows:
-                connect[r["code"]] = r
-    except Exception as e:
-        errors["billboard"] = f"{type(e).__name__}: {e}"
-    try:
-        block_trade_date, block_rows = _latest_block_trades()
-        for r in parse_block_trades(block_rows, top=100000):
-            cur = block.get(r["code"])
-            if cur is None or r["discount_pct"] > cur["discount_pct"]:
-                block[r["code"]] = r
-    except Exception as e:
-        errors["block_trade"] = f"{type(e).__name__}: {e}"
+    # Billboard and block-trade legs are independent: fetch in
+    # parallel, assemble in fixed order (deterministic errors).
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_billboard = ex.submit(_billboard_rows)
+        f_block = ex.submit(_latest_block_trades)
+        legs = {}
+        for name, fut in (("billboard", f_billboard),
+                          ("block_trade", f_block)):
+            try:
+                legs[name] = fut.result()
+            except Exception as e:  # noqa: BLE001 - per-leg isolation
+                errors[name] = f"{type(e).__name__}: {e}"
+    if "billboard" in legs:
+        try:
+            trade_date, buy_rows, sell_rows = legs["billboard"]
+            for rows in aggregate_institutions(
+                    buy_rows, sell_rows, name_by_code, top=100000):
+                for r in rows:
+                    institution[r["code"]] = r
+            for rows in aggregate_connect(buy_rows, sell_rows,
+                                          name_by_code):
+                for r in rows:
+                    connect[r["code"]] = r
+        except Exception as e:  # noqa: BLE001 - labelled degradation
+            errors["billboard"] = f"{type(e).__name__}: {e}"
+    if "block_trade" in legs:
+        try:
+            block_trade_date, block_rows = legs["block_trade"]
+            for r in parse_block_trades(block_rows, top=100000):
+                cur = block.get(r["code"])
+                if cur is None or r["discount_pct"] > cur["discount_pct"]:
+                    block[r["code"]] = r
+        except Exception as e:  # noqa: BLE001 - labelled degradation
+            errors["block_trade"] = f"{type(e).__name__}: {e}"
     return {"trade_date": trade_date,
             "block_trade_date": block_trade_date,
             "institution": institution,

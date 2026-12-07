@@ -30,8 +30,15 @@ def normalize_direction(value):
 
 
 def normalize_symbol(value):
-    """Accept sh600519 / 600519 -> (symbol, code); raise on garbage."""
+    """Accept sh600519 / 600519 -> (symbol, code); raise on garbage.
+
+    Index symbols (sh000001/sz399001) are rejected: alerts,
+    positions and watchlist are per-stock, and sh000001's code
+    collides with sz000001 the stock."""
     raw = str(value or "").strip().lower()
+    from .symbols import is_index_symbol
+    if is_index_symbol(raw):
+        raise ValueError("index symbol is not a stock")
     code = "".join(c for c in raw if c.isdigit())[-6:]
     if len(code) != 6:
         raise ValueError("invalid symbol")

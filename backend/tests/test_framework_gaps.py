@@ -152,7 +152,7 @@ def _bars(n=80, adjusted=False, raw=True):
 def test_adjusted_only_bars_never_fill(monkeypatch):
     bars = _bars(adjusted=True, raw=False)
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     assert r["trades"] == 0 and r["open_position"] is None
     assert r["orders"][0]["status"] == "unfilled"
@@ -164,7 +164,7 @@ def test_execution_uses_raw_not_adjusted(monkeypatch):
     for b in bars:  # qfq series halved by a split; raw stays 10
         b.update(open=5.0, close=5.0, high=5.0, low=5.0)
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     assert r["open_position"]["price"] == pytest.approx(10.015, abs=0.01)
 

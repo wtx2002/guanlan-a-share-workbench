@@ -74,36 +74,77 @@ def parse_query(text):
         spans.append((start, end))
         conditions.append(cond)
 
+    # Negation prefix (不要/排除/非/剔除/不选) inverts the condition:
+    # 不要市盈率大于30 must become per<=30, never per>30 with the
+    # negation left as an unparsed fragment.
+    neg = r"(不要|排除|剔除|不选|非)?\s*"
+    invert = {">": "<=", ">=": "<", "<": ">=", "<=": ">",
+              "=": "!=", "between": "outside"}
     # 介于 X 和 Y / X-Y 区间 (field first)
     for alias, field in ALIASES:
         pat = re.compile(
-            re.escape(alias) + r"\s*(?:介于|在)?\s*" + NUM +
+            neg + re.escape(alias) + r"\s*(?:介于|在)?\s*" + NUM +
             r"\s*(?:和|到|至|-|~)\s*" + NUM)
         for m in pat.finditer(work):
             if any(m.start() < e and m.end() > s for s, e in spans):
                 continue
-            lo = _value(m.group(1), m.group(2), field)
-            hi = _value(m.group(3), m.group(4) or m.group(2), field)
+            lo = _value(m.group(2), m.group(3), field)
+            hi = _value(m.group(4), m.group(5) or m.group(3), field)
+            op = invert["between"] if m.group(1) else "between"
             claim(m.start(), m.end(), {
-                "field": field, "op": "between", "value": lo,
+                "field": field, "op": op, "value": lo,
                 "value2": hi, "raw": m.group(0)})
     # field op value
     op_alt = "|".join(re.escape(o) for o, _ in OPS)
     op_map = dict(OPS)
     for alias, field in ALIASES:
-        pat = re.compile(re.escape(alias) + r"\s*(" + op_alt + r")\s*"
-                         + NUM)
+        pat = re.compile(neg + re.escape(alias)
+                         + r"\s*(" + op_alt + r")\s*" + NUM)
         for m in pat.finditer(work):
             if any(m.start() < e and m.end() > s for s, e in spans):
                 continue
-            value = _value(m.group(2), m.group(3), field)
-            op = op_map[m.group(1)]
+            value = _value(m.group(3), m.group(4), field)
+            op = op_map[m.group(2)]
             if alias == "跌幅" and value > 0:
                 value, op = -value, {"<": ">", "<=": ">=", ">": "<",
                                      ">=": "<="}.get(op, op)
+            if m.group(1):
+                op = invert[op]
             claim(m.start(), m.end(), {
                 "field": field, "op": op, "value": value,
                 "raw": m.group(0)})
+    # 市盈率不为负 / PE为正 / 排除亏损股 -> per>0 (explicit, editable)
+    for m in re.finditer(
+            r"(市盈率|PE|pe)\s*(不为负|为正|是正数)"
+            r"|(排除|不要|非)亏损股?", work):
+        if any(m.start() < e and m.end() > s for s, e in spans):
+            continue
+        claim(m.start(), m.end(), {
+            "field": "per", "op": ">", "value": 0.0,
+            "raw": m.group(0)})
+    for m in re.finditer(r"(市净率|PB|pb)\s*(不为负|为正|是正数)", work):
+        if any(m.start() < e and m.end() > s for s, e in spans):
+            continue
+        claim(m.start(), m.end(), {
+            "field": "pb", "op": ">", "value": 0.0,
+            "raw": m.group(0)})
+    # Chained condition without repeating the field:
+    # 市盈率不为负且小于20 / PE大于0且小于20 -> inherits the
+    # nearest preceding numeric field condition.
+    for m in re.finditer(r"(?:且|并且|同时)\s*(" + op_alt + r")\s*"
+                         + NUM, work):
+        if any(m.start() < e and m.end() > s for s, e in spans):
+            continue
+        prev = [(e, conditions[i]) for i, (s0, e)
+                in enumerate(spans) if e <= m.start()
+                and conditions[i]["field"] in FIELDS]
+        if not prev:
+            continue
+        field = max(prev, key=lambda x: x[0])[1]["field"]
+        claim(m.start(), m.end(), {
+            "field": field, "op": op_map[m.group(1)],
+            "value": _value(m.group(2), m.group(3), field),
+            "raw": m.group(0)})
     # 板块/行业名称: XX板块 / XX行业 / XX概念
     for m in re.finditer(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12}?)"
                          r"(板块|行业|概念)", work):
@@ -126,6 +167,7 @@ def parse_query(text):
     for phrase, field in (("排除ST", "exclude_st"), ("非ST", "exclude_st"),
                           ("不要ST", "exclude_st"),
                           ("排除涨停", "exclude_limit_up"),
+                          ("不要涨停", "exclude_limit_up"),
                           ("非涨停", "exclude_limit_up"),
                           ("涨停", "only_limit_up")):
         idx = work.find(phrase)
@@ -182,9 +224,31 @@ def _compare(actual, op, value, value2=None):
         return actual <= value
     if op == "=":
         return actual == value
+    if op == "!=":
+        return actual != value
     if op == "between":
         return value <= actual <= value2
+    if op == "outside":
+        return actual < value or actual > value2
     return None
+
+
+def _targets_non_positive(cond):
+    """True when the condition explicitly asks for <=0 values."""
+    op, value = cond.get("op"), cond.get("value")
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return False
+    if op in ("<", "<=", "="):
+        return value <= 0
+    if op in (">", ">="):
+        return value < 0
+    if op == "between":
+        return float(cond.get("value2") or 0) <= 0 or value < 0
+    if op == "outside":
+        return value < 0
+    return False
 
 
 def run_screen(stocks, conditions, financial=None, sector_codes=None,
@@ -206,6 +270,7 @@ def run_screen(stocks, conditions, financial=None, sector_codes=None,
                         f"板块「{sector_cond.get('value')}」成分股无数据，"
                         "该条件未生效（降级明示）")
     matched, missing_financial, missing_quote = [], 0, 0
+    invalid_valuation = 0
     for s in stocks or []:
         code = str(s.get("code") or "")
         values = {}
@@ -255,6 +320,14 @@ def run_screen(stocks, conditions, financial=None, sector_codes=None,
                     ok = False
                     break
             values[field] = actual
+            if field in ("per", "pb") and float(actual) <= 0 \
+                    and not _targets_non_positive(cond):
+                # Negative PE/PB is not "cheap": 亏损/负净资产 must
+                # not pass a per<20 screen. Explicitly targeting
+                # non-positive values (per<0) still works.
+                invalid_valuation += 1
+                ok = False
+                break
             if not _compare(float(actual), op, float(cond["value"]),
                             cond.get("value2")):
                 ok = False
@@ -279,9 +352,11 @@ def run_screen(stocks, conditions, financial=None, sector_codes=None,
         "universe_count": len(stocks or []),
         "missing_financial_excluded": missing_financial,
         "missing_quote_excluded": missing_quote,
+        "invalid_valuation_excluded": invalid_valuation,
         "needs_financial": needs_financial,
         "degraded": sorted(set(degraded)),
         "basis": "行情条件用当前快照（市值万元转元）；财务条件只判定"
                  "已取到真实披露摘要的股票，缺失排除并计数；"
+                 "负市盈率/负市净率不算低估，排除并计数（显式筛负值除外）；"
                  "板块条件用成分股/行业映射成员关系",
     }

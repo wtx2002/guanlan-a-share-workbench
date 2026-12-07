@@ -2,6 +2,7 @@
 import asyncio
 import json
 import queue
+import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -29,11 +30,18 @@ async def stream(request: Request):
                           "collecting": state.collecting,
                           "indices": state.indices, **state.summary()}
             yield f"event: market\ndata: {json.dumps(hello, ensure_ascii=False)}\n\n"
-            idle = 0
-            ticks = 0
+            # Poll at 50ms, not 1s: the old sleep(1) added up to a
+            # full second (avg ~0.5s) of pure push latency to every
+            # market/anomaly event at the open. Heartbeat and the
+            # readonly refresh stay ~15s, now on wall-clock deadlines
+            # so event bursts cannot stretch or compress them.
+            next_heartbeat = time.monotonic() + 15
+            next_readonly = time.monotonic() + 15
             while not await request.is_disconnected():
-                ticks += 1
-                if state.collector_role == "readonly" and ticks % 15 == 0:
+                now = time.monotonic()
+                if state.collector_role == "readonly" \
+                        and now >= next_readonly:
+                    next_readonly = now + 15
                     with state.lock:
                         payload = {"updated_at": state.updated_at,
                                    "collecting": state.collecting,
@@ -43,15 +51,14 @@ async def stream(request: Request):
                            f"{json.dumps(payload, ensure_ascii=False)}\n\n")
                 try:
                     kind, payload = q.get_nowait()
-                    idle = 0
+                    next_heartbeat = time.monotonic() + 15
                     yield (f"event: {kind}\ndata: "
                            f"{json.dumps(payload, ensure_ascii=False)}\n\n")
                 except queue.Empty:
-                    idle += 1
-                    if idle >= 15:  # heartbeat ~15s
-                        idle = 0
+                    if time.monotonic() >= next_heartbeat:
+                        next_heartbeat = time.monotonic() + 15
                         yield ": heartbeat\n\n"
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(0.05)
         finally:
             event_bus.unsubscribe(q)
 
@@ -90,13 +97,13 @@ def watchlist():
 
 @router.post("/api/v1/watchlist")
 def add_watch(payload: dict = Body(...)):
-    symbol = str(payload.get("symbol") or "").strip().lower()
-    code = "".join(c for c in symbol if c.isdigit())[-6:]
-    if len(code) != 6:
+    from ..services.symbols import normalize_ashare_symbol
+    symbol = normalize_ashare_symbol(payload.get("symbol") or "")
+    if not symbol:
+        # Covers garbage and index symbols (sh000001 is not a stock;
+        # its code collides with sz000001).
         raise HTTPException(400, "invalid symbol")
-    if len(symbol) != 8:
-        from ..services.symbols import code_to_symbol
-        symbol = code_to_symbol(code)
+    code = symbol[-6:]
     database.add_watch(symbol, code, str(payload.get("name") or ""))
     return {"ok": True, "symbol": symbol}
 

@@ -512,15 +512,20 @@ def news_scores(news_items, stocks, now=None, as_of=None,
         if not codes:
             continue
         text = str(item.get("text") or "")
-        credibility = item.get("credibility") or "media"
+        credibility = item.get("credibility") or ""
         catalyst = _f(item, "score")
         if _is_clarification_denial(text):
             points, label = w["clarification_penalty"], "澄清否认"
         elif credibility == "rumor_unverified" and \
                 catalyst >= w["min_catalyst_score"]:
             points, label = 0.0, "传闻未证实"  # 展示标注，不加机会分
+        elif credibility not in w["credibility_multiplier"] and \
+                catalyst >= w["min_catalyst_score"]:
+            # Unknown/missing credibility: shown labelled, zero
+            # opportunity points (never default to media weight).
+            points, label = 0.0, "未标注来源"
         elif catalyst >= w["min_catalyst_score"]:
-            mult = w["credibility_multiplier"].get(credibility, 0.5)
+            mult = w["credibility_multiplier"][credibility]
             points = min(w["per_item_cap"],
                          catalyst * w["points_per_score"] * mult)
             label = "传闻未证实" if credibility == "rumor_unverified" \
@@ -1077,7 +1082,8 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
             "institution": {"ok": capital_maps is not None, "errors": {}},
             "volume": {"ok": True, "errors": {}},
         },
-        "model": ("总分=行情分+新闻催化分+机构动向分+量价信号分。"
+        "model": ("总分=行情分+新闻催化分+机构动向分+量价信号分"
+                  "+短线板块共振分（同板块涨停≥2家，封顶8）。"
                   + WEIGHTS["market"]["label"] + "；"
                   + WEIGHTS["news"]["label"] + "；"
                   + WEIGHTS["institution"]["label"] + "；"
@@ -1291,11 +1297,17 @@ def insufficient_data_picks(as_of=None, reason=""):
 
 
 def _gap_inputs(stocks, sectors, moment, historical):
-    """Real inputs for 排雷/共振/情绪过滤; each degrades labelled."""
+    """Real inputs for 排雷/共振/情绪过滤; each degrades labelled.
+
+    The financial / board-mapping / sector-member legs fetch in
+    parallel: sequentially they dominated cold picks latency
+    (board mapping alone is a ~6k-row report). Assembly order is
+    fixed, so results are deterministic."""
     out = {"financial_summaries": None, "sector_members": None,
            "board_map": None, "sentiment_temperature": None,
            "sentiment_date": None}
-    try:
+
+    def financial_leg():
         from . import datacenter
         candidates = []
         for s in stocks:
@@ -1304,35 +1316,52 @@ def _gap_inputs(stocks, sectors, moment, historical):
                 candidates.append((scored[0], str(s.get("code"))))
         candidates.sort(reverse=True)
         codes = [c for _, c in candidates[:30]]
-        if codes:
-            summaries, _meta = datacenter.financial_summaries(
-                codes, as_of=moment.date().isoformat(),
-                with_balance=True)
-            out["financial_summaries"] = summaries
-        if not historical:
-            mapping, meta = datacenter.board_mapping()
-            if meta.get("ok"):
-                out["board_map"] = mapping
-    except Exception:
-        logger.warning("gap financial inputs failed", exc_info=True)
-    if not historical and sectors:
-        try:
-            from . import boards as boards_svc
-            strong = sorted(
-                sectors.items(), key=lambda kv: -_f(kv[1], "pct"))[:12]
+        if not codes:
+            return None
+        summaries, _meta = datacenter.financial_summaries(
+            codes, as_of=moment.date().isoformat(),
+            with_balance=True)
+        return summaries
+
+    def board_leg():
+        if historical:
+            return None
+        from . import datacenter
+        mapping, meta = datacenter.board_mapping()
+        return mapping if meta.get("ok") else None
+
+    def members_leg():
+        if historical or not sectors:
+            return None
+        from . import boards as boards_svc
+        strong = sorted(
+            sectors.items(), key=lambda kv: -_f(kv[1], "pct"))[:12]
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures = {scode: ex.submit(
+                boards_svc.get_constituents, scode)
+                for scode, _row in strong}
             members = {}
             for scode, _row in strong:
                 try:
-                    result = boards_svc.get_constituents(scode)
-                except Exception:
+                    result = futures[scode].result()
+                except Exception:  # noqa: BLE001 - per-board degrade
                     continue
                 for row in result.get("items") or []:
                     code = str(row.get("code") or "")
                     if code:
                         members.setdefault(code, []).append(scode)
-            out["sector_members"] = members or None
-        except Exception:
-            logger.warning("sector members failed", exc_info=True)
+        return members or None
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        legs = {"financial_summaries": ex.submit(financial_leg),
+                "board_map": ex.submit(board_leg),
+                "sector_members": ex.submit(members_leg)}
+        for key, fut in legs.items():
+            try:
+                out[key] = fut.result()
+            except Exception:  # noqa: BLE001 - labelled degradation
+                logger.warning("gap input %s failed", key,
+                               exc_info=True)
     try:
         from .. import database as _db
         rows = _db.sentiment_rows_with_codes(days=10)

@@ -1,6 +1,8 @@
 """Competitor-gap routes: limit review / reason cards / screener /
 event calendar / valuation coordinate. Display only; push rules
 （只推自选） unchanged."""
+import threading
+import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -57,7 +59,16 @@ def get_reason_cards(date_str: str = Query("", alias="date"),
     if not news:
         with state.lock:
             news = list(state.news)
-    board_map, meta = datacenter.board_mapping()
+    if anomalies:
+        board_map, meta = datacenter.board_mapping()
+    else:
+        # No cards to attribute: fetching the full board mapping
+        # (cold ~13s, 6k rows) would be pure waste. Label the skip
+        # instead of pretending the mapping was checked.
+        board_map, meta = {}, {
+            "ok": False, "skipped": True,
+            "error": "无异动记录，未取板块映射",
+            "source": "东方财富预约披露表 BOARD_NAME"}
     result = anomaly_reasons.build_cards(
         anomalies[:1000], news, sectors=_sectors(),
         board_map=board_map if meta.get("ok") else {})
@@ -72,12 +83,28 @@ def parse_screener(payload: dict = Body(...)):
     return screener.parse_query(payload.get("text") or "")
 
 
+_universe_cache = {"ts": 0.0, "stocks": None}
+_universe_lock = threading.Lock()
+UNIVERSE_CACHE_TTL = 60
+
+
 def _universe():
     stocks = list(_stocks().values())
     source = "collector_snapshot"
     if len(stocks) < 1000:
+        # Off-hours fallback re-pulled the full paginated listing
+        # (~4.5s) on every screener run; cache it 60s (same TTL as
+        # picks) and label the cache in the source string.
+        with _universe_lock:
+            fresh = _universe_cache["stocks"] and \
+                time.time() - _universe_cache["ts"] < UNIVERSE_CACHE_TTL
+            if fresh:
+                return (list(_universe_cache["stocks"]),
+                        "sina_node_paginated（快照不足时回退，60秒缓存）")
         from ..sources import sina
         stocks = sina.fetch_symbol_list()
+        with _universe_lock:
+            _universe_cache.update(ts=time.time(), stocks=list(stocks))
         source = "sina_node_paginated（快照不足时回退）"
     elif any(s.get("per") is None and s.get("mktcap") is None
              for s in stocks[:50]):

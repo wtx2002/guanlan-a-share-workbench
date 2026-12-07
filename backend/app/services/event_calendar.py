@@ -7,6 +7,7 @@ live 2026-12-07 report names/fields (see datacenter.py).
 """
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 from . import datacenter
@@ -61,17 +62,19 @@ def fetch_calendar(days=30, codes=None, today=None, cap=300):
     events, status = [], {}
 
     def run(cat, fn):
+        # Pure per-category fetch; merging happens in the caller in
+        # fixed category order so parallel completion order cannot
+        # change the result.
         try:
             rows, total, note = fn()
-            events.extend(rows)
-            status[cat] = {"status": "ok" if rows else "no_data",
-                           "label": CATEGORIES[cat], "count": len(rows),
-                           "total": total, "note": note, "error": None}
+            return rows, {"status": "ok" if rows else "no_data",
+                          "label": CATEGORIES[cat], "count": len(rows),
+                          "total": total, "note": note, "error": None}
         except Exception as exc:  # noqa: BLE001 - per-source isolation
-            status[cat] = {"status": "source_down",
-                           "label": CATEGORIES[cat], "count": 0,
-                           "total": None, "note": "数据源不可用，无数据",
-                           "error": f"{type(exc).__name__}: {exc}"[:200]}
+            return [], {"status": "source_down",
+                        "label": CATEGORIES[cat], "count": 0,
+                        "total": None, "note": "数据源不可用，无数据",
+                        "error": f"{type(exc).__name__}: {exc}"[:200]}
 
     def earnings():
         filt = (f"(APPOINT_PUBLISH_DATE>='{today}')"
@@ -212,10 +215,19 @@ def fetch_calendar(days=30, codes=None, today=None, cap=300):
         return out, total, ("最新披露日快照（T+1披露，非未来事件）；"
                             "全市场只列净变动≥1亿元")
 
-    for cat, fn in (("earnings", earnings), ("unlock", unlock),
-                    ("dividend", dividend), ("holder", holder),
-                    ("pledge", pledge), ("margin", margin)):
-        run(cat, fn)
+    # Six independent categories in parallel (capped at 3 workers:
+    # same Eastmoney host, no need to burst it). Sequential cold
+    # fetch measured ~14s; parallel is bounded by the slowest legs.
+    categories = (("earnings", earnings), ("unlock", unlock),
+                  ("dividend", dividend), ("holder", holder),
+                  ("pledge", pledge), ("margin", margin))
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futures = {cat: ex.submit(run, cat, fn)
+                   for cat, fn in categories}
+        for cat, _fn in categories:
+            rows, cat_status = futures[cat].result()
+            events.extend(rows)
+            status[cat] = cat_status
     events.sort(key=lambda e: (e["date"], e["category"]))
     result = {
         "days": days, "from": today.isoformat(), "to": end.isoformat(),

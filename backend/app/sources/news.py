@@ -137,10 +137,14 @@ def score_item(item):
     item["negative_keywords"] = negative
     if item.get("id"):
         item["hash"] = hashlib.md5(
-            (item["source"] + ":" + str(item["id"])).encode()).hexdigest()
+            (str(item.get("source") or "") + ":"
+             + str(item["id"])).encode()).hexdigest()
     else:
+        # Missing time/text must degrade to a hashable empty
+        # string, never KeyError the whole news round.
         item["hash"] = hashlib.md5(
-            (item["time"][:16] + item["text"][:80]).encode()).hexdigest()
+            (str(item.get("time") or "")[:16]
+             + str(item.get("text") or "")[:80]).encode()).hexdigest()
     return item
 
 

@@ -121,7 +121,7 @@ def test_backtest_last_day_open_not_a_trade(monkeypatch):
     bars = _bars()
     # Signal only on second-to-last close -> buy last open, hold.
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == len(b) - 2)
+                        lambda s, b, i, lim=0.1, **kw: i == len(b) - 2)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     assert r["trades"] == 0 and r["win_rate"] == 0.0
     assert r["open_position"] is not None
@@ -132,7 +132,7 @@ def test_backtest_last_day_limit_down_not_sold(monkeypatch):
     bars = _bars()
     bars[-1] = {**bars[-1], "open": 9.0, "close": 9.0}  # -10% limit down
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     monkeypatch.setattr(bt, "_exit_signal",
                         lambda *a, **kw: True)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
@@ -147,7 +147,7 @@ def test_backtest_limit_down_defer_and_gap_cap(monkeypatch):
         bars[i] = {**bars[i], "open": bars[i - 1]["close"] * 0.9,
                    "close": bars[i - 1]["close"] * 0.9}
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     monkeypatch.setattr(bt, "_exit_signal",
                         lambda s, b, i, e, h, **kw: i >= 61)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
@@ -160,7 +160,7 @@ def test_backtest_limit_down_defer_and_gap_cap(monkeypatch):
     bars2 = _bars()
     bars2[61] = {**bars2[61], "open": 10.5, "close": 10.5}
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     r2 = bt.run_backtest(bars2, "limit_up_next", symbol="sh600601")
     assert r2["orders"][0]["reason"] == "gap_limit"
     assert r2["params"]["gap_limit"] == 0.03
@@ -170,7 +170,7 @@ def test_backtest_suspended_no_fill(monkeypatch):
     bars = _bars()
     bars[61] = {**bars[61], "volume": 0}
     monkeypatch.setattr(bt, "_signal",
-                        lambda s, b, i, lim=0.1: i == 60)
+                        lambda s, b, i, lim=0.1, **kw: i == 60)
     r = bt.run_backtest(bars, "ma_breakout", symbol="sh600601")
     assert r["orders"][0]["reason"] == "suspended"
     assert r["trades"] == 0 and r["open_position"] is None

@@ -38,11 +38,13 @@ def classify(item):
         return "澄清否认"
     if item.get("credibility") == "rumor_unverified":
         return "传闻未证实"
+    # Unknown/missing credibility must not default to 利好催化:
+    # an unlabelled source is not a verified catalyst.
     return {"official": "官方公告", "policy": "政策方向",
             "local_policy": "地方政策",
             "company": "公司口径",
             "media": "利好催化", "social": "舆情"}.get(
-                item.get("credibility"), "利好催化")
+                item.get("credibility"), "未标注来源")
 
 
 def _norm_text(text):
@@ -123,7 +125,8 @@ def effective_time(item):
 
 
 def as_of_filter(items, as_of, window_hours=24):
-    """Only items effectively available in (as_of-window, as_of].
+    """Only items effectively available in [as_of-window, as_of]
+    (inclusive both ends, matching news_scores' 24h window).
 
     Availability is max(published_at, first_seen_at): late-arriving
     items never leak into an earlier replay (no lookahead)."""
