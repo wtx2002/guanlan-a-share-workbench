@@ -448,7 +448,7 @@ class Collector:
                 for it in items:
                     if it.get("hash") not in known:
                         event_bus.publish("news", it)
-                if errors and not items and len(errors) >= 7:
+                if errors and not items and len(errors) >= 9:
                     breaker.record_failure(
                         resilience.ERROR_TRANSPORT,
                         "; ".join(f"{k}:{v}" for k, v in errors.items()))
@@ -462,7 +462,7 @@ class Collector:
                     latency_ms=int((time.time() - started) * 1000))
                 # Back off only when every source failed; one permanently
                 # down source must not stretch the poll interval to 5 min.
-                fails = 0 if items or len(errors) < 7 else fails + 1
+                fails = 0 if items or len(errors) < 9 else fails + 1
             except Exception as e:
                 fails += 1
                 breaker.record_failure(e)

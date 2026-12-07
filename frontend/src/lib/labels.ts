@@ -14,9 +14,11 @@ export const SOURCE_LABEL: Record<string, string> = {
   sina: "新浪7x24", wallstreetcn: "华尔街见闻", ths: "同花顺快讯",
   announcement: "上市公司公告", irm: "互动易公司回复",
   rumor: "传闻/澄清", weibo_hot: "微博热搜",
+  cctv_policy: "央视政策新闻", local_policy: "各地本地新闻",
 };
 export const CREDIBILITY_LABEL: Record<string, string> = {
-  official: "官方公告", company: "公司回复", media: "媒体",
+  official: "官方公告", policy: "政策方向", local_policy: "地方政策",
+  company: "公司回复", media: "媒体",
   rumor_unverified: "传闻·未证实", social: "社交舆情",
 };
 export const kindLabel = (k: string) => KIND_LABEL[k] ?? k;

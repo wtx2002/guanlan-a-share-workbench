@@ -3,10 +3,14 @@
 Sources (all public, no key): Sina 7x24, Wallstreetcn A-share channel,
 THS flash, listed-company announcements (Eastmoney notice API), SZSE
 互动易 company replies (cninfo IRM), rumor/clarification articles
-(Eastmoney search, explicitly unverified) and Weibo hot search (舆情).
+(Eastmoney search, explicitly unverified), Weibo hot search (舆情)
+CCTV economy/china policy news (央视政策方向) and Chinanews
+local policy/industry news filtered by region (各地本地新闻).
 
 Every item carries a credibility tag:
   official         上市公司公告
+  policy           央视新闻政策方向
+  local_policy     各地本地政策/产业新闻（中新网RSS地区过滤）
   company          公司互动易回复
   media            财经媒体快讯
   rumor_unverified 传闻/网传，未证实
@@ -293,12 +297,106 @@ def fetch_weibo_hot():
     return items
 
 
+def fetch_cctv_policy():
+    """央视新闻经济+国内频道 (policy): JSONP feeds, deduped by article
+    id, newest 40 kept. Title/summary/url/policy_keywords preserved
+    alongside the common text field for analysis context."""
+    by_id = {}
+    for channel in ("economy", "china"):
+        text = _fetch(
+            "https://news.cctv.com/2019/07/gaiban/cmsdatainterface/page/"
+            f"{channel}_1.jsonp", timeout=8,
+            headers={"Referer": "https://news.cctv.com/"})
+        m = re.search(r"\((\{.*\})\)\s*;?\s*$", text, re.S)
+        data = json.loads(m.group(1) if m else text)
+        for it in ((data.get("data") or {}).get("list") or []):
+            title = _clean(it.get("title"))
+            if not title:
+                continue
+            summary = _clean(it.get("brief"))
+            item_id = str(it.get("id") or it.get("url") or title)
+            by_id[item_id] = {
+                "source": "cctv_policy", "credibility": "policy",
+                "id": item_id, "time": _fmt_time(it.get("focus_date")),
+                "title": title, "summary": summary,
+                "url": str(it.get("url") or ""),
+                "policy_keywords": _clean(it.get("keywords")),
+                "text": _clean(title + " " + summary)[:500], "stocks": []}
+    return sorted(by_id.values(), key=lambda x: x["time"], reverse=True)[:40]
+
+
+LOCAL_REGIONS = ["北京","天津","河北","山西","内蒙古","辽宁","吉林","黑龙江","上海","江苏","浙江","安徽","福建","江西","山东","河南","湖北","湖南","广东","广西","海南","重庆","四川","贵州","云南","西藏","陕西","甘肃","青海","宁夏","新疆","深圳","广州","杭州","南京","苏州","成都","武汉","西安","长沙","郑州","青岛","宁波","东莞","佛山","合肥","福州","厦门","济南","沈阳","大连","哈尔滨","长春","昆明","贵阳","南昌","太原","石家庄","无锡","常州","南通","徐州","扬州","温州","绍兴","嘉兴","珠海","中山","惠州","泉州","烟台","潍坊","洛阳","襄阳","宜昌","株洲","湘潭","绵阳","德阳","宜宾","遵义","曲靖","包头","鄂尔多斯","榆林","大庆","鞍山","唐山","秦皇岛","保定","廊坊","沧州","邯郸","临沂","济宁","泰安","淄博","盐城","淮安","连云港","镇江","泰州","湖州","金华","台州","芜湖","蚌埠","马鞍山","漳州","莆田","龙岩","南平","三明","宁德","赣州","九江","上饶","宜春","吉安","景德镇","新乡","南阳","商丘","周口","驻马店","信阳","平顶山","安阳","焦作","许昌","漯河","三门峡","开封","鹤壁","濮阳","黄石","十堰","荆州","荆门","孝感","黄冈","咸宁","随州","衡阳","邵阳","岳阳","常德","张家界","益阳","郴州","永州","怀化","娄底","汕头","韶关","江门","湛江","茂名","肇庆","梅州","汕尾","河源","阳江","清远","潮州","揭阳","云浮","南宁","柳州","桂林","梧州","北海","防城港","钦州","贵港","玉林","百色","贺州","河池","来宾","崇左","海口","三亚","儋州","自贡","攀枝花","泸州","广元","遂宁","内江","乐山","南充","眉山","广安","达州","雅安","巴中","资阳","六盘水","安顺","毕节","铜仁","玉溪","保山","昭通","丽江","普洱","临沧","拉萨","日喀则","昌都","林芝","山南","那曲","阿里","宝鸡","咸阳","渭南","延安","汉中","安康","商洛","铜川","兰州","嘉峪关","金昌","白银","天水","武威","张掖","平凉","酒泉","庆阳","定西","陇南","临夏","甘南","西宁","海东","海北","黄南","海南州","果洛","玉树","海西","银川","石嘴山","吴忠","固原","中卫","乌鲁木齐","克拉玛依","吐鲁番","哈密","昌吉","伊犁","塔城","阿勒泰","博尔塔拉","巴音郭楞","阿克苏","克孜勒苏","喀什","和田","石河子","阿拉尔","图木舒克","五家渠","北屯","铁门关","双河","可克达拉","昆玉","胡杨河","新星"]
+LOCAL_RELEVANT = ["政策","产业","项目","投资","规划","补贴","试点","园区","制造","新能源","芯片","半导体","人工智能","算力","机器人","消费","文旅","旅游","农业","交通运输","交通建设","电网","能源","光伏","锂电","医药","生物","低空","航天","军工","数据","数字","科技","创新","企业","工厂","基地","集群","产业链","招商","营商","财政","金融","贷款","债券","基金","基建","水利","高铁","机场","港口","物流","房地产","住房","汽车产业","新能源汽车","装备","材料","化工","钢铁","煤炭","油气","油田","矿山","粮食","种业","畜牧","渔业","林业","生态","环保","碳","就业","民生","教育","医疗","养老","体育","赛事","展会","航展","出口","外贸","跨境","自贸","开发区","高新区","示范区","试验区","新区","城市更新","旧改","棚改","保障房","公积金","税","费","价格","电价","水价","燃气","供暖","供水","污水","垃圾","回收","以旧换新","家电","零售","餐饮","酒店","景区","票房","电影","游戏","直播","电商","快递","冷链","仓储","算力网","通信","5G","6G","卫星","火箭","船舶","海工","风电","储能","氢能","核电","水电","火电","特高压","充电桩","电池","电机","传感器","软件","信息","网络安全","量子","脑机","基因","疫苗","器械","养老金","医保","社保","生育","托育","学校","医院","大学","实验室","研究院","人才","落户","购房","限购","土地","矿产","稀土","有色","黄金","铜","铝","锌","镍","钴","锂","硅","磷","钾肥","化肥","农药","水泥","玻璃","陶瓷","纺织","服装","食品","饮料","白酒","啤酒","乳业","肉类","水产","茶叶","中药","烟草","造纸","包装","印刷","家具","建材","工程机械","挖掘机","起重机","叉车","电梯","空调","冰箱","洗衣机","电视","手机","电脑","显示","面板","镜头","摄像头","雷达","无人机","机器人","数控","机床","轴承","齿轮","泵","阀门","电缆","光纤","光缆","基站","天线","服务器","存储","云计算","大数据","区块链","元宇宙","虚拟现实","增强现实"]
+
+def _local_region(text):
+    m = re.search(r"中新[网社]([\u4e00-\u9fa5]{2,12}?)(?:\d+月\d+日电|电[（(])", text)
+    if m:
+        cand = m.group(1)
+        for r in LOCAL_REGIONS:
+            if cand.startswith(r) or r in cand:
+                return r
+    hits = [(text.find(r), r) for r in LOCAL_REGIONS if r in text]
+    return min(hits)[1] if hits else ""
+
+
+def fetch_local_policy():
+    """各地本地/地方政策产业新闻 (local_policy): Chinanews RSS
+    finance/china/society/scroll-news, filtered to items naming a
+    province/city with policy/industry relevance, newest 40.
+    No dedicated local RSS exists (Chinanews local.xml 404; Xinhua
+    local RSS stale since 2011; People RSS stale 2025-06), hence
+    the region+relevance filter. Context only, never a push trigger
+    by itself in the chat monitor."""
+    import xml.etree.ElementTree as ET
+    from datetime import timedelta
+    from email.utils import parsedate_to_datetime
+    now = datetime.now(TZ)
+    by_id = {}
+    for channel in ("finance", "china", "society", "scroll-news"):
+        text = _fetch(f"https://www.chinanews.com.cn/rss/{channel}.xml",
+                      timeout=8,
+                      headers={"Referer": "https://www.chinanews.com.cn/"})
+        root = ET.fromstring(text.encode("utf-8"))
+        for it in root.findall(".//item"):
+            title = _clean(it.findtext("title"))
+            summary = _clean(it.findtext("description"))
+            url = _clean(it.findtext("link"))
+            if not title or not url:
+                continue
+            body = title + " " + summary
+            region = _local_region(body)
+            if not region or not any(k in body for k in LOCAL_RELEVANT):
+                continue
+            try:
+                when = parsedate_to_datetime(it.findtext("pubDate") or "")
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=TZ)
+                when = when.astimezone(TZ)
+            except Exception:
+                when = now
+            if now - when > timedelta(days=3):
+                continue
+            item_id = url.rstrip("/").rsplit("/", 1)[-1].replace(
+                ".shtml", "") or url
+            by_id[item_id] = {
+                "source": "local_policy", "credibility": "local_policy",
+                "id": item_id,
+                "time": when.strftime("%Y-%m-%d %H:%M:%S"),
+                "region": region, "title": title, "summary": summary,
+                "url": url, "channel": channel,
+                "text": _clean(f"【{region}】{title} {summary}")[:500],
+                "stocks": []}
+    return sorted(by_id.values(), key=lambda x: x["time"], reverse=True)[:40]
+
+
 def _sources():
     # Resolved at call time so tests can monkeypatch individual fetchers.
     return (("sina", fetch_sina_news), ("wallstreetcn", fetch_wscn_news),
             ("ths", fetch_ths_news), ("announcement", fetch_announcements),
             ("irm", fetch_irm_replies), ("rumor", fetch_rumor_articles),
-            ("weibo_hot", fetch_weibo_hot))
+            ("weibo_hot", fetch_weibo_hot),
+            ("cctv_policy", fetch_cctv_policy),
+            ("local_policy", fetch_local_policy))
 
 
 def fetch_all_news(min_score=4):

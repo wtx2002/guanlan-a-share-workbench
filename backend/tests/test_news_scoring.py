@@ -122,12 +122,13 @@ def test_fetch_all_parallel_one_source_fails(monkeypatch):
 
     for name in ("fetch_sina_news", "fetch_wscn_news", "fetch_ths_news",
                  "fetch_irm_replies", "fetch_rumor_articles",
-                 "fetch_weibo_hot"):
+                 "fetch_weibo_hot", "fetch_cctv_policy",
+                 "fetch_local_policy"):
         monkeypatch.setattr(news_mod, name, boom)
     monkeypatch.setattr(news_mod, "fetch_announcements", ok)
     items, errors = news_mod.fetch_all_news()
     assert len(items) == 1 and items[0]["credibility"] == "official"
-    assert len(errors) == 6  # failures isolated, reported not fatal
+    assert len(errors) == 8  # failures isolated, reported not fatal
 
 
 def test_negated_catalyst_not_bullish():
@@ -147,3 +148,56 @@ def test_broker_rating_not_a_catalyst():
     assert "增持" not in scored["keywords"]
     real = score_item(item("公司控股股东计划增持股份，增持金额不低于1亿元"))
     assert "增持" in real["keywords"]
+
+
+def test_cctv_policy_jsonp_dedupe_and_fields(monkeypatch):
+    payload = {"data": {"total": 2, "list": [
+        {"id": "A1", "title": "人工智能政策加力", "brief": "国务院部署算力网建设",
+         "keywords": "人工智能 算力", "focus_date": "2026-12-07 11:00:00",
+         "url": "https://news.cctv.com/2026/12/07/A1.shtml"},
+        {"id": "A2", "title": "扩内需促消费", "brief": "服务消费提质",
+         "keywords": "消费", "focus_date": "2026-12-07 10:00:00",
+         "url": "https://news.cctv.com/2026/12/07/A2.shtml"}]}}
+
+    def fake(url, timeout=10, headers=None, data=None, **kwargs):
+        channel = "economy" if "economy_1" in url else "china"
+        return f"{channel}({_json.dumps(payload, ensure_ascii=False)});"
+
+    monkeypatch.setattr(news_mod, "_fetch", fake)
+    items = news_mod.fetch_cctv_policy()
+    assert len(items) == 2  # economy+china same ids deduped
+    assert items[0]["source"] == "cctv_policy"
+    assert items[0]["credibility"] == "policy"
+    assert items[0]["title"] == "人工智能政策加力"
+    assert items[0]["summary"] == "国务院部署算力网建设"
+    assert items[0]["url"].endswith("A1.shtml")
+    assert items[0]["policy_keywords"] == "人工智能 算力"
+    assert items[0]["time"] == "2026-12-07 11:00:00"
+
+
+def test_local_policy_rss_region_filter_and_fields(monkeypatch):
+    rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<item><title>广东出台人工智能产业补贴政策</title>
+<link>https://www.chinanews.com.cn/cj/2026/12-07/1001.shtml</link>
+<description>中新网广州12月7日电 广东省发布算力产业规划，支持企业投资。</description>
+<pubDate>Mon, 7 Dec 2026 11:00:00 +0800</pubDate></item>
+<item><title>某地发生交通事故</title>
+<link>https://www.chinanews.com.cn/sh/2026/12-07/1002.shtml</link>
+<description>中新网成都12月7日电 一辆汽车发生追尾。</description>
+<pubDate>Mon, 7 Dec 2026 10:00:00 +0800</pubDate></item>
+<item><title>国际油价上涨</title>
+<link>https://www.chinanews.com.cn/gj/2026/12-07/1003.shtml</link>
+<description>国际市场能源价格走高。</description>
+<pubDate>Mon, 7 Dec 2026 09:00:00 +0800</pubDate></item>
+</channel></rss>"""
+    monkeypatch.setattr(news_mod, "_fetch",
+                        lambda url, **kw: rss)
+    items = news_mod.fetch_local_policy()
+    assert len(items) == 1  # deduped across channels; non-local/irrelevant dropped
+    assert items[0]["source"] == "local_policy"
+    assert items[0]["credibility"] == "local_policy"
+    assert items[0]["region"] == "广州"
+    assert items[0]["title"] == "广东出台人工智能产业补贴政策"
+    assert items[0]["url"].endswith("1001.shtml")
+    assert items[0]["time"] == "2026-12-07 11:00:00"

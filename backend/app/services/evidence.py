@@ -38,7 +38,9 @@ def classify(item):
         return "澄清否认"
     if item.get("credibility") == "rumor_unverified":
         return "传闻未证实"
-    return {"official": "官方公告", "company": "公司口径",
+    return {"official": "官方公告", "policy": "政策方向",
+            "local_policy": "地方政策",
+            "company": "公司口径",
             "media": "利好催化", "social": "舆情"}.get(
                 item.get("credibility"), "利好催化")
 
@@ -63,8 +65,9 @@ def story_key(item):
     return f"{codes}|{norm[:12]}|{core[:60]}"
 
 
-_CREDIBILITY_RANK = {"official": 0, "company": 1, "media": 2,
-                     "social": 3, "rumor_unverified": 4}
+_CREDIBILITY_RANK = {"official": 0, "policy": 1, "local_policy": 2,
+                     "company": 3, "media": 4, "social": 5,
+                     "rumor_unverified": 6}
 
 
 def _copy_rank(item):

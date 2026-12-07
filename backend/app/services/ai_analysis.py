@@ -64,14 +64,16 @@ WEIGHTS = {
     "news": {
         "window_hours": 24, "min_catalyst_score": 4,
         "points_per_score": 0.5, "per_item_cap": 6.0, "total_cap": 12.0,
-        "credibility_multiplier": {"official": 1.0, "company": 0.9,
+        "credibility_multiplier": {"official": 1.0, "policy": 0.85,
+                                   "local_policy": 0.8,
+                                   "company": 0.9,
                                    "media": 0.7, "social": 0.3,
                                    "rumor_unverified": 0.25},
         "rumor_total_cap": 0.0,  # PR3: 传闻只展示不加机会分
         "clarification_penalty": -6.0,
         "clarification_floor": -8.0,
         "label": ("近24h关联新闻：催化分×0.5×可信度（公告1.0/互动易0.9/"
-                  "媒体0.7/舆情0.3），单条封顶6、总封顶12，"
+                  "央视政策0.85/地方政策0.8/媒体0.7/舆情0.3），单条封顶6、总封顶12，"
                   "同股多条边际递减×0.6^n，传闻未证实只展示不加分，"
                   "澄清否认每条-6（下限-8），转载只算一条，"
                   "未来时间新闻不进当时评分"),
@@ -1247,7 +1249,7 @@ def fetch_picks(as_of=None, snapshot_id=None, snapshot_provider=None,
         news_items, news_status = None, {"ok": False, "errors": {}}
         try:
             items, errors = f_news.result(timeout=40)
-            news_status = {"ok": bool(items) or len(errors) < 7,
+            news_status = {"ok": bool(items) or len(errors) < 9,
                            "count": len(items), "errors": errors}
             if news_status["ok"]:
                 # Stamp first-seen at fetch time (persisted value

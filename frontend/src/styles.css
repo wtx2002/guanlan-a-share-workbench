@@ -40,6 +40,8 @@ td, th { padding: 6px 8px; border-bottom: 1px solid var(--border);
   margin-left: 8px; font-size: 11px; border: 1px solid var(--border);
   color: var(--muted); }
 .cred-official { border-color: var(--gold); color: var(--gold-text); }
+.cred-policy { border-color: var(--gold); color: var(--gold-text); }
+.cred-local_policy { border-color: var(--gold); color: var(--gold-text); opacity: .85; }
 .cred-company { border-color: var(--teal); color: var(--teal-text); }
 .cred-rumor_unverified { border-color: var(--up); color: var(--up);
   font-weight: 600; }
