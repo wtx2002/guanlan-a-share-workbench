@@ -133,11 +133,19 @@ def _timing_pass(timing, day):
             close, ma20 = value.get("close"), value.get("ma20")
             if close is None or ma20 is None:
                 return False, "timing_data_missing"
-            return close > ma20, "index_below_ma20"
-        return bool(value), "index_below_ma20"
+            allowed = close > ma20
+        else:
+            allowed = bool(value)
+        return allowed, None if allowed else "index_below_ma20"
     if timing["mode"] == "sentiment":
-        threshold = float(timing.get("threshold") or 50)
-        return float(value) >= threshold, "sentiment_below_threshold"
+        # Explicit None check: threshold=0 is a real setting and
+        # must not be swallowed into the default 50 by `or`.
+        raw_threshold = timing.get("threshold")
+        threshold = (float(raw_threshold)
+                     if raw_threshold is not None else 50.0)
+        allowed = float(value) >= threshold
+        return allowed, None if allowed \
+            else "sentiment_below_threshold"
     return True, None
 
 

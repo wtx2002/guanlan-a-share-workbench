@@ -2,7 +2,6 @@
 import asyncio
 import json
 import queue
-import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -202,8 +201,13 @@ def push_digest(minutes: int = Query(30, ge=5, le=240),
 
 @router.get("/api/v1/system/backup")
 def backup():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
     data = database.export_backup_bytes()
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    # Filename stamp in Asia/Shanghai regardless of host timezone
+    # (Docker/UTC hosts otherwise name backups 8h behind local time).
+    stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime(
+        "%Y%m%d-%H%M%S")
     return Response(data, media_type="application/octet-stream", headers={
         "Content-Disposition":
             f'attachment; filename="guanlan-backup-{stamp}.db"'})

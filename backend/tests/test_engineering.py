@@ -1,9 +1,12 @@
 """Engineering-debt fixes: Alembic, persistence, downside switch,
 SSE, backup/restore, watchlist, collection batching."""
 import os
+import re
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["GUANLAN_NO_COLLECT"] = "1"
@@ -166,6 +169,15 @@ def test_settings_watchlist_backup_sse_api():
         r = client.get("/api/v1/system/backup")
         assert r.status_code == 200
         assert r.content.startswith(b"SQLite format 3")
+        # Filename stamp is Asia/Shanghai even on UTC hosts.
+        m = re.search(r"guanlan-backup-(\d{8}-\d{6})\.db",
+                      r.headers["content-disposition"])
+        assert m, r.headers["content-disposition"]
+        stamp = datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(
+            tzinfo=ZoneInfo("Asia/Shanghai"))
+        delta = abs((datetime.now(ZoneInfo("Asia/Shanghai"))
+                     - stamp).total_seconds())
+        assert delta < 300, (m.group(1), delta)
         r = client.post("/api/v1/system/restore", content=b"junk")
         assert r.status_code == 400
         r = client.post("/api/v1/system/restore",

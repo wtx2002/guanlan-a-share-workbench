@@ -163,7 +163,8 @@ def evaluate(positions=None, stocks=None, assets=None,
             market_value_total += market_value
         pnl = market_value - cost_value \
             if market_value is not None else None
-        pnl_pct = (price / cost - 1) * 100 if price else None
+        pnl_pct = (price / cost - 1) * 100 \
+            if price and cost > 0 else None
         weight = market_value / assets * 100 \
             if market_value is not None and assets else None
         stop = pos.get("stop_loss")
@@ -188,10 +189,14 @@ def evaluate(positions=None, stocks=None, assets=None,
         if price and ((tp_price and price >= tp_price)
                       or (tp_pct and pnl_pct is not None
                           and pnl_pct >= tp_pct)):
+            # tp_price can trigger while pnl_pct is None (cost<=0
+            # legacy/manual row); never format None as a percent.
+            pnl_text = (f"浮盈{pnl_pct:.1f}%"
+                        if pnl_pct is not None else "浮盈无数据")
             pos_alerts.append({
                 "kind": "take_profit", "level": "warn",
-                "text": f"已达止盈线（现价{price:.2f}，浮盈"
-                        f"{pnl_pct:.1f}%），按计划考虑锁利"})
+                "text": f"已达止盈线（现价{price:.2f}，{pnl_text}），"
+                        "按计划考虑锁利"})
         peak = max(float(pos.get("peak_price") or cost),
                    price or cost, cost)
         if persist_peak and price and peak > float(
@@ -200,7 +205,7 @@ def evaluate(positions=None, stocks=None, assets=None,
         activate = pos.get("trailing_activate_pct")
         drawdown = pos.get("trailing_drawdown_pct")
         trailing_trigger = None
-        if activate and drawdown and price:
+        if activate and drawdown and price and cost > 0:
             if (peak / cost - 1) * 100 >= activate:
                 trailing_trigger = peak * (1 - drawdown / 100)
                 if price <= trailing_trigger:

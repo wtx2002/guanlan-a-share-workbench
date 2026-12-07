@@ -65,3 +65,27 @@ def test_calibration_insufficient(tmp_path):
             RuntimeError("no")))
     assert result["status"] == "insufficient_data"
     assert result["suggestions"] == []
+
+
+def test_discipline_attribution_none_group_normalized(monkeypatch):
+    # Regression: None close_reason/plan_source mixed with str keys
+    # made sorted(groups.items()) raise TypeError.
+    closed = [
+        {"realized_pct": 5.0, "realized_pnl": 50.0,
+         "close_reason": None, "plan_source": None},
+        {"realized_pct": 1.0, "realized_pnl": 10.0,
+         "close_reason": "", "plan_source": ""},
+        {"realized_pct": -2.0, "realized_pnl": -20.0,
+         "close_reason": "止损", "plan_source": "长线榜"},
+    ]
+    monkeypatch.setattr(database, "list_positions",
+                        lambda status=None: closed)
+    attr = calibration.discipline_attribution()
+    by_reason = {row["group"]: row
+                 for row in attr["by_close_reason"]}
+    assert by_reason["未标注"]["count"] == 2
+    assert by_reason["止损"]["count"] == 1
+    by_source = {row["group"]: row
+                 for row in attr["by_plan_source"]}
+    assert by_source["未标注"]["count"] == 2
+    assert by_source["长线榜"]["count"] == 1

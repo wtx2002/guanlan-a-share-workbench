@@ -193,3 +193,37 @@ def test_picks_api(monkeypatch):
         assert body["long"][0]["reasons"]
         assert "不自动下单" in body["disclaimer"]
         assert "非投资建议" in body["disclaimer"]
+
+
+def test_long_penalty_floor_and_by_code_reuse(monkeypatch):
+    # Regression: heavy long-risk penalty (38) over a weak long
+    # score (~19.8) must floor at 0.0, not go negative; the
+    # valuation coordinate must reuse one by_code dict per loop.
+    from app.services import valuation
+    captured = []
+
+    def fake_median(code, stocks, board_map):
+        captured.append(stocks)  # keep refs so identity is real
+        return {"status": "ok", "code": code}
+
+    monkeypatch.setattr(valuation, "industry_median", fake_median)
+    weak = {"price": 10.0, "pct": -1.0, "amount": 1e6, "high": 10.2,
+            "low": 9.8, "open": 10.0, "prev_close": 10.1,
+            "turnover": 0.1, "per": 50.0, "pb": 7.0, "mktcap": 3e6,
+            "nmc": 2e6}
+    stocks = [_stock(code="000001", symbol="sz000001", **weak),
+              _stock(code="000002", symbol="sz000002", **weak)]
+    fin = {"deducted_profit": 1e8, "net_profit": 1e8, "ocf": -1e8,
+           "goodwill_ratio_pct": 40, "debt_ratio_pct": 90,
+           "deducted_growth_pct": -40}
+    data = ai.build_picks(
+        stocks, {},
+        financial_summaries={"000001": fin, "000002": fin},
+        board_map={"000001": {"board_name": "银行"},
+                   "000002": {"board_name": "银行"}})
+    assert [p["score"] for p in data["long"]] == [0.0, 0.0]
+    assert all(p["valuation_coordinate"]["status"] == "ok"
+               for p in data["long"])
+    assert len(captured) == 2
+    assert captured[0] is captured[1]
+    assert set(captured[0]) == {"000001", "000002"}

@@ -367,3 +367,38 @@ def test_gaps_api(monkeypatch, tmp_path):
         assert r.status_code == 200 and r.json()["events"] == []
         r = client.get("/api/v1/anomalies/reason-cards")
         assert r.status_code == 200
+
+
+def test_timing_pass_threshold_zero_and_pass_reason_none():
+    # Regression: threshold=0 must not be swallowed into default
+    # 50, and an allowed entry must report reason=None (both
+    # index_ma20 and sentiment), not a "below" reason.
+    day = "2026-12-07"
+    assert backtest._timing_pass(
+        {"mode": "sentiment", "threshold": 0,
+         "series": {day: 10}}, day) == (True, None)
+    assert backtest._timing_pass(
+        {"mode": "sentiment", "threshold": 50,
+         "series": {day: 60}}, day) == (True, None)
+    assert backtest._timing_pass(
+        {"mode": "sentiment", "threshold": 50,
+         "series": {day: 40}}, day) == (
+            False, "sentiment_below_threshold")
+    # Missing threshold still defaults to 50.
+    assert backtest._timing_pass(
+        {"mode": "sentiment", "series": {day: 40}}, day) == (
+            False, "sentiment_below_threshold")
+    assert backtest._timing_pass(
+        {"mode": "index_ma20",
+         "series": {day: {"close": 11, "ma20": 10}}}, day) == (
+            True, None)
+    assert backtest._timing_pass(
+        {"mode": "index_ma20",
+         "series": {day: {"close": 9, "ma20": 10}}}, day) == (
+            False, "index_below_ma20")
+    assert backtest._timing_pass(
+        {"mode": "index_ma20", "series": {day: True}}, day) == (
+            True, None)
+    assert backtest._timing_pass(
+        {"mode": "index_ma20", "series": {day: False}}, day) == (
+            False, "index_below_ma20")

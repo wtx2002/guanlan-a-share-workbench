@@ -995,6 +995,9 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
     # 长线Top30轻量排雷前置: red-line exclude, penalty re-rank.
     long_pool = long_[:30]
     by_code = {str(s.get("code")): s for s in valid}
+    industry_median = None
+    if board_map:
+        from .valuation import industry_median
     long_excluded = []
     for pick in long_pool:
         summary = (financial_summaries or {}).get(pick["code"])
@@ -1010,15 +1013,15 @@ def build_picks(stocks, sectors=None, top=15, news_items=None,
                 "score_before": pick["score"],
                 "reasons": screen["reasons"]})
         else:
-            pick["score"] = round(pick["score"] - screen["penalty"], 1)
+            pick["score"] = round(
+                max(0.0, pick["score"] - screen["penalty"]), 1)
             if screen["penalty"]:
                 pick["risks"] = list(pick["risks"]) + screen["reasons"]
         # 同板块估值坐标（中位数偏离）when mapping available.
+        # Reuse by_code instead of rebuilding it per pick.
         if board_map:
-            from .valuation import industry_median
             pick["valuation_coordinate"] = industry_median(
-                pick["code"],
-                {str(s.get("code")): s for s in valid}, board_map)
+                pick["code"], by_code, board_map)
     long_kept = [p for p in long_pool
                  if p["risk_screen"]["verdict"] != "exclude"]
     long_kept.sort(key=lambda x: -x["score"])

@@ -80,3 +80,27 @@ def test_positions_api(tmp_db):
         assert resp.json()["items"] == []
         assert client.post("/api/v1/positions", json={
             "code": "x", "shares": 1, "cost": 1}).status_code == 400
+
+
+def test_discipline_zero_cost_take_profit_and_trailing(tmp_db):
+    # Regression: legacy/manual cost=0 row. pnl_pct is None, so the
+    # take-profit-by-price text must not format None, and the
+    # trailing check must not divide by cost.
+    pos = {"id": 1, "symbol": "sz000001", "code": "000001",
+           "name": "测试股", "shares": 100, "cost": 0, "status": "open",
+           "take_profit_price": 10.0, "trailing_activate_pct": 10,
+           "trailing_drawdown_pct": 5, "peak_price": 12.0}
+    report = discipline.evaluate(
+        positions=[pos], stocks={"000001": {"price": 11.0}},
+        assets=100000)
+    assert report["items"][0]["pnl_pct"] is None
+    kinds = {a["kind"]: a["text"] for a in report["alerts"]}
+    assert "浮盈无数据" in kinds["take_profit"]
+    assert "trailing_lock" not in kinds
+    # Normal cost keeps the original percent text.
+    pos = {**pos, "cost": 10.0, "peak_price": 10.0}
+    report = discipline.evaluate(
+        positions=[pos], stocks={"000001": {"price": 12.5}},
+        assets=100000)
+    kinds = {a["kind"]: a["text"] for a in report["alerts"]}
+    assert "浮盈25.0%" in kinds["take_profit"]

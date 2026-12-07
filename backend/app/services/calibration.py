@@ -235,12 +235,14 @@ def discipline_attribution(min_sample=5):
         for pos in closed:
             if pos.get("realized_pct") is None:
                 continue
-            groups.setdefault(key_fn(pos), []).append(pos)
+            # Normalize at bucketing time: a None key mixed with str
+            # keys makes sorted(groups.items()) raise TypeError.
+            groups.setdefault(key_fn(pos) or "未标注", []).append(pos)
         out = []
         for name, rows in sorted(groups.items()):
             pcts = [r["realized_pct"] for r in rows]
             out.append({
-                "group": name or "未标注", "count": len(rows),
+                "group": name, "count": len(rows),
                 "status": "ok" if len(rows) >= min_sample
                 else "insufficient_data",
                 "win_rate_pct": round(
