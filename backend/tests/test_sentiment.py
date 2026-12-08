@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["GUANLAN_NO_COLLECT"] = "1"
 
 from app import database
-from app.services import sentiment
+from app.services import discipline, sentiment
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -48,3 +48,31 @@ def test_sentiment_label_bands():
     assert sentiment.label(85) == "沸腾"
     assert sentiment.label(50) == "中性"
     assert sentiment.label(10) == "冰点"
+
+
+def test_sentiment_golden_vector_shared_with_online():
+    """Canonical口径 shared with the online workbench: same inputs
+    must give the same temperature and position cap on both sides."""
+    stocks = {}
+    seq = iter(range(600000, 700000))
+
+    def add(n, price, pct, high=None):
+        for _ in range(n):
+            code = str(next(seq))
+            stocks[code] = _stock(code, price, high=high, pct=pct)
+
+    add(60, 11.0, 10.0)                 # limit up
+    add(25, 10.5, 5.0, high=11.0)       # broken board
+    add(1915, 10.1, 1.0)                # other up
+    add(3000, 9.915, -0.85)             # down, median -0.85
+    row = sentiment.compute(stocks, "2026-12-08")
+    assert (row["up"], row["down"]) == (2000, 3000)
+    assert row["limit_up"] == 60 and row["broken_board"] == 25
+    assert row["median_pct"] == -0.85
+    assert row["temperature"] == 50.49
+    assert discipline.sentiment_cap_pct(row["temperature"]) == 70.0
+    for temp, cap in [(19.99, 30.0), (20, 50.0), (34.99, 50.0),
+                      (35, 70.0), (42.2, 70.0), (59.99, 70.0),
+                      (60, 85.0)]:
+        assert discipline.sentiment_cap_pct(temp) == cap
+    assert discipline.sentiment_cap_pct(None) is None
