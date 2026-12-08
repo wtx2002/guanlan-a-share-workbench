@@ -16,6 +16,21 @@ URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 HEADERS = {"User-Agent": "Mozilla/5.0",
            "Referer": "https://data.eastmoney.com/"}
 _lock = threading.Lock()
+# Gate for newly added Eastmoney requests (holder counts, broker
+# reports, per-stock pledge/unlock): serial, at least 1s apart.
+# Existing bulk datacenter traffic keeps its own bounded shape.
+_gate_lock = threading.Lock()
+_gate_last = 0.0
+
+
+def wait_turn(min_interval=1.0):
+    global _gate_last
+    with _gate_lock:
+        now = time.monotonic()
+        delay = min_interval - (now - _gate_last)
+        if _gate_last and delay > 0:
+            time.sleep(delay)
+        _gate_last = time.monotonic()
 _board_cache = {"at": 0.0, "mapping": {}, "report_date": None, "error": None}
 _fin_cache = {}
 BOARD_TTL = 7 * 86400
@@ -40,6 +55,10 @@ def fetch_report(report, filt="", sort="", sort_type=1, page=1,
             break
         time.sleep(1.0 + attempt)  # 服务器繁忙: bounded retry
     if not data.get("success"):
+        if str(data.get("code")) == "9201":
+            # Empty result (e.g. no unlock rows for this stock in
+            # the window) is a real answer, not a source failure.
+            return [], 0
         raise RuntimeError(
             f"{report}: {data.get('code')} {data.get('message')}")
     result = data.get("result") or {}

@@ -8,31 +8,57 @@ const arr = (v: unknown): GapRecord[] =>
 const rec = (v: unknown): GapRecord =>
   v && typeof v === "object" ? (v as GapRecord) : {};
 
+const pctText = (v: unknown, digits = 2) =>
+  typeof v === "number" ? `${v.toFixed(digits)}%` : "无数据（空缺）";
+const countText = (v: unknown) =>
+  typeof v === "number" ? `${v}只` : "无数据（空缺）";
+
 /** 1) 涨停复盘闭环 */
 export function LimitReviewView({ data }: { data: GapRecord }) {
   const me = rec(data.money_effect);
   const basis = rec(data.basis);
+  const cohort = arr(data.cohort);
+  const missingCodes = Array.isArray(data.missing_codes)
+    ? data.missing_codes.map(String) : [];
+  const missingCount = typeof data.missing_count === "number"
+    ? data.missing_count : missingCodes.length;
   return (
     <section className="card">
-      <h3>涨停复盘（昨日涨停今日表现 · 连板梯队 · 赚钱效应）</h3>
+      <h3>涨停复盘（样本日涨停股在行情日的表现 · 连板梯队 · 赚钱效应）</h3>
       {data.status === "insufficient_data" && (
         <div className="down">{String(data.detail ?? "样本无数据")}</div>)}
+      {arr(data.data_notes).map((note, i) => (
+        <div className="down" key={i}>{String(note)}</div>))}
       {typeof data.sample_gap_note === "string" && (
         <div className="down">{data.sample_gap_note}</div>)}
+      {typeof data.snapshot_note === "string" && (
+        <div className="down">{data.snapshot_note}</div>)}
       <div className="muted">
-        样本日 {String(data.sample_date ?? "无数据")} · 样本
-        {String(data.sample_count ?? 0)}只 · 今日有行情
-        {String(data.matched_count ?? 0)}只 · 今日涨停
-        {String(data.today_limit_up ?? 0)}只
+        {typeof data.today === "string" && (
+          <>今天 {data.today}
+            {data.is_trading_day_today === false ? "（非交易日）" : ""}
+            {" · "}</>)}
+        行情实际数据日期 {String(
+          data.actual_data_date ?? data.snapshot_date ?? "无数据（空缺）")}
+        {" · "}样本日 {String(data.sample_date ?? "无数据（空缺）")}
+        {" · "}样本{countText(data.sample_count)}
+        {" · "}有行情{countText(data.matched_count)}
+        {" · "}缺行情{missingCount}只
+        {missingCodes.length ? `（${missingCodes.join("、")}）` : ""}
+        {" · "}行情日涨停{countText(data.today_limit_up)}
+        {typeof data.snapshot_stock_count === "number"
+          ? ` · 快照共${data.snapshot_stock_count}只股票` : ""}
       </div>
+      {typeof data.source_note === "string" && (
+        <div className="muted">{data.source_note}</div>)}
       <table><tbody><tr>
-        <td>晋级率</td><td>{num(me.promotion_rate_pct, 1)}%</td>
-        <td>收红率</td><td>{num(me.red_rate_pct, 1)}%</td>
-        <td>平均涨幅</td><td>{num(me.avg_pct)}%</td>
-        <td>中位涨幅</td><td>{num(me.median_pct)}%</td>
-        <td>打板近似胜率</td><td>{num(me.board_trade_win_rate_pct, 1)}%</td>
+        <td>晋级率</td><td>{pctText(me.promotion_rate_pct, 1)}</td>
+        <td>收红率</td><td>{pctText(me.red_rate_pct, 1)}</td>
+        <td>平均涨幅</td><td>{pctText(me.avg_pct)}</td>
+        <td>中位涨幅</td><td>{pctText(me.median_pct)}</td>
+        <td>打板近似胜率</td><td>{pctText(me.board_trade_win_rate_pct, 1)}</td>
         <td>炸板/跌停</td>
-        <td>{String(me.broken_today ?? "-")}/{String(me.limit_down_today ?? "-")}</td>
+        <td>{String(me.broken_today ?? "无数据")}/{String(me.limit_down_today ?? "无数据")}</td>
       </tr></tbody></table>
       <h4>连板梯队</h4>
       {arr(data.ladder).map((row) => (
@@ -44,20 +70,28 @@ export function LimitReviewView({ data }: { data: GapRecord }) {
               {s.height_truncated ? "（高度为下限）" : ""}
             </span>))}
         </div>))}
-      {!arr(data.ladder).length && <div className="muted">今日无涨停梯队数据</div>}
-      <h4>样本股今日表现</h4>
-      <table><thead><tr><th>股票</th><th>昨日高度</th><th>今日涨幅</th>
+      {!arr(data.ladder).length && (
+        <div className="muted">行情日无涨停梯队数据（空缺或确实没有涨停）</div>)}
+      <h4>样本股在行情日的表现</h4>
+      {cohort.length > 60 && (
+        <div className="muted">
+          只显示前面60只，共{cohort.length}只，
+          其余{cohort.length - 60}只没显示。
+        </div>)}
+      {!cohort.length && (
+        <div className="muted">样本股表现无数据（空缺），没有编数。</div>)}
+      <table><thead><tr><th>股票</th><th>样本日高度</th><th>行情日涨幅</th>
         <th>开盘涨幅</th><th>状态</th><th>打板近似收益</th></tr></thead>
         <tbody>
-          {arr(data.cohort).slice(0, 60).map((r) => (
+          {cohort.slice(0, 60).map((r) => (
             <tr key={String(r.code)}>
               <td>{String(r.name)}({String(r.code)})</td>
               <td>{String(r.yesterday_height)}板</td>
-              <td>{num(r.pct)}%</td><td>{num(r.open_pct)}%</td>
+              <td>{pctText(r.pct)}</td><td>{pctText(r.open_pct)}</td>
               <td>{r.limit_up_today ? "晋级涨停"
                 : r.broken_today ? "炸板"
                 : r.limit_down_today ? "跌停" : "未晋级"}</td>
-              <td>{num(r.board_trade_return_pct)}%</td>
+              <td>{pctText(r.board_trade_return_pct)}</td>
             </tr>))}
         </tbody></table>
       {Object.values(basis).map((t, i) => (

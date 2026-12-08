@@ -81,7 +81,7 @@ def test_fetch_all_pagination_tops_and_map():
     assert [r["code"] for r in data["main_outflow_top"]] == \
         ["000525", "000001"]
     assert data["by_code"]["688146"]["main_net_yi"] == 9.0
-    assert "东方财富H5" in data["source"] and "非真实账户" in data["basis"]
+    assert "东方财富资金流向" in data["source"] and "非真实账户" in data["basis"]
     sec = ff.section(data)
     assert "by_code" not in sec and sec["by_code_count"] == 5
 
@@ -126,13 +126,14 @@ def test_get_fund_flow_cache_and_stale_fallback():
     data = ff.get_fund_flow(fetcher=ok)
     assert data["fetched"] == 1 and calls == [1]
     again = ff.get_fund_flow(fetcher=ok)  # 300s cache, no refetch
-    assert again is data and calls == [1]
+    assert again["cached"] is True and calls == [1]
 
     def down(pn, pz):
         raise RuntimeError("down")
 
     stale = ff.get_fund_flow(force=True, fetcher=down)
-    assert stale["stale"] is True and stale["fetched"] == 1
+    assert stale["stale"] is True and stale["cached"] is True
+    assert stale["fetched"] == 1
 
 
 def test_get_fund_flow_no_cache_failure_raises():

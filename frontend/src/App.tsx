@@ -8,6 +8,7 @@ import { ReportSections } from "./components/ReportSections";
 import { BoardConstituentsPanel } from "./components/BoardConstituentsPanel";
 import { WatchlistTable } from "./components/WatchlistTable";
 import { PriceAlertsPanel } from "./components/PriceAlertsPanel";
+import { StockEvidencePanel } from "./components/StockEvidencePanel";
 import { Header } from "./components/Header";
 import { useHashRoute } from "./lib/useHashRoute";
 import { codeToSymbol } from "./lib/stock";
@@ -160,6 +161,9 @@ export default function App() {
   }, []);
 
   // Dashboard-only refresh loops; hidden document slows them down.
+  // While the live push is connected it already refreshes the
+  // watchlist on every market push, so the 15s watchlist poll
+  // would just duplicate that request; only poll it as fallback.
   useEffect(() => {
     if (tab !== "dashboard") return;
     const visible = () => document.visibilityState !== "hidden";
@@ -167,12 +171,15 @@ export default function App() {
       if (visible())
         api3.history().then((d) => setHistory(d.items)).catch(() => {});
     }, 60000);
-    const watchId = setInterval(() => {
+    const watchId = sseLive ? undefined : setInterval(() => {
       if (visible())
         api3.watchlist().then((d) => setWatch(d.items)).catch(() => {});
     }, 15000);
-    return () => { clearInterval(histId); clearInterval(watchId); };
-  }, [tab]);
+    return () => {
+      clearInterval(histId);
+      if (watchId) clearInterval(watchId);
+    };
+  }, [tab, sseLive]);
 
   useEffect(() => {
     if (tab === "knowledge")
@@ -625,6 +632,7 @@ export default function App() {
                       {finCheck.disclaimer}</div>
                   </>
                 )}
+                <StockEvidencePanel code={stock.code} />
               </div>
             )}
             {stock && (

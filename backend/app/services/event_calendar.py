@@ -104,17 +104,24 @@ def fetch_calendar(days=30, codes=None, today=None, cap=300):
         out = []
         for r in rows[:cap]:
             cap_yi = (_n(r.get("LIFT_MARKET_CAP")) or 0) / 1e4
+            # FREE_RATIO is share of float shares; TOTAL_RATIO is
+            # share of total share capital. Do not swap them.
             ratio = (_n(r.get("FREE_RATIO")) or 0) * 100
+            total_ratio = _n(r.get("TOTAL_RATIO"))
+            ratio_text = f"占流通股{ratio:.1f}%"
+            if total_ratio is not None:
+                ratio_text += f"，占总股本{total_ratio * 100:.1f}%"
             out.append(_event(
                 "unlock", _d(r.get("FREE_DATE")), r.get("SECURITY_CODE"),
                 r.get("SECURITY_NAME_ABBR"),
-                f"解禁{cap_yi:.1f}亿元（占总股本{ratio:.1f}%）",
+                f"解禁{cap_yi:.1f}亿元（{ratio_text}）",
                 f"{r.get('FREE_SHARES_TYPE') or ''}；"
                 f"解禁股数{(_n(r.get('CURRENT_FREE_SHARES')) or 0):.0f}万股",
                 "高" if ratio >= 10 or cap_yi >= 50 else
                 "中" if ratio >= 3 or cap_yi >= 10 else "低",
                 "东方财富限售解禁表"))
-        return out, total, "解禁市值万元转亿元；全市场按市值截断"
+        return out, total, ("解禁市值万元转亿元；比例分占流通股和"
+                            "占总股本两口径；全市场按市值截断")
 
     def dividend():
         filt = (f"(EX_DIVIDEND_DATE>='{today}')"

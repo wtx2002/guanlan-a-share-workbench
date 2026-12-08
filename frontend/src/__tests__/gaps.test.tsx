@@ -24,6 +24,32 @@ describe("competitor gap pages", () => {
     expect(html).toContain("不代表涨停排队真实成交");
   });
 
+  it("limit review labels actual date, missing codes, truncation", () => {
+    const cohort = Array.from({ length: 61 }, (_, i) => ({
+      code: String(100000 + i), name: "测试股", yesterday_height: 1,
+      pct: 1, open_pct: 0, limit_up_today: false,
+      board_trade_return_pct: 1 }));
+    const html = renderToString(<LimitReviewView data={{
+      status: "ok", today: "2026-12-05",
+      is_trading_day_today: false,
+      actual_data_date: "2026-12-04", sample_date: "2026-12-03",
+      sample_count: 62, matched_count: 61, missing_count: 1,
+      missing_codes: ["000002"], today_limit_up: 0,
+      snapshot_stock_count: 500,
+      snapshot_note: "行情快照只有500只股票（不足1000只），结果不完整",
+      data_notes: ["行情实际数据日期是2026-12-04，不是今天（2026-12-05）"],
+      source_note: "数据来源：样本股来自本地落库的涨停集合",
+      money_effect: {}, ladder: [], cohort, basis: {},
+    }} />).replace(/<!-- -->/g, "");
+    expect(html).toContain("非交易日");
+    expect(html).toContain("行情实际数据日期 2026-12-04");
+    expect(html).toContain("缺行情1只（000002）");
+    expect(html).toContain("只显示前面60只，共61只");
+    expect(html).toContain("本地落库");
+    expect(html).toContain("无数据（空缺）");
+    expect(html).not.toContain("无数据%");
+  });
+
   it("reason card labels rumor and no catalyst", () => {
     const html = renderToString(<ReasonCardsView data={{
       basis: "传闻未证实不作利好",

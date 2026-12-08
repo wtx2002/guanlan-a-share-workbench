@@ -68,6 +68,30 @@ def test_limit_review_insufficient_and_gap():
     assert "不是上一交易日" in out["sample_gap_note"]
 
 
+def test_limit_review_non_trading_day_labels_actual_date_and_missing():
+    # 2026-12-05 is a Saturday; snapshot is Friday's close.
+    history = [{"date": "2026-12-03",
+                "limit_up_codes": ["000001", "000002"]}]
+    out = limit_review.build_review(
+        {"000001": _stock()}, history, today=date(2026, 12, 5),
+        snapshot_at="2026-12-04T15:00:00+08:00")
+    assert out["is_trading_day_today"] is False
+    assert out["actual_data_date"] == "2026-12-04"
+    assert any("不是交易日" in n for n in out["data_notes"])
+    assert any("实际数据日期是2026-12-04" in n
+               for n in out["data_notes"])
+    assert out["missing_count"] == 1
+    assert out["missing_codes"] == ["000002"]
+    assert out["complete"] is False
+    assert any("结果不完整" in n and "000002" in n
+               for n in out["data_notes"])
+    assert "本地落库" in out["source_note"]
+    empty = limit_review.build_review({}, [], today=date(2026, 12, 7))
+    assert empty["sample_date"] is None
+    assert empty["sample_count"] is None
+    assert any("空缺" in n for n in empty["data_notes"])
+
+
 # ---- 2 异动原因卡 ----
 def _anomaly(ts):
     return {"kind": "surge", "code": "000001", "symbol": "sz000001",

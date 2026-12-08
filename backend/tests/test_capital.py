@@ -187,3 +187,73 @@ def test_capital_api(monkeypatch):
         r = client.get("/api/v1/capital/signals")
     assert r.status_code == 200
     assert r.json()["trade_date"] == "2026-12-02"
+
+
+def test_latest_report_date_skips_non_trading_days():
+    from datetime import date
+    calls = []
+
+    def fake_fetch(report, date_str):
+        calls.append(date_str)
+        return [{"x": 1}] if date_str == "2026-12-04" else []
+
+    # 2026-12-06 is a Sunday: Sat/Sun must not be queried at all.
+    date_str, rows = cap._latest_report_date(
+        "RPT_DATA_BLOCKTRADE", fetch=fake_fetch,
+        today=date(2026, 12, 6))
+    assert date_str == "2026-12-04" and rows
+    assert calls == ["2026-12-04"]
+
+
+def test_build_signals_labels_actual_dates_sources_and_missing(
+        monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(cap, "_latest_trade_date",
+                        lambda: ("2026-12-04", [_seat("000988", 2e8)]))
+    monkeypatch.setattr(cap, "_latest_block_trades",
+                        lambda: ("", []))
+    monkeypatch.setattr(cap, "fetch_report", lambda report, d: [])
+    monkeypatch.setattr(cap.fund_flow, "get_fund_flow", lambda: {})
+    monkeypatch.setattr(cap.fund_flow, "section", lambda data: {
+        "source": "东方财富资金流向", "fetched": 1000,
+        "complete": True, "main_inflow_top": [],
+        "main_outflow_top": []})
+    stocks = [{"code": f"{i:06d}", "name": "测试", "price": 10,
+               "pct": 0, "amount": 0, "high": 10, "low": 10,
+               "open": 10, "prev_close": 10} for i in range(1000)]
+    # Sunday: billboard is Friday's, block trade missing entirely.
+    data = cap.build_signals(stocks, today=date(2026, 12, 6))
+    assert data["is_trading_day_today"] is False
+    assert any("龙虎榜实际数据日期是2026-12-04" in n
+               for n in data["data_notes"])
+    assert any("大宗交易没有取到数据" in n
+               for n in data["data_notes"])
+    assert data["complete"] is False
+    assert "大宗交易" in data["missing_parts"]
+    assert "东方财富龙虎榜" in data["sources"]["billboard"]
+    assert data["cached"] is False
+
+
+def test_get_signals_cache_hit_is_labelled_without_refetch(monkeypatch):
+    import time
+    cached = {"trade_date": "2026-12-04", "data_notes": [],
+              "institution_net_buy": [],
+              "volume_signals": {"main_entry": []},
+              "fund_flow": {"fetched": 1}}
+    monkeypatch.setitem(cap._cache, "data", cached)
+    monkeypatch.setitem(cap._cache, "ts", time.time())
+    monkeypatch.setattr(
+        cap, "build_signals",
+        lambda stocks=None: (_ for _ in ()).throw(
+            AssertionError("cache hit must not refetch")))
+    out = cap.get_signals([])
+    assert out["cached"] is True
+    assert any("缓存" in n for n in out["data_notes"])
+
+
+def test_fetch_report_refuses_silent_pagination_truncation(monkeypatch):
+    import pytest
+    monkeypatch.setattr(cap, "fetch_json", lambda url: {
+        "result": {"data": [{"x": 1}], "pages": 11}})
+    with pytest.raises(RuntimeError, match="分页太多"):
+        cap.fetch_report("RPT_DATA_BLOCKTRADE", "2026-12-04")

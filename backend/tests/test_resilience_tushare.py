@@ -280,16 +280,28 @@ def test_health_rows_carry_error_type_and_breaker_state(tmp_path):
 
 # ---- Tushare provider ----
 
-def test_tushare_zero_key_silent_downgrade(monkeypatch):
+def test_zero_key_pledge_unlock_from_eastmoney(monkeypatch):
+    # No Tushare token: pledge/unlock come from Eastmoney tables,
+    # only 研发资本化 stays missing.
     monkeypatch.setattr(config, "TUSHARE_TOKEN", "")
+    from app.services import datacenter
+    monkeypatch.setattr(datacenter, "wait_turn", lambda *a, **k: None)
+
+    def fake_fetch(report, filt, sort="", sort_type=1, page_size=100):
+        if report == "RPT_CSDC_LIST":
+            return ([{"TRADE_DATE": "2026-12-04",
+                      "PLEDGE_RATIO": 12.5}], 1)
+        return [], 0
+
+    monkeypatch.setattr(datacenter, "fetch_report", fake_fetch)
     provider = rf.get_provider()
-    assert provider.is_configured() is False
+    assert provider.is_configured() is True
     factors = provider.get_risk_factors("000525")
-    assert factors["available"] is False
-    assert factors["pledge_ratio"] is None
-    check = rf.risk_factor_check("000525")
-    assert check["label"] == "无数据"
-    assert "未接入" in check["detail"]
+    assert factors["pledge_ratio"] == 12.5
+    assert factors["unlock_30d_ratio"] == 0.0
+    assert factors["rd_capitalization_ratio"] is None
+    check = rf.risk_factor_check("000525", provider=provider)
+    assert "全公司质押比例" in check["detail"]
 
 
 def _fixture_fetcher(pledge=75.0, unlock_ratio=12.0):
@@ -381,18 +393,24 @@ def test_ts_code_normalization(raw, expected):
     assert rf._ts_code(raw) == expected
 
 
-def test_no_token_makes_zero_network_requests(monkeypatch):
+def test_no_token_makes_zero_tushare_requests(monkeypatch):
+    # Eastmoney pledge/unlock may fetch; the optional Tushare
+    # endpoint (request_text POST) must not be touched.
     monkeypatch.setattr(config, "TUSHARE_TOKEN", "")
     calls = {"n": 0}
 
     def counting(*a, **k):
         calls["n"] += 1
-        raise AssertionError("network must not be touched")
+        raise AssertionError("tushare must not be touched")
 
     monkeypatch.setattr(http_client, "request_text", counting)
+    from app.services import datacenter
+    monkeypatch.setattr(datacenter, "wait_turn", lambda *a, **k: None)
+    monkeypatch.setattr(datacenter, "fetch_report",
+                        lambda *a, **k: ([], 0))
     provider = rf.get_provider()
-    assert provider.get_risk_factors("000525")["available"] is False
-    assert rf.risk_factor_check("000525")["label"] == "无数据"
+    factors = provider.get_risk_factors("000525")
+    assert factors["unlock_30d_ratio"] == 0.0
     assert calls["n"] == 0
 
 

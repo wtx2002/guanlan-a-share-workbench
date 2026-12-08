@@ -545,8 +545,8 @@ def build_checks(main, cash, balance, quote=None, code=None,
             "近3年现金流覆盖（红黄线）", "无数据",
             f"年报期对齐数据不足3年（现有{len(years)}年），不编造",
             "fundamental-03"))
-    # 质押/解禁/研发资本化：可插拔 RiskFactorProvider（Tushare
-    # 可选）。无 token 静默跳过 -> 无数据 + 降级锁，绝不编造；
+    # 质押/解禁走东方财富表（全公司质押比例，非控股股东比例）；
+    # 研发资本化仍是可选外部源，无配置标无数据，绝不编造。
     # as_of 历史回放不传 code，避免当前数据穿越回过去。
     from . import risk_factors
     _rf = risk_factors.risk_factor_check(code, provider=risk_provider)
@@ -700,7 +700,7 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
                                else None),
         "errors": errors,
         "as_of": as_of_date,
-        "source": "东方财富datacenter F10财务报表",
+        "source": "东方财富财务报表",
         "updated_at": datetime.now(ZoneInfo("Asia/Shanghai"))
         .strftime("%Y-%m-%d %H:%M:%S"),
         "disclaimer": DISCLAIMER,

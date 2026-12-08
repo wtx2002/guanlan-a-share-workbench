@@ -52,7 +52,7 @@ PAGE_SIZE = 100          # endpoint cap per page
 MAX_WORKERS = 8
 CACHE_TTL = 300
 
-SOURCE = "东方财富H5资金流向（emdatah5 getZDYLBData）"
+SOURCE = "东方财富资金流向（手机页面接口，按单笔金额分档）"
 BASIS = ("四档净额为东财按单笔金额分档统计（主力净额=超大单+大单），"
          "非真实账户/席位数据；与量价推断信号口径不同，"
          "仅作证据/展示，不参与AI评分权重。")
@@ -174,6 +174,7 @@ def fetch_all(fetcher=None, page_size=PAGE_SIZE,
         "updated_at": datetime.now(
             ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
         "stale": False,
+        "cached": False,
         "total": total,
         "fetched": len(by_code),
         "complete": not missing and verdict["ok"],
@@ -200,7 +201,7 @@ def section(data):
 
 def empty_section(error):
     return {"source": SOURCE, "basis": BASIS, "updated_at": "",
-            "stale": False, "total": 0, "fetched": 0,
+            "stale": False, "cached": False, "total": 0, "fetched": 0,
             "complete": False, "degraded": True, "missing_pages": [],
             "errors": {}, "error": str(error),
             "main_inflow_top": [], "main_outflow_top": [],
@@ -216,11 +217,11 @@ def get_fund_flow(force=False, fetcher=None):
         fresh = _cache["data"] and \
             time.time() - _cache["ts"] < CACHE_TTL
         if fresh and not force:
-            return _cache["data"]
+            return {**_cache["data"], "cached": True}
         if fetcher is None and not breaker.allow():
             if _cache["data"]:
                 return {**_cache["data"], "stale": True,
-                        "degraded": True}
+                        "cached": True, "degraded": True}
             raise resilience.CircuitOpenError(
                 "eastmoney_h5 circuit OPEN")
         try:
@@ -231,7 +232,7 @@ def get_fund_flow(force=False, fetcher=None):
             logger.warning("fund flow fetch failed", exc_info=True)
             if _cache["data"]:
                 return {**_cache["data"], "stale": True,
-                        "degraded": True}
+                        "cached": True, "degraded": True}
             raise
         if fetcher is None:
             breaker.record_success()

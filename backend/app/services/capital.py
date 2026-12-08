@@ -35,11 +35,11 @@ from zoneinfo import ZoneInfo
 
 from .. import http_client
 from ..sources import sina
-from . import fund_flow, symbols
+from . import fund_flow, symbols, trading_calendar
 
 logger = logging.getLogger(__name__)
 
-DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；资金流四档净额为东财H5"
+DISCLAIMER = ("龙虎榜与大宗交易为盘后披露数据；资金流四档净额为东方财富"
               "按单笔金额分档统计、量价信号为全市场快照推断，均非真实"
               "账户/席位数据；北向每日净买官方已停止披露。"
               "仅供研究参考，非投资建议，不自动下单。")
@@ -86,6 +86,13 @@ def fetch_report(report_name, date_str, page_size=1000):
         batch = result.get("data") or []
         rows.extend(batch)
         pages = result.get("pages") or 1
+        if pages > 10:
+            # Never silently truncate: caller labels this part
+            # missing/incomplete instead of showing partial rows
+            # as if they were the whole day.
+            raise RuntimeError(
+                f"分页太多（共{pages}页），为避免只拿一部分冒充全部，"
+                "这部分按空缺处理")
         if page >= pages or not batch:
             break
         page += 1
@@ -349,18 +356,34 @@ def volume_signals(stocks, top=15, baseline=None, sectors=None,
     return out
 
 
+def _prev_trading_day(day):
+    cur = day - timedelta(days=1)
+    for _ in range(31):
+        if trading_calendar.is_trading_day(cur):
+            return cur
+        cur -= timedelta(days=1)
+    return cur
+
+
 def _latest_report_date(report_name, fetch=None, today=None,
                         max_back=7):
-    """Most recent date with rows for one report (step back day by day)."""
+    """Most recent trading day with rows for one report.
+
+    Only trading days are queried: on a weekend/holiday (or before
+    today's post-close disclosure lands) stepping through calendar
+    days would burn full paginated requests on dates that cannot
+    have rows. max_back counts trading-day attempts."""
     fetch = fetch or fetch_report
     day = today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    if not trading_calendar.is_trading_day(day):
+        day = _prev_trading_day(day)
     for _ in range(max_back + 1):
         date_str = day.isoformat()
         rows = fetch(report_name, date_str)
         if rows:
             return date_str, rows
-        day -= timedelta(days=1)
-    return day.isoformat(), []
+        day = _prev_trading_day(day)
+    return "", []
 
 
 def _latest_trade_date(fetch=None, today=None, max_back=7):
@@ -384,11 +407,13 @@ def _latest_block_trades(fetch=None, today=None, max_back=7):
 
 def _billboard_rows():
     trade_date, buy_rows = _latest_trade_date()
+    if not trade_date:
+        return trade_date, buy_rows, []
     sell_rows = fetch_report("RPT_BILLBOARD_DAILYDETAILSSELL", trade_date)
     return trade_date, buy_rows, sell_rows
 
 
-def build_signals(stocks=None):
+def build_signals(stocks=None, today=None):
     # Independent legs (snapshot / billboard / block / fund-flow)
     # fetch in parallel; assembly below runs in a fixed order so
     # error keys and aggregation stay deterministic. Each leg still
@@ -419,12 +444,15 @@ def build_signals(stocks=None):
     name_by_code = {str(s.get("code")): s.get("name", "") for s in stocks}
 
     trade_date, net_buy, net_sell, block = "", [], [], []
+    net_buy_total = net_sell_total = 0
     block_trade_date, block_trade_count, block_trade_amount = "", 0, 0.0
     if "billboard" in results:
         try:
             trade_date, buy_rows, sell_rows = results["billboard"]
-            net_buy, net_sell = aggregate_institutions(
-                buy_rows, sell_rows, name_by_code)
+            all_buy, all_sell = aggregate_institutions(
+                buy_rows, sell_rows, name_by_code, top=100000)
+            net_buy_total, net_sell_total = len(all_buy), len(all_sell)
+            net_buy, net_sell = all_buy[:15], all_sell[:15]
         except Exception as e:  # noqa: BLE001 - labelled degradation
             errors["billboard"] = f"{type(e).__name__}: {e}"
     if "block_trade" in results:
@@ -442,13 +470,64 @@ def build_signals(stocks=None):
     if fund is None:
         fund = fund_flow.empty_section(errors.get("fund_flow", ""))
 
+    today = today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    today_str = today.isoformat()
+    part_labels = {"billboard": "龙虎榜", "block_trade": "大宗交易",
+                   "fund_flow": "资金流", "snapshot": "全市场行情快照"}
+    missing_parts = [part_labels.get(k, k) for k in errors]
+    data_notes = []
+    if not trading_calendar.is_trading_day(today):
+        data_notes.append(
+            f"今天（{today_str}）不是交易日，没有今天新披露的"
+            "龙虎榜和大宗数据；下面是最近一个交易日的数据，"
+            "不要当成今天的。")
+    for label, actual in (("龙虎榜", trade_date),
+                          ("大宗交易", block_trade_date)):
+        if actual and actual != today_str:
+            data_notes.append(
+                f"{label}实际数据日期是{actual}，不是今天"
+                f"（{today_str}）；今天的数据还没披露或今天不是"
+                f"交易日，下面按{actual}看。")
+        elif not actual:
+            data_notes.append(
+                f"{label}没有取到数据，这部分是空缺，"
+                "不要当成没有买卖。")
+            if label not in missing_parts:
+                missing_parts.append(label)
+    if fund is not None and not fund.get("complete"):
+        if "资金流" not in missing_parts:
+            missing_parts.append("资金流")
+    if len(stocks) < 1000:
+        data_notes.append(
+            f"全市场行情快照只有{len(stocks)}只股票（不足1000只），"
+            "量价信号结果不完整。")
+        if "全市场行情快照" not in missing_parts:
+            missing_parts.append("全市场行情快照")
+    if missing_parts:
+        data_notes.append(
+            "结果不完整，没取到或没取全的部分："
+            + "、".join(missing_parts) + "。缺的部分没有编数。")
     return {
+        "today": today_str,
+        "is_trading_day_today": trading_calendar.is_trading_day(today),
         "trade_date": trade_date,
         "updated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
             timespec="seconds"),
         "stale": False,
+        "cached": False,
+        "complete": not missing_parts,
+        "missing_parts": missing_parts,
+        "data_notes": data_notes,
+        "sources": {
+            "billboard": "东方财富龙虎榜机构席位（盘后披露）",
+            "block_trade": "东方财富大宗交易（盘后披露）",
+            "fund_flow": (fund or {}).get("source") or "",
+            "volume_signals": "全市场行情快照推断（不是真实账户数据）",
+        },
         "institution_net_buy": net_buy,
         "institution_net_sell": net_sell,
+        "institution_net_buy_total": net_buy_total,
+        "institution_net_sell_total": net_sell_total,
         "block_trade_date": block_trade_date,
         "block_trade_count": block_trade_count,
         "block_trade_amount": block_trade_amount,
@@ -537,7 +616,11 @@ def get_signals(stocks=None, force=False):
     with _lock:
         fresh = _cache["data"] and time.time() - _cache["ts"] < CACHE_TTL
         if fresh and not force:
-            return _cache["data"]
+            data = _cache["data"]
+            return {**data, "cached": True,
+                    "data_notes": list(data.get("data_notes") or []) + [
+                        "这次显示的是5分钟内的缓存，没有重新去抓；"
+                        "数据时间看上方更新时间和实际数据日期。"]}
         try:
             data = build_signals(stocks)
             if not data["institution_net_buy"] and not data["volume_signals"]["main_entry"] \
@@ -546,7 +629,13 @@ def get_signals(stocks=None, force=False):
         except Exception:
             logger.warning("capital signals failed", exc_info=True)
             if _cache["data"]:
-                return {**_cache["data"], "stale": True}
+                data = _cache["data"]
+                return {**data, "stale": True, "cached": True,
+                        "complete": False,
+                        "data_notes": list(
+                            data.get("data_notes") or []) + [
+                            "这次没抓到新数据，显示的是旧缓存；"
+                            "实际数据日期看上方标注，不要当成刚更新的。"]}
             raise
         _cache.update(ts=time.time(), data=data)
         return data

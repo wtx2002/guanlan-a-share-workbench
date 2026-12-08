@@ -210,6 +210,7 @@ export interface FundFlowRow {
 }
 export interface FundFlowSection {
   source: string; basis: string; updated_at: string; stale: boolean;
+  cached?: boolean;
   total: number; fetched: number; complete: boolean;
   missing_pages: number[]; errors: Record<string, string>;
   error?: string;
@@ -217,9 +218,16 @@ export interface FundFlowSection {
   by_code_count: number;
 }
 export interface CapitalSignals {
+  today?: string; is_trading_day_today?: boolean;
   trade_date: string; updated_at: string; stale: boolean;
+  cached?: boolean; complete?: boolean; missing_parts?: string[];
+  data_notes?: string[];
+  sources?: { billboard?: string; block_trade?: string;
+    fund_flow?: string; volume_signals?: string };
   institution_net_buy: InstitutionRow[];
   institution_net_sell: InstitutionRow[];
+  institution_net_buy_total?: number;
+  institution_net_sell_total?: number;
   block_trade_date?: string;
   block_trade_count?: number;
   block_trade_amount?: number;
@@ -676,4 +684,34 @@ export const api8 = {
     send<PositionsReport>(`/api/v1/positions/${id}/close`, "POST", body),
   closedPositions: () =>
     get<{ items: GapRecord[] }>("/api/v1/positions/closed"),
+};
+
+// 股东户数 + 券商研报 (display only, not in scoring/guardrails).
+export interface HolderSection {
+  status: string; source: string; cached: boolean; stale: boolean;
+  fetched_at: string; error: string | null;
+  latest: { report_date: string | null; notice_date: string | null;
+    holder_num: number | null } | null;
+  previous: { report_date: string | null; notice_date: string | null;
+    holder_num: number | null } | null;
+  change: number | null; change_pct: number | null;
+  periods: number; note: string;
+}
+export interface BrokerReportSection {
+  status: string; source: string; cached: boolean; stale: boolean;
+  fetched_at: string; error: string | null;
+  total: number | null; shown: number;
+  items: { publish_date: string | null; org_name: string;
+    rating: string; title: string;
+    forecast_eps: { this_year: number | null;
+      next_year: number | null; next_two_year: number | null } }[];
+  note: string;
+}
+export interface StockEvidence {
+  code: string; holder: HolderSection;
+  broker_reports: BrokerReportSection; disclaimer: string;
+}
+export const api9 = {
+  holderReports: (code: string) =>
+    get<StockEvidence>(`/api/v1/stock/${code}/holder-reports`),
 };

@@ -8,7 +8,7 @@ from .. import database
 from ..services import backtest as bt
 from ..services import capital as cap
 from ..services import financial as fin
-from ..services import fund_flow, picks_history, score_validation, stock_search
+from ..services import fund_flow, picks_history, score_validation, stock_evidence, stock_search
 from ..state import state
 
 router = APIRouter()
@@ -39,8 +39,19 @@ def capital_fund_flow(code: str, force: bool = False):
     return {"code": code6, "found": row is not None, "row": row,
             "source": data["source"], "basis": data["basis"],
             "updated_at": data["updated_at"], "stale": data["stale"],
+            "cached": data.get("cached", False),
             "complete": data["complete"], "total": data["total"],
-            "fetched": data["fetched"]}
+            "fetched": data["fetched"],
+            "missing_pages": data.get("missing_pages") or []}
+
+
+@router.get("/api/v1/stock/{code}/holder-reports")
+def holder_reports(code: str):
+    """股东户数 + 券商研报（只展示，不进评分和护栏）。"""
+    code6 = "".join(ch for ch in code if ch.isdigit())[-6:]
+    if len(code6) != 6:
+        raise HTTPException(400, "invalid stock code")
+    return stock_evidence.get_stock_evidence(code6)
 
 
 # ---- 单股财报核查: 三大报表规则核查 + 知识库fundamental引用 ----

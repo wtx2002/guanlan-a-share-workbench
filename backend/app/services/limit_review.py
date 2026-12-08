@@ -7,15 +7,22 @@ approximation: buy at yesterday's limit price, sell at today's current
 price; queue fills, fees and slippage are NOT modelled.
 """
 import statistics
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from .. import database
+from . import trading_calendar
 from .anomaly import calc_limit_prices
 from .sentiment import _prev_trading_day
 
+TZ = ZoneInfo("Asia/Shanghai")
+SOURCE_NOTE = ("数据来源：样本股来自本地落库的涨停集合；"
+               "后面的表现来自全市场行情快照。没有备用源硬凑，"
+               "缺了就标空缺。")
+
 BASIS = {
-    "sample": "样本=最近一个已落库交易日（严格早于今日）的涨停集合"
-              "limit_up_codes；非上一交易日时标注间隔，不冒称昨日",
+    "sample": "样本=最近一个已落库交易日（严格早于今日）的涨停集合；"
+              "非上一交易日时标注间隔，不冒称昨日",
     "promotion_rate": "晋级率=今日仍涨停家数/样本中今日有行情家数",
     "red_rate": "收红率=今日涨幅>0家数/样本中今日有行情家数",
     "board_trade_return": "打板近似收益=今日现价/昨日涨停价-1，"
@@ -61,10 +68,32 @@ def _height(code, today_codes, history, anchor=None):
     return height, truncated
 
 
-def build_review(stocks, history_rows, today=None):
+def build_review(stocks, history_rows, today=None, snapshot_at=None):
     """Pure core. history_rows: sentiment rows with codes, oldest first,
-    excluding today. stocks: code -> quote row (current snapshot)."""
-    today = today or date.today()
+    excluding today. stocks: code -> quote row (current snapshot).
+
+    snapshot_at is the quote snapshot's own time (not fetch time):
+    on a non-trading day / before today's snapshot lands it still
+    points at the last trading day, and the payload must say so
+    instead of calling that data 今天的."""
+    today = today or datetime.now(TZ).date()
+    snapshot_at = str(snapshot_at or "") or None
+    snapshot_date = snapshot_at[:10] if snapshot_at else None
+    is_trading = trading_calendar.is_trading_day(today)
+    data_notes = []
+    if not is_trading:
+        data_notes.append(
+            f"今天（{today.isoformat()}）不是交易日，没有今天的新行情；"
+            "下面看的是最近一次行情快照，不要当成今天的数据。")
+    if snapshot_date and snapshot_date != today.isoformat():
+        data_notes.append(
+            f"行情实际数据日期是{snapshot_date}，不是今天"
+            f"（{today.isoformat()}）；涨停梯队和样本股表现都按"
+            f"{snapshot_date}的行情算。")
+    elif not snapshot_date:
+        data_notes.append(
+            "行情快照没有时间标注，无法确认是不是今天的数据；"
+            "下面按快照原样算，请谨慎看。")
     stocks = stocks or {}
     rows = [r for r in (history_rows or [])
             if str(r.get("date") or "")[:10] < today.isoformat()]
@@ -82,6 +111,15 @@ def build_review(stocks, history_rows, today=None):
             "pct": s.get("pct"), "height": height,
             "height_truncated": truncated})
     out = {"basis": BASIS, "today": today.isoformat(),
+           "is_trading_day_today": is_trading,
+           "snapshot_at": snapshot_at,
+           "snapshot_date": snapshot_date,
+           "actual_data_date": snapshot_date,
+           "source_note": SOURCE_NOTE,
+           "data_notes": data_notes,
+           "sample_date": None, "sample_count": None,
+           "matched_count": None, "missing_count": None,
+           "missing_codes": [], "complete": False,
            "today_limit_up": len(today_limit),
            "ladder": [{"height": int(h), "count": len(v), "stocks": v}
                       for h, v in sorted(ladder.items(),
@@ -90,8 +128,11 @@ def build_review(stocks, history_rows, today=None):
     if not rows:
         out.update(status="insufficient_data",
                    detail="无历史涨停集合落库（情绪历史自功能上线起累积，"
-                          "不回填），昨日样本与赚钱效应无数据；"
-                          "今日梯队仅能算1板下限")
+                          "不回填），样本与赚钱效应无数据；"
+                          "梯队仅能算1板下限")
+        out["data_notes"] = data_notes + [
+            "结果不完整：没有历史样本，样本股表现和赚钱效应是空缺，"
+            "不是0。"]
         return out
     sample_row = rows[-1]
     sample_date = str(sample_row["date"])[:10]
@@ -157,7 +198,9 @@ def build_review(stocks, history_rows, today=None):
                          f"{prev_td.isoformat()}（落库缺口），"
                          "以下为该样本日涨停股今日表现，非严格昨日口径"),
         sample_count=len(sample_codes), matched_count=n,
+        missing_count=len(missing),
         missing_codes=missing,
+        complete=bool(n) and not missing,
         money_effect={
             "avg_pct": round(statistics.mean(pcts), 2) if pcts else None,
             "median_pct": (round(statistics.median(pcts), 2)
@@ -185,11 +228,17 @@ def build_review(stocks, history_rows, today=None):
         promotion_by_height=sorted(grouped.values(),
                                    key=lambda g: -g["height"]),
         cohort=matched)
+    if missing:
+        out["data_notes"] = data_notes + [
+            f"结果不完整：样本{len(sample_codes)}只里有{len(missing)}只"
+            f"没有行情（{'、'.join(missing)}），下面的比例只按有行情的"
+            f"{n}只算，缺的没有编数。"]
     if not n:
-        out["detail"] = "样本股今日行情全部缺失（快照未就绪或停牌），无数据"
+        out["detail"] = "样本股行情全部缺失（快照未就绪或停牌），无数据"
     return out
 
 
-def get_review(stocks, today=None):
+def get_review(stocks, today=None, snapshot_at=None):
     rows = database.sentiment_rows_with_codes(days=60)
-    return build_review(stocks, rows, today=today)
+    return build_review(stocks, rows, today=today,
+                        snapshot_at=snapshot_at)

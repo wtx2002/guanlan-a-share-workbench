@@ -37,10 +37,17 @@ def _sectors():
 @router.get("/api/v1/market/limit-review")
 def get_limit_review():
     stocks = _stocks()
-    result = limit_review.get_review(stocks)
+    with state.lock:
+        snapshot_at = state.quote_time or state.updated_at
+    result = limit_review.get_review(
+        stocks, today=datetime.now(TZ).date(),
+        snapshot_at=snapshot_at)
     result["snapshot_stock_count"] = len(stocks)
     if len(stocks) < 1000:
-        result["snapshot_note"] = "当前快照股票数不足1000，今日表现可能不全"
+        result["snapshot_note"] = (
+            f"行情快照只有{len(stocks)}只股票（不足1000只），"
+            "结果不完整，表现可能不全")
+        result["complete"] = False
     return result
 
 
@@ -90,7 +97,7 @@ UNIVERSE_CACHE_TTL = 60
 
 def _universe():
     stocks = list(_stocks().values())
-    source = "collector_snapshot"
+    source = "全市场行情快照"
     if len(stocks) < 1000:
         # Off-hours fallback re-pulled the full paginated listing
         # (~4.5s) on every screener run; cache it 60s (same TTL as
@@ -100,12 +107,12 @@ def _universe():
                 time.time() - _universe_cache["ts"] < UNIVERSE_CACHE_TTL
             if fresh:
                 return (list(_universe_cache["stocks"]),
-                        "sina_node_paginated（快照不足时回退，60秒缓存）")
+                        "新浪分页名单（快照不足时回退，60秒缓存）")
         from ..sources import sina
         stocks = sina.fetch_symbol_list()
         with _universe_lock:
             _universe_cache.update(ts=time.time(), stocks=list(stocks))
-        source = "sina_node_paginated（快照不足时回退）"
+        source = "新浪分页名单（快照不足时回退）"
     elif any(s.get("per") is None and s.get("mktcap") is None
              for s in stocks[:50]):
         try:

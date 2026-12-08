@@ -51,7 +51,7 @@ def test_three_year_cashflow_cover_lines():
 
 def test_pledge_unlock_missing_labelled():
     check = _checks()["质押/解禁/研发资本化（红黄线）"]
-    assert check["label"] == "无数据" and "未接入" in check["detail"]
+    assert check["label"] == "无数据" and "无股票代码" in check["detail"]
 
 
 def _quote(pct=1.0):
