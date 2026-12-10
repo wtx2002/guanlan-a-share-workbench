@@ -533,8 +533,13 @@ def test_event_time_alignment_boundaries():
     assert ev.as_of_filter([item], "2026-12-07 15:29:59") == []
     # Window start is inclusive, matching news_scores.
     old = {"text": "y", "time": "2026-12-06 15:30:00",
+           "first_seen_at": "2026-12-06 15:30:00",
            "credibility": "media", "score": 6}
     assert ev.as_of_filter([old], "2026-12-07 15:30:00") == [old]
+    # No ingested time: conservatively excluded from replay.
+    unknown = {"text": "z", "time": "2026-12-06 15:30:00",
+               "credibility": "media", "score": 6}
+    assert ev.as_of_filter([unknown], "2026-12-07 15:30:00") == []
 
 
 # ---- 性能结构: 并行抓取确定性 ----

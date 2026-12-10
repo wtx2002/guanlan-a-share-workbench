@@ -249,9 +249,11 @@ def test_alerts_touch_cross_stale_and_snapshot(tmp_path):
     alert_svc._prev_price.clear()
     a = alert_svc.create("sh600601", "down", 9.85, name="方正科技",
                          trigger_mode="cross")
-    stocks = {"600601": {"price": 10.0}}
+    def qt(ts):
+        return datetime.fromtimestamp(ts, TZ).isoformat()
+    stocks = {"600601": {"price": 10.0, "quote_time": qt(1764750000)}}
     assert alert_svc.evaluate(stocks, now_ts=1764750000) == []
-    stocks = {"600601": {"price": 9.80}}
+    stocks = {"600601": {"price": 9.80, "quote_time": qt(1764750015)}}
     hit = alert_svc.evaluate(
         stocks, now_ts=1764750015, snapshot_id="snap1",
         quote_time=datetime.fromtimestamp(

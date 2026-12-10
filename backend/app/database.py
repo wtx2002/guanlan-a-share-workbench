@@ -705,15 +705,51 @@ def _snapshot_time_str(value):
     return None
 
 
+def _snapshot_availability(quote_time, collected_at, created_at):
+    """(available_at_str, status) for one market snapshot row.
+
+    Replay visibility needs BOTH the quote moment and the moment
+    the system actually had the bundle: available_at =
+    max(quote_time, collected_at). A 10:00 quote collected at
+    10:04 was not visible to a 10:01 replay (2026-12-10 review).
+    When collected_at is missing the row's created_at (ingested
+    epoch) is the conservative fallback and is labelled as such;
+    when both are missing/unusable the snapshot is unverifiable
+    and (None, 'unknown_missing_ingested_time') excludes it from
+    replay rather than assuming it was visible at quote_time."""
+    quote = _snapshot_time_str(quote_time)
+    collected = _snapshot_time_str(collected_at)
+    if collected:
+        return (max(quote, collected) if quote else collected,
+                "known")
+    created = None
+    try:
+        epoch = float(created_at)
+    except (TypeError, ValueError):
+        epoch = 0
+    if epoch > 1e8:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        created = datetime.fromtimestamp(
+            epoch, ZoneInfo("Asia/Shanghai")).strftime(
+                "%Y-%m-%d %H:%M:%S")
+    if created:
+        return (max(quote, created) if quote else created,
+                "collected_at_missing_used_created_at")
+    return None, "unknown_missing_ingested_time"
+
+
 def save_market_snapshot(snapshot_id, quote_time, stocks, sectors=None,
                          snapshot=None, indices=None, collected_at=None,
                          trading_phase="",
                          retention_days=MARKET_SNAPSHOT_RETENTION_DAYS):
     """Persist one validated snapshot bundle for as_of replay.
 
-    as_of = quote_time (the market moment the quotes describe), so
-    get_market_snapshot_as_of(cutoff) can only return quotes that
-    existed at/before the cutoff. Payload is zlib-compressed JSON
+    as_of = quote_time (the market moment the quotes describe);
+    get_market_snapshot_as_of(cutoff) additionally requires the
+    ingested/collected moment at/before the cutoff, so a quote
+    collected after the cutoff cannot leak into that replay.
+    Payload is zlib-compressed JSON
     {stocks, sectors, indices, snapshot}. Rows older than
     retention_days before this snapshot's as_of are pruned.
     Returns True when stored, False when snapshot_id/quote_time
@@ -752,25 +788,47 @@ def save_market_snapshot(snapshot_id, quote_time, stocks, sectors=None,
 
 
 def get_market_snapshot_as_of(as_of):
-    """Nearest persisted snapshot with as_of <= cutoff, or None.
+    """Nearest persisted snapshot visible at the cutoff, or None.
+
+    Visible means quote_time (as_of) <= cutoff AND the ingested/
+    collected moment <= cutoff (see _snapshot_availability): a
+    10:00 quote collected 10:04 does not enter a 10:01 replay;
+    the nearest earlier visible snapshot is returned instead.
+    Rows with no usable ingested time are excluded conservatively.
 
     Returns a collector-bundle-shaped dict {stocks, sectors, indices,
     snapshot:{ok, snapshot_id, quote_time, collected_at, as_of,
+    available_at, availability_status,
     snapshot_source:'market_snapshots_db'}, snapshot_id, as_of,
-    quote_time, collected_at}. A snapshot after the cutoff is never
-    returned: no historical snapshot means None (insufficient_data
-    upstream), not current quotes in disguise."""
+    quote_time, collected_at, available_at, availability_status}.
+    No visible snapshot means None (insufficient_data upstream),
+    not current quotes in disguise."""
     cutoff = _snapshot_time_str(as_of)
     if cutoff is None:
         return None
     with _read_guard():
-        row = _rdb().execute(
+        rows = _rdb().execute(
             "SELECT snapshot_id,as_of,quote_time,collected_at,"
-            "trading_phase,payload FROM market_snapshots"
-            " WHERE as_of<=? ORDER BY as_of DESC, id DESC LIMIT 1",
-            (cutoff,)).fetchone()
+            "trading_phase,created_at FROM market_snapshots"
+            " WHERE as_of<=? ORDER BY as_of DESC, id DESC",
+            (cutoff,)).fetchall()
+        chosen = None
+        for candidate in rows:
+            available_at, status = _snapshot_availability(
+                candidate[2] or candidate[1], candidate[3],
+                candidate[5])
+            if available_at is not None and available_at <= cutoff:
+                chosen = (candidate, available_at, status)
+                break
+        if chosen is None:
+            return None
+        meta, available_at, availability_status = chosen
+        row = _rdb().execute(
+            "SELECT payload FROM market_snapshots"
+            " WHERE snapshot_id=?", (meta[0],)).fetchone()
     if not row:
         return None
+    row = (meta[0], meta[1], meta[2], meta[3], meta[4], row[0])
     import zlib
     raw = row[5]
     try:
@@ -784,6 +842,9 @@ def get_market_snapshot_as_of(as_of):
     report = dict(bundle.get("snapshot") or {})
     report.update({"ok": True, "snapshot_id": row[0],
                    "quote_time": row[2], "collected_at": row[3],
+                   "available_at": available_at,
+                   "ingested_at": available_at,
+                   "availability_status": availability_status,
                    "trading_phase": row[4] or report.get(
                        "trading_phase", ""),
                    "as_of": row[1],
@@ -793,15 +854,20 @@ def get_market_snapshot_as_of(as_of):
             "indices": bundle.get("indices") or [],
             "snapshot": report, "snapshot_id": row[0],
             "as_of": row[1], "quote_time": row[2],
-            "collected_at": row[3]}
+            "collected_at": row[3],
+            "available_at": available_at,
+            "ingested_at": available_at,
+            "availability_status": availability_status}
 
 
 def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
     """Historical same-time-of-day amount baseline per code.
 
     From persisted market_snapshots on dates strictly before the
-    research moment's date (never same-day/future data, so replay
-    cannot leak): for each of up to max_days prior dates, the
+    research moment's date (never same-day/future data, and only
+    rows ingested at/before the moment, so a late-backfilled
+    prior-day snapshot cannot leak into an earlier replay): for
+    each of up to max_days prior dates, the
     snapshot nearest the moment's time of day within window_minutes
     contributes each stock's cumulative amount; the baseline is the
     mean across those dates. Returns ({code: amount}, meta) where
@@ -819,11 +885,17 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
     day_start = moment_dt.replace(hour=0, minute=0, second=0)
     with _read_guard():
         rows = _rdb().execute(
-            "SELECT snapshot_id,as_of FROM market_snapshots"
+            "SELECT snapshot_id,as_of,quote_time,collected_at,"
+            "created_at FROM market_snapshots"
             " WHERE as_of<? ORDER BY as_of DESC",
             (day_start.strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
     nearest = {}
-    for snapshot_id, as_of in rows:
+    for snapshot_id, as_of, quote_time, collected_at, created_at \
+            in rows:
+        available_at, _status = _snapshot_availability(
+            quote_time or as_of, collected_at, created_at)
+        if available_at is None or available_at > moment_str:
+            continue
         try:
             snap_dt = datetime.strptime(as_of, "%Y-%m-%d %H:%M:%S")
         except (TypeError, ValueError):
@@ -880,19 +952,30 @@ def same_time_amount_baseline(moment, max_days=5, window_minutes=20):
 
 def intraday_stock_series(code, moment, max_points=24):
     """Today's intraday segment for one stock from persisted
-    snapshots: same date as moment, as_of <= moment only (replay
-    never sees post-cutoff points), evenly sampled to max_points.
-    Returns [{time, price, amount}]; empty when no snapshot covers
-    the segment (caller labels it missing, never fabricates)."""
+    snapshots: same date as moment, quote_time <= moment AND
+    ingested/collected <= moment only (a 10:00 point collected
+    10:04 is not a 10:01 replay point), evenly sampled to
+    max_points. Returns [{time, price, amount, available_at,
+    availability_status}]; empty when no snapshot covers the
+    segment (caller labels it missing, never fabricates)."""
     moment_str = _snapshot_time_str(moment)
     if moment_str is None or not code:
         return []
     day = moment_str[:10]
     with _read_guard():
-        rows = _rdb().execute(
-            "SELECT snapshot_id,as_of FROM market_snapshots"
+        raw_rows = _rdb().execute(
+            "SELECT snapshot_id,as_of,quote_time,collected_at,"
+            "created_at FROM market_snapshots"
             " WHERE as_of>=? AND as_of<=? ORDER BY as_of",
             (day + " 00:00:00", moment_str)).fetchall()
+    rows = []
+    for snapshot_id, as_of, quote_time, collected_at, created_at \
+            in raw_rows:
+        available_at, status = _snapshot_availability(
+            quote_time or as_of, collected_at, created_at)
+        if available_at is None or available_at > moment_str:
+            continue
+        rows.append((snapshot_id, as_of, available_at, status))
     if not rows:
         return []
     if len(rows) > max_points:
@@ -902,13 +985,14 @@ def intraday_stock_series(code, moment, max_points=24):
     points = []
     with _read_guard():
         payloads = []
-        for snapshot_id, as_of in rows:
+        for snapshot_id, as_of, available_at, status in rows:
             row = _rdb().execute(
                 "SELECT payload FROM market_snapshots"
                 " WHERE snapshot_id=?", (snapshot_id,)).fetchone()
             if row:
-                payloads.append((as_of, row[0]))
-    for as_of, raw in payloads:
+                payloads.append((as_of, available_at, status,
+                                 row[0]))
+    for as_of, available_at, status, raw in payloads:
         try:
             text = _zlib_decompress_capped(raw).decode("utf-8") \
                 if isinstance(raw, (bytes, bytearray)) else raw
@@ -921,7 +1005,9 @@ def intraday_stock_series(code, moment, max_points=24):
                     if str(s.get("code") or "") == str(code)), None)
         if hit and hit.get("price"):
             points.append({"time": as_of, "price": hit["price"],
-                           "amount": hit.get("amount")})
+                           "amount": hit.get("amount"),
+                           "available_at": available_at,
+                           "availability_status": status})
     return points
 
 

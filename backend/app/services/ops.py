@@ -71,7 +71,8 @@ def selftest(state, now_ts=None):
             "detail": ("源报价时间未知（空缺），新鲜度无法确认"
                        if expect_fresh else
                        "无行情快照（非采集时段，正常）"),
-            "age_secs": None, "stock_count": len(state.stocks),
+            "age_secs": None, "expect_fresh": expect_fresh,
+            "stock_count": len(state.stocks),
             "quote_time": getattr(state, "quote_time", None),
             "collected_at": getattr(state, "collected_at", None)
             or state.updated_at})
@@ -84,7 +85,8 @@ def selftest(state, now_ts=None):
             "detail": f"源报价 {age} 秒前 · {state.quote_time}"
                       + ("" if fresh or expect_fresh
                          else "（非采集时段，正常）"),
-            "age_secs": age, "stock_count": len(state.stocks),
+            "age_secs": age, "expect_fresh": expect_fresh,
+            "stock_count": len(state.stocks),
             "quote_time": state.quote_time,
             "collected_at": getattr(state, "collected_at", None)
             or state.updated_at})
@@ -120,14 +122,64 @@ def selftest(state, now_ts=None):
         checks.append({"name": "knowledge", "ok": False,
                        "detail": f"{type(e).__name__}: {e}", "entries": 0})
 
-    # Additive only: original ok/checked_at/checks unchanged and
-    # HTTP stays 200 (Docker HEALTHCHECK); degraded breakers
-    # surface as warnings, not a hard failure of the endpoint.
+    # Degraded breakers surface as warnings, not a hard failure.
+    # The tiered gate (live/ready/fresh) is additive in the body;
+    # the HTTP status decision lives in api/system.py: database
+    # unavailable -> 503 so Docker/CI smoke (curl -f) fails, other
+    # degradations stay 200 diagnostics for the sources page.
     source_resilience = resilience.default_registry.selftest_report()
     return {"ok": all(c["ok"] for c in checks),
             "checked_at": _now_iso(now_ts), "checks": checks,
+            "gate": _gate_from_checks(checks, state),
             "source_resilience": source_resilience,
             "warnings": source_resilience["warnings"]}
+
+
+def _gate_from_checks(checks, state):
+    """Release gate tiers, judged separately (2026-12-10):
+
+    - live: the process answered at all (this code running).
+    - ready: the app is usable -- database check passes. A dead
+      database blocks release (endpoints answer 503).
+    - fresh: source quotes are fresh. Only required when fresh
+      quotes are expected (trading window / collecting); off-hours
+      and holidays never fail for lack of a new quote. A worker
+      whose collector is explicitly disabled (GUANLAN_NO_COLLECT,
+      e.g. CI smoke) does not collect, so freshness is reported
+      truthfully but not required -- the waiver is stated, not
+      hidden. Readonly/collector workers intraday with stale or
+      unknown quote time do block.
+    Sources/knowledge/collector degradations stay visible in
+    checks/warnings but do not block: an external source outage
+    must not wedge a deploy of a working app.
+    """
+    by_name = {c["name"]: c for c in checks}
+    ready = bool(by_name.get("database", {}).get("ok"))
+    quotes = by_name.get("quotes_freshness", {})
+    fresh = bool(quotes.get("ok"))
+    role = getattr(state, "collector_role", None)
+    fresh_required = bool(quotes.get("expect_fresh")) \
+        and role != "disabled"
+    blocking = []
+    if not ready:
+        blocking.append("database")
+    if fresh_required and not fresh:
+        blocking.append("quotes_freshness")
+    return {"ok": not blocking, "live": True, "ready": ready,
+            "fresh": fresh, "fresh_required": fresh_required,
+            "collector_role": role, "blocking": blocking,
+            "fresh_waiver": ("采集已禁用（GUANLAN_NO_COLLECT），"
+                             "行情新鲜度只报告不作门禁"
+                             if role == "disabled"
+                             and quotes.get("expect_fresh") else None)}
+
+
+def release_gate(state, now_ts=None):
+    """Full gate payload for /system/gate and /system/ready."""
+    result = selftest(state, now_ts=now_ts)
+    return {**result["gate"], "checked_at": result["checked_at"],
+            "selftest_ok": result["ok"], "checks": result["checks"],
+            "warnings": result["warnings"]}
 
 
 def push_digest(state, minutes=30, limit=10, now_ts=None):

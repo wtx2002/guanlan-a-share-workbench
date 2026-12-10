@@ -210,7 +210,7 @@ macOS / Linux 对应脚本（参数与 ps1 对齐，另有 `--hot` 热更新模�
 cp .env.example .env        # 按需改端口/可选密钥，勿提交 .env
 docker compose up -d --build
 # 浏览器打开 http://127.0.0.1:8000
-docker compose ps           # healthcheck 探活 /api/v1/system/selftest
+docker compose ps           # healthcheck 探就绪 /api/v1/system/ready
 ```
 
 - 数据持久化在命名卷 `guanlan_data:/data`（SQLite db/wal/shm 与
@@ -219,8 +219,11 @@ docker compose ps           # healthcheck 探活 /api/v1/system/selftest
   代理；需代理时在 `.env` 改 1 并填 HTTP_PROXY/HTTPS_PROXY）。
 - `stop_grace_period: 15s` 给 SQLite WAL checkpoint 留优雅停止时间。
 - 构建加速：`PIP_INDEX_URL` / `NPM_REGISTRY` build-arg 可传国内镜像。
-- healthcheck 只探活 HTTP 可达（selftest 降级时仍返回 200）；
-  数据源健康细节看 `/api/v1/system/selftest` 与「数据源状态」页。
+- healthcheck 探就绪 `/api/v1/system/ready`（数据库不可用返回
+  503、容器标 unhealthy；休市行情陈旧不误报）。发布门禁
+  `/api/v1/system/gate` 另判盘中行情新鲜度；存活探活
+  `/api/v1/system/live` 不碰数据库。数据源健康细节看
+  `/api/v1/system/selftest` 与「数据源状态」页。
 
 ### 云服务器生产部署（Caddy HTTPS + Basic Auth）
 

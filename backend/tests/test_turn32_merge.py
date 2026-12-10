@@ -25,6 +25,12 @@ STOCKS = {"600519": {"symbol": "sh600519", "code": "600519",
                      "amount": 1e9, "high": 10.5, "low": 9.5}}
 
 
+def _fresh_stocks():
+    qt = datetime.now(TZ).isoformat()
+    return {code: {**row, "quote_time": qt}
+            for code, row in STOCKS.items()}
+
+
 def _fresh_db(tmp_path):
     database.init_db(str(tmp_path / "t.db"))
 
@@ -64,8 +70,9 @@ def test_price_alerts_crud_evaluate_once(tmp_path):
     assert down["direction"] == "down" and not down["triggered"]
     up = alert_svc.create("sh600519", "up", 10.5, note="压力位",
                           stocks=STOCKS)
-    assert alert_svc.evaluate(STOCKS) == []  # 10.0 between 9.5/10.5
-    dipped = {"600519": {**STOCKS["600519"], "price": 9.4}}
+    fresh = _fresh_stocks()
+    assert alert_svc.evaluate(fresh) == []  # 10.0 between 9.5/10.5
+    dipped = {"600519": {**fresh["600519"], "price": 9.4}}
     hit = alert_svc.evaluate(dipped)
     assert [a["id"] for a in hit] == [down["id"]]
     assert hit[0]["triggered"] and hit[0]["triggered_price"] == 9.4
@@ -115,7 +122,7 @@ def test_migration_0003_fresh_and_preexisting_db(tmp_path):
 
 def test_alerts_api():
     with TestClient(main.app) as client:
-        main.state.stocks = dict(STOCKS)
+        main.state.stocks = _fresh_stocks()
         r = client.post("/api/v1/alerts", json={
             "symbol": "sh600519", "direction": "down", "price": 10.5,
             "name": "贵州茅台", "note": "支撑位"})
@@ -172,9 +179,12 @@ def test_push_digest_watchlist_only(tmp_path):
     _fresh_db(tmp_path)
     now = int(time.time())
     state = MarketState()
-    state.stocks = {**STOCKS,
+    qt = datetime.fromtimestamp(now, TZ).isoformat()
+    state.stocks = {**{c: {**r, "quote_time": qt}
+                       for c, r in STOCKS.items()},
                     "000001": {"symbol": "sz000001", "code": "000001",
-                               "name": "平安银行", "price": 11.0}}
+                               "name": "平安银行", "price": 11.0,
+                               "quote_time": qt}}
     # Empty watchlist: nothing leaks from the full market.
     database.save_anomaly(now, {"kind": "surge", "code": "600519",
                                 "name": "贵州茅台", "pct": 3.0, "ts": now})

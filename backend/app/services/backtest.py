@@ -631,7 +631,12 @@ def run_portfolio(bars_by_symbol, strategy, capital=100000.0,
 
     for day in dates:
         # Execute pending orders on today's bar for that symbol.
-        for symbol in list(pending):
+        # Sells first: they free cash and position slots for buys
+        # signalling the same day; insertion order must not decide
+        # whether a buy fills (max_positions / cash checks).
+        for symbol in sorted(
+                list(pending),
+                key=lambda s: 0 if pending[s]["side"] == "sell" else 1):
             i = index[symbol].get(day)
             if i is None:
                 continue

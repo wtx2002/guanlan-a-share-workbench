@@ -15,6 +15,12 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
 EXCHANGES = ("sh", "sz", "bj")
+# Per-quote freshness (shared with price alerts): a quote older
+# than this at collection/evaluation time is stale for that stock,
+# however fresh the newest quote in the batch is. A small future
+# skew is tolerated (source clock), beyond it the quote is invalid.
+MAX_QUOTE_AGE_S = 900
+MAX_QUOTE_FUTURE_S = 300
 # Zero tolerance when the expected universe is known: 95/100 is a
 # missing batch, not a full market. Any missing/duplicate/extra
 # identity rejects the snapshot; the previous complete snapshot and
@@ -68,6 +74,58 @@ def _parse_time(value):
     return None
 
 
+parse_quote_time = _parse_time
+
+_SUSPENDED_VALUES = {"suspended", "halted", "停牌", "暂停交易"}
+
+
+def is_suspended(row):
+    """True only on an explicit suspension marker on the row.
+
+    Zero volume, price == prev_close, an old quote_time or a name
+    suffix never imply suspension: without a marker a stale quote
+    stays a stale quote (possible collection fault), it is not
+    excused by guessing."""
+    if not isinstance(row, dict):
+        return False
+    for key in ("suspended", "is_suspended", "halted", "is_halted"):
+        value = row.get(key)
+        if value is True or value == 1 or (
+                isinstance(value, str)
+                and value.strip().lower() in ("1", "true", "yes")
+                or isinstance(value, str)
+                and value.strip() in _SUSPENDED_VALUES):
+            return True
+    for key in ("trade_status", "trading_status", "status"):
+        value = row.get(key)
+        if isinstance(value, str) and (
+                value.strip().lower() in _SUSPENDED_VALUES
+                or value.strip() in _SUSPENDED_VALUES):
+            return True
+    return False
+
+
+def quote_freshness(row, reference):
+    """Per-stock freshness at `reference` (datetime or parseable).
+
+    Returns "fresh" / "stale" / "missing_time" / "future" /
+    "suspended". Suspended (explicit marker only) is reported
+    separately so it is not counted as a collection fault; it is
+    still not a fresh quote and must not trigger alerts."""
+    if is_suspended(row):
+        return "suspended"
+    qt = _parse_time((row or {}).get("quote_time"))
+    if qt is None:
+        return "missing_time"
+    ref = _parse_time(reference) or datetime.now(TZ)
+    age = (ref - qt).total_seconds()
+    if age > MAX_QUOTE_AGE_S:
+        return "stale"
+    if age < -MAX_QUOTE_FUTURE_S:
+        return "future"
+    return "fresh"
+
+
 def dedupe_rows(rows):
     seen, out = set(), []
     for r in rows or []:
@@ -80,10 +138,25 @@ def dedupe_rows(rows):
 
 def validate_snapshot(rows, expected_symbols=None, expected_total=None,
                       prev_quote_time=None, collected_at=None):
-    """Validate identity completeness; returns a report dict.
+    """Validate a snapshot; returns a report dict.
 
-    ok=False means: do not publish, keep the previous complete
-    snapshot. Reasons are machine-readable strings."""
+    Two separate verdicts, never conflated:
+    - identity completeness ("completeness"/"identity_ok"): were
+      all expected codes received exactly once? This (plus batch
+      quote-time regression/future) gates publishing: ok=False
+      means do not publish, keep the previous complete snapshot.
+    - per-quote freshness ("quote_freshness"/"quote_fresh_ok" and
+      the fresh/stale/missing_time/future/suspended counts): is
+      each stock's own quote_time recent at collection time? The
+      newest quote in the batch says nothing about the rest:
+      99 yesterday-close quotes + 1 fresh quote is identity-
+      complete and publishable for display, but NOT fresh.
+      Stale / no-time quotes may be displayed; consumers that act
+      on a price (alerts) must check that stock's own freshness.
+      Explicitly suspended rows are counted separately and do
+      not count as a freshness fault.
+    Reasons are machine-readable strings; freshness problems are
+    in "quote_freshness_reasons", not in the publish "reasons"."""
     rows = list(rows or [])
     collected = _parse_time(collected_at) or datetime.now(TZ)
     symbols = [str(r.get("symbol") or "") for r in rows if r.get("symbol")]
@@ -118,21 +191,64 @@ def validate_snapshot(rows, expected_symbols=None, expected_total=None,
     quote_times = [t for t in (_parse_time(r.get("quote_time"))
                                for r in rows) if t]
     quote_time = max(quote_times) if quote_times else None
+    oldest_quote_time = min(quote_times) if quote_times else None
     prev_qt = _parse_time(prev_quote_time)
 
-    reasons = []
+    # Freshness per received identity (first row wins, as in the
+    # published deduped stocks), judged against collection time.
+    freshness = {}
+    for r in dedupe_rows(rows):
+        freshness[str(r.get("symbol"))] = quote_freshness(r, collected)
+    fresh_counts = Counter(freshness.values())
+    for ex in EXCHANGES:
+        ex_counts = Counter(v for s, v in freshness.items()
+                            if exchange_of(s) == ex)
+        by_exchange[ex].update({
+            "fresh": ex_counts["fresh"], "stale": ex_counts["stale"],
+            "missing_time": ex_counts["missing_time"],
+            "future": ex_counts["future"],
+            "suspended": ex_counts["suspended"],
+        })
+    freshness_reasons = []
+    if fresh_counts["stale"]:
+        freshness_reasons.append(f"stale_quotes:{fresh_counts['stale']}")
+    if fresh_counts["missing_time"]:
+        freshness_reasons.append(
+            f"missing_quote_time:{fresh_counts['missing_time']}")
+    if fresh_counts["future"]:
+        freshness_reasons.append(f"future_quotes:{fresh_counts['future']}")
+    if not received_set:
+        freshness_status = "empty"
+    elif fresh_counts["stale"] or fresh_counts["future"]:
+        freshness_status = "stale"
+    elif fresh_counts["missing_time"]:
+        freshness_status = "unknown"
+    elif not fresh_counts["fresh"]:
+        freshness_status = "suspended"
+    else:
+        freshness_status = "fresh"
+    # Fresh enough to act on = at least one fresh quote and every
+    # non-suspended quote is fresh. Suspended rows are exempt from
+    # the fault count, not promoted to fresh (an all-suspended
+    # batch is "suspended", not fresh).
+    quote_fresh_ok = bool(fresh_counts["fresh"]) and not freshness_reasons
+
+    identity_reasons = []
     expected_n = len(expected_set) if expected_set else (expected_total or 0)
     if missing:
-        reasons.append(f"missing_batch:{len(missing)}")
+        identity_reasons.append(f"missing_batch:{len(missing)}")
     if duplicates:
-        reasons.append(f"duplicate_symbols:{sum(duplicates.values())}")
+        identity_reasons.append(
+            f"duplicate_symbols:{sum(duplicates.values())}")
     if extra:
-        reasons.append(f"extra_symbols:{len(extra)}")
+        identity_reasons.append(f"extra_symbols:{len(extra)}")
     if not received_set:
-        reasons.append("empty_snapshot")
+        identity_reasons.append("empty_snapshot")
+    reasons = list(identity_reasons)
     if quote_time and prev_qt and quote_time < prev_qt:
         reasons.append("quote_time_regression")
-    if quote_time and (quote_time - collected).total_seconds() > 300:
+    if quote_time and (quote_time - collected).total_seconds() \
+            > MAX_QUOTE_FUTURE_S:
         reasons.append("quote_time_in_future")
 
     snapshot_id = hashlib.sha256(
@@ -140,9 +256,28 @@ def validate_snapshot(rows, expected_symbols=None, expected_total=None,
          + (quote_time.isoformat() if quote_time else "")).encode()
     ).hexdigest()[:16]
     return {
+        # ok = publishable (identity-complete, no batch time
+        # regression/future). It does NOT mean quotes are fresh;
+        # see quote_fresh_ok / quote_freshness.
         "ok": not reasons,
-        "completeness": "complete" if not reasons else "rejected",
+        "identity_ok": not identity_reasons,
+        "completeness": "complete" if not identity_reasons else "rejected",
         "reasons": reasons,
+        "quote_fresh_ok": quote_fresh_ok,
+        "quote_freshness": freshness_status,
+        "quote_freshness_reasons": freshness_reasons,
+        "fresh_quotes": fresh_counts["fresh"],
+        "stale_quotes": fresh_counts["stale"],
+        "missing_quote_time": fresh_counts["missing_time"],
+        "future_quotes": fresh_counts["future"],
+        "suspended_quotes": fresh_counts["suspended"],
+        "stale_sample": sorted(
+            s for s, v in freshness.items() if v == "stale")[:20],
+        "missing_quote_time_sample": sorted(
+            s for s, v in freshness.items()
+            if v == "missing_time")[:20],
+        "suspended_sample": sorted(
+            s for s, v in freshness.items() if v == "suspended")[:20],
         "snapshot_id": snapshot_id,
         "expected": expected_n or None,
         "received": len(received_set),
@@ -153,7 +288,11 @@ def validate_snapshot(rows, expected_symbols=None, expected_total=None,
         "extra": len(extra),
         "extra_sample": extra[:20],
         "by_exchange": by_exchange,
+        # quote_time is the NEWEST quote in the batch only; pair it
+        # with oldest_quote_time / the freshness counts above.
         "quote_time": quote_time.isoformat() if quote_time else None,
+        "oldest_quote_time": (oldest_quote_time.isoformat()
+                              if oldest_quote_time else None),
         "collected_at": collected.isoformat(),
         "trading_phase": trading_phase(collected),
     }

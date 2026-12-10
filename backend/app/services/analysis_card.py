@@ -359,6 +359,101 @@ def _fmt_price(value):
     return f"{value:g}"
 
 
+# ---- shared conclusion (P0 consistency, 2026-12-10) ----
+# One conclusion derivation feeds the card verdict, the plain
+# summary and the research report, so a high score can never make
+# one view say 彻底回避 while another talks about adding after
+# confirmation. Score itself is untouched: red lines, missing-data
+# / yellow-line caps and breakouts only cap the conclusion.
+_RED_LINE_NAMES = ("商誉/净资产（红黄线）", "近3年现金流覆盖（红黄线）",
+                   "质押/解禁/研发资本化（红黄线）", "退市/ST红线")
+
+
+def _is_breakout(trend):
+    trend = trend or {}
+    return (trend.get("kind") == "volume_breakout"
+            or "放量突破" in str(trend.get("label") or ""))
+
+
+def _derive_conclusion(score, fin_items, fin_status, trend, quote):
+    fin_items = [i for i in (fin_items or []) if isinstance(i, dict)]
+    red_hit = [i["name"] for i in fin_items
+               if i.get("name") in _RED_LINE_NAMES
+               and (i.get("status") == "bad"
+                    or i.get("label") == "异常")]
+    yellow_hit = [i["name"] for i in fin_items
+                  if "红黄线" in (i.get("name") or "")
+                  and (i.get("status") == "warn"
+                       or i.get("label") == "关注")]
+    missing_core = []
+    if fin_status != "已核查":
+        missing_core.append("最新核心财报")
+    if (trend or {}).get("status") in ("missing", "insufficient_data"):
+        missing_core.append("近期量价/走势数据")
+    if not (quote or {}).get("price"):
+        missing_core.append("现价")
+    if red_hit:
+        code = "red_avoid"
+        verdict = "彻底回避（排雷红线：" + "、".join(red_hit) + "）"
+    elif score >= 65 and missing_core:
+        # 降级锁：缺核心财报/量价筹码，姿态最高纳入观察。
+        code = "observe_only"
+        verdict = ("纳入观察（数据缺失降级锁：缺"
+                   + "、".join(missing_core)
+                   + "，最高纳入观察，不给左侧分批/右侧趋势跟随）")
+    elif score >= 65 and yellow_hit:
+        code = "observe_only"
+        verdict = ("纳入观察（排雷黄线降级："
+                   + "、".join(yellow_hit) + "，降一档并缩仓）")
+    elif score >= 65 and _is_breakout(trend):
+        # 突破只作观察：不因放量突破升级为趋势跟随/确认后加。
+        code = "observe_only"
+        verdict = "纳入观察（放量突破只作观察，不追高）"
+    elif score >= 65:
+        code = "follow_pending"
+        verdict = "纳入观察，右侧趋势跟随待确认"
+    elif score >= 50:
+        code, verdict = "neutral", "中性观察"
+    else:
+        code, verdict = "weak_avoid", "高危回避区，偏弱不追"
+    return {"code": code, "verdict": verdict, "red_hits": red_hit,
+            "yellow_hits": yellow_hit, "missing_core": missing_core}
+
+
+def shared_conclusion(card):
+    """The single conclusion every view of a card must present.
+
+    Re-derived from the card's own evidence fields (financial
+    checks, trend, quote, score) so a stale or hand-built verdict
+    cannot contradict the summary/report; a red-line verdict or a
+    downgrade cap already on the card is honoured even when the
+    underlying sections are incomplete.
+    """
+    card = card or {}
+    verdict_text = str(card.get("verdict") or "")
+    if "insufficient_data" in verdict_text \
+            or verdict_text.startswith("无历史行情"):
+        return {"code": "no_data", "verdict": verdict_text,
+                "red_hits": [], "yellow_hits": [], "missing_core": []}
+    sections = card.get("sections") or {}
+    fin = sections.get("financial") or {}
+    trend = card.get("trend") or sections.get("trend") or {}
+    derived = _derive_conclusion(
+        _num(card.get("score")), fin.get("items") or fin.get("checks"),
+        fin.get("status"), trend, card.get("quote") or {})
+    if derived["code"] == "red_avoid":
+        return derived
+    if verdict_text.startswith("彻底回避"):
+        return {**derived, "code": "red_avoid",
+                "verdict": verdict_text}
+    if derived["code"] == "follow_pending" and (
+            "数据缺失降级锁" in verdict_text
+            or "排雷黄线降级" in verdict_text):
+        return {**derived, "code": "observe_only",
+                "verdict": verdict_text}
+    return derived
+
+
 def build_plain_summary(card):
     """大白话操作总结：姿态/盯价位信号/离场/仓位，说人话不绕弯。
 
@@ -370,11 +465,20 @@ def build_plain_summary(card):
     sections = card.get("sections") or {}
     fin = sections.get("financial") or {}
     labels = [n.get("label", "") for n in sections.get("news") or []]
-    score = _num(card.get("score"))
     pct = _num(q.get("pct"))
     amount_yi = _num(q.get("amount")) / 1e8
     price, high, low = (_num(q.get("price")), _num(q.get("high")),
                         _num(q.get("low")))
+    conclusion = shared_conclusion(card)
+    code, verdict = conclusion["code"], conclusion["verdict"]
+    if code in ("red_avoid", "no_data"):
+        # 红线/无数据：所有视图只给回避（或无数据）结论与理由，
+        # 不给价位、仓位或确认后行动的话术，分数再高也不升级。
+        return (f"当前姿态：现在姿态是{verdict}。\n"
+                "盯盘锚点：盯：不设盯盘锚点、不给价位。\n"
+                "离场红线：离场：已有仓位按回避结论处理，"
+                "不向下摊平。\n"
+                "仓位纪律：仓位：空仓回避、不开新仓。")
 
     downgrades = []
     if price <= 0:
@@ -392,9 +496,11 @@ def build_plain_summary(card):
     if any("澄清" in label for label in labels):
         downgrades.append("公司已澄清否认传闻、不作利好")
 
-    if score >= 65:
+    if code == "follow_pending":
         posture = "现在姿态是纳入观察、等右侧确认，没确认之前别抢跑追高"
-    elif score >= 50:
+    elif code == "observe_only":
+        posture = f"现在姿态是{verdict}，只观察、不抢跑"
+    elif code == "neutral":
         posture = "现在姿态是中性观察，先看着，不急着动手，也不急着否定"
     else:
         posture = "现在姿态是高危回避，先躲开，别想着捡便宜"
@@ -406,45 +512,55 @@ def build_plain_summary(card):
     watch = []
     if price > 0:
         watch.append(f"现价{_fmt_price(price)}")
-    if trend.get("range_high_20d"):
+    range_high = _num(trend.get("range_high_20d"))
+    range_low = _num(trend.get("range_low_20d"))
+    if range_high > 0 or range_low > 0:
+        # 只写有证据的那一沿，缺失的一沿不以0冒充。
         basis_note = ("（前复权口径）"
                       if trend.get("price_basis") == "qfq_adjusted"
                       and trend.get("price_factor") not in (None, 1.0)
                       else "")
-        watch.append(
-            f"近20日区间上沿{_fmt_price(trend['range_high_20d'])}、"
-            f"下沿{_fmt_price(trend.get('range_low_20d') or 0)}"
-            f"{basis_note}")
+        edges = []
+        if range_high > 0:
+            edges.append(f"近20日区间上沿{_fmt_price(range_high)}")
+        if range_low > 0:
+            edges.append(f"下沿{_fmt_price(range_low)}")
+        watch.append("、".join(edges) + basis_note)
     if high > 0:
-        watch.append(f"盯日内高点{_fmt_price(high)}，"
-                     "放量站稳才算确认（量价推断）")
+        # 突破/观察类结论下站稳只作观察，不作确认后行动依据。
+        confirm_note = ("放量站稳才算确认（量价推断）"
+                        if code == "follow_pending"
+                        else "仅作观察（量价推断）")
+        watch.append(f"盯日内高点{_fmt_price(high)}，{confirm_note}")
     if low > 0:
         watch.append(f"盯日内低点{_fmt_price(low)}，跌破收不回就证伪")
     if high <= 0 and low <= 0:
-        watch.append("缺日内高低点数据，不编具体价位，"
-                     "只盯放量站稳、跌破收不回这类信号，"
-                     "数据补齐再定价位")
+        watch.append("缺日内高低点数据，不编具体价位、"
+                     "不设确认位或失效位，数据补齐再定价位")
 
     exit_bits = []
     if low > 0:
         exit_bits.append(f"跌破日内低点{_fmt_price(low)}收不回")
-    else:
-        exit_bits.append("跌破关键位收不回")
-    exit_bits.append("或逻辑被证伪")
+    exit_bits.append("逻辑被证伪")
     if any(label == "传闻未证实" for label in labels):
-        exit_bits.append("或传闻被公司澄清")
+        exit_bits.append("传闻被公司澄清")
     exit_text = ("要是" + "、".join(exit_bits)
                  + "，就离场，别向下摊平；单票浮亏到7%-8%硬止损")
+    if low <= 0:
+        # 没有低点证据就不生成失效位（不写含糊的「关键位」）。
+        exit_text += "；缺日内低点数据，不设失效位"
     if pct >= 9:
         exit_text += "；高位情绪沸腾时更要想着兑现，别把纸面盈利当落袋"
 
-    if score < 50:
+    if code == "weak_avoid":
         position = "仓位：先空仓观察、不开新仓，已有仓位触发离场条件就走"
     elif downgrades:
         position = (f"仓位只能轻，{'、'.join(downgrades)}，"
                     "判断降级，别重仓、别加码")
-    elif score >= 65:
+    elif code == "follow_pending":
         position = "仓位也只能轻仓、单票设上限，确认了再谈加不加，不重仓押注"
+    elif code == "observe_only":
+        position = "仓位也只能轻仓、单票设上限，只观察、不加码，不重仓押注"
     else:
         position = "仓位轻仓或空仓观察，不加码"
 
@@ -662,8 +778,8 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         risks.append("连续下跌后反弹未收复近20日区间中部，"
                      "反弹不等于反转，防二次探底")
     if trend_section.get("kind") == "volume_breakout":
-        risks.append("放量突破后防高开兑现与假突破，"
-                     "回踩区间上沿不破才算确认")
+        risks.append("放量突破只作观察，防高开兑现与假突破，"
+                     "不以突破作为跟随依据")
     if trend_section.get("kind") == "decline_continuation":
         risks.append("连续下跌后延续下跌，未见回升，防二次探底")
     if trend_section.get("status") in ("missing",
@@ -687,47 +803,32 @@ def build_card(quote, financial=None, news=None, anomalies=None,
         script = {"code": "B", "label": "剧本B 题材/动量博弈",
                   "basis": "当日涨幅/异动/催化显示短线资金博弈特征；"
                            "底线排雷，弱化静态PE，重筹码与情绪周期，"
-                           "跌破关键位/板块退潮退出（计入T+1），"
+                           "逻辑证伪/板块退潮退出（计入T+1），"
                            "轻仓并按次日跌停无法卖出倒推仓位"}
     else:
         script = {"code": "A", "label": "剧本A 价值/景气潜伏",
                   "basis": "未见短线题材博弈特征；全套财务排雷，"
                            "严看估值分位/PEG/股息率，基本面证伪退出，"
                            "可左侧分批、单笔风险1%-2%"}
-    # ---- 红黄线裁决 + 数据缺失降级锁 ----
-    red_names = ("商誉/净资产（红黄线）", "近3年现金流覆盖（红黄线）",
-                 "质押/解禁/研发资本化（红黄线）", "退市/ST红线")
-    red_hit = [i["name"] for i in fin_items
-               if i.get("name") in red_names
-               and i.get("status") == "bad"]
-    yellow_hit = [i["name"] for i in fin_items
-                  if "红黄线" in (i.get("name") or "")
-                  and i.get("status") == "warn"]
-    missing_core = []
-    if fin_section["status"] != "已核查":
-        missing_core.append("最新核心财报")
-    if trend_section.get("status") in ("missing", "insufficient_data"):
-        missing_core.append("近期量价/走势数据")
-    if not quote.get("price"):
-        missing_core.append("现价")
+    # ---- 红黄线裁决 + 数据缺失降级锁 + 突破只观察 ----
+    # 与短摘要/研报共用同一结论推导（shared_conclusion）。
+    conclusion = _derive_conclusion(score, fin_items,
+                                    fin_section["status"],
+                                    trend_section, quote)
+    verdict = conclusion["verdict"]
+    red_hit, yellow_hit = conclusion["red_hits"], conclusion["yellow_hits"]
     if red_hit:
-        verdict = "彻底回避（排雷红线：" + "、".join(red_hit) + "）"
         risks.insert(0, "排雷红线触发（" + "、".join(red_hit)
                      + "），一票否决，情报强势也不升级")
-    elif score >= 65 and missing_core:
-        # 降级锁：缺核心财报/量价筹码，姿态最高纳入观察。
-        verdict = ("纳入观察（数据缺失降级锁：缺"
-                   + "、".join(missing_core)
-                   + "，最高纳入观察，不给左侧分批/右侧趋势跟随）")
-    elif score >= 65 and yellow_hit:
-        verdict = ("纳入观察（排雷黄线降级："
-                   + "、".join(yellow_hit) + "，降一档并缩仓）")
-    else:
-        verdict = ("纳入观察，右侧趋势跟随待确认" if score >= 65 else
-                   "中性观察" if score >= 50 else "高危回避区，偏弱不追")
     if yellow_hit and not red_hit:
         risks.append("排雷黄线：" + "、".join(yellow_hit)
                      + "，姿态降一档并缩仓")
+    if conclusion["code"] != "follow_pending":
+        # 剧本分类只作背景：其通用行动话术（左侧分批/轻仓等）
+        # 不得与回避/只观察结论并列出现在同一张卡上。
+        script = {**script,
+                  "basis": f"{verdict}；剧本分类只作背景，"
+                           "不改变这一结论"}
     card = {
         "symbol": quote.get("symbol"), "code": quote.get("code"),
         "name": quote.get("name"), "quote": quote,
@@ -769,6 +870,16 @@ def build_report(card):
     pct = q.get("pct") or 0
     amount_yi = (q.get("amount") or 0) / 1e8
     fin = card["sections"]["financial"]
+    # 与个股卡/短摘要共用同一结论；卡上旧结论与证据矛盾时以
+    # 共用推导为准，研报不另行升级。
+    conclusion = shared_conclusion(card)
+    code, verdict = conclusion["code"], conclusion["verdict"]
+    high, low = _num(q.get("high")), _num(q.get("low"))
+    _contradictory = ("确认了再谈", "加不加", "加仓",
+                      "回踩区间上沿不破才算确认", "右侧趋势跟随待确认")
+    report_risks = [r for r in (card.get("risks") or [])
+                    if code == "follow_pending"
+                    or not any(p in str(r) for p in _contradictory)]
 
     # 1 辨水情：只有单股量价时明说缺大盘/板块风格全貌。
     style = ("单股强势、成交放大" if pct >= 3 and amount_yi >= 3 else
@@ -790,6 +901,10 @@ def build_report(card):
                 "走势对照数据缺失，不以单日强弱冒充趋势判断；"
                 "政策风向须以成交额等真金白银验证，量价信号为推断，"
                 "非真实账户数据。")
+    if code == "red_avoid":
+        dim1 += "走势强弱不改变回避结论。"
+    elif code == "observe_only" and _is_breakout(trend):
+        dim1 += "放量突破只作观察。"
 
     # 2 先排雷：财报核查是排雷主证据，缺失即明说未排雷。
     fin_items = financial_mod.normalize_checks(
@@ -838,16 +953,50 @@ def build_report(card):
                 for label, eid in zip(doc_labels, doc_ids) if label)
                 + "。知识库为辅，只作框架参照，不替代行情与财报证据。")
                if doc_ids and any(doc_labels) else "")
-            + "证伪死穴：" + "；".join(card["risks"][:3]) + "。")
+            + "证伪死穴："
+            + ("排雷红线触发，一票否决，情报强势也不升级"
+               if code == "red_avoid"
+               else "；".join(report_risks[:3])) + "。")
 
-    # 5 落纪律：姿态+确认/证伪信号+仓位风控。
+    # 5 落纪律：姿态与个股卡/短摘要同一结论；确认/失效位只在
+    # 有日内高低点证据时才写，没有证据不生成回踩区或失效位。
     script = card.get("script") or {}
-    dim5 = (f"综合分{card['score']}，姿态：{card['verdict']}。"
-            + (f"{script['label']}：{script['basis']}。"
-               if script.get("label") else "")
-            + "放量站稳日内高点且板块同步走强才算确认；跌破日内低点"
-            "或关键位不能收回则逻辑证伪。单票仓位设上限，"
-            "执行7%-8%硬止损，不向下摊平，不迎合踏空焦虑追高。")
+    if code != "follow_pending" and script:
+        script = {**script,
+                  "basis": f"{verdict}；剧本分类只作背景，"
+                           "不改变这一结论"}
+    if code in ("red_avoid", "no_data"):
+        dim5 = (f"综合分{card['score']}，姿态：{verdict}。"
+                "排雷红线一票否决，情报强势也不升级；"
+                "不给仓位与价位建议。")
+    else:
+        signals = []
+        if code == "follow_pending":
+            if high > 0:
+                signals.append(
+                    f"放量站稳日内高点{_fmt_price(high)}"
+                    "且板块同步走强才算确认")
+            else:
+                signals.append("缺日内高点数据，不设确认位")
+        elif code == "observe_only":
+            signals.append("突破与站稳只作观察，不作为跟随依据")
+        if low > 0:
+            signals.append(f"跌破日内低点{_fmt_price(low)}"
+                           "不能收回则逻辑证伪")
+        else:
+            signals.append("缺日内低点数据，不设失效位")
+        dim5 = (f"综合分{card['score']}，姿态：{verdict}。"
+                + (f"{script['label']}：{script['basis']}。"
+                   if code == "follow_pending"
+                   and script.get("label") and script.get("basis")
+                   else f"{script['label']}。"
+                   if script.get("label") else "")
+                + "；".join(signals) + "。"
+                + ("不开新仓，已有仓位触发离场条件就走；"
+                   if code == "weak_avoid"
+                   else "仓位只能轻、单票设上限，")
+                + "执行7%-8%硬止损，不向下摊平，"
+                  "不迎合踏空焦虑追高。")
 
     # 大白话总结：五维之后、风控提醒之前，字段与段落同文。
     plain_summary = build_plain_summary(card)
@@ -868,9 +1017,9 @@ def build_report(card):
             "engine_note": "规则引擎报告（无外部LLM密钥，不外发数据）",
             "hierarchy": "以人设为底，知识库、情报为辅：人设定框架/"
                          "语感/纪律，知识库与情报只作证据支撑",
-            "score": card["score"], "verdict": card["verdict"],
-            "script": card.get("script"),
+            "score": card["score"], "verdict": verdict,
+            "script": script or card.get("script"),
             "plain_summary": plain_summary,
             "sections": sections, "evidence": card["evidence"],
-            "knowledge": card["knowledge"], "risks": card["risks"],
+            "knowledge": card["knowledge"], "risks": report_risks,
             "disclaimer": "概率与情景判断，非投资建议，不构成买卖指令。"}

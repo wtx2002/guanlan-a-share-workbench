@@ -4,10 +4,21 @@ import { api6, type Acceptance, type ArchiveRow, type Selftest,
 
 /** Structured ops page: source health table + selftest + intraday
  *  acceptance + evidence-archive hash verification (no raw JSON). */
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 export function SourcesPage({ data, restoreMsg, onRestore }: {
   data: Sources | null; restoreMsg: string;
-  onRestore: (f: File) => void;
+  onRestore: (f: File) => void | Promise<void>;
 }) {
+  // 选文件只暂存待确认，不立即提交：恢复会覆盖当前数据库，
+  // 必须二次确认；取消则零写入。后端暂无恢复预览接口，
+  // 这里只展示本地文件信息，不冒充服务端预览。
+  const [pendingRestore, setPendingRestore] = useState<File | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [selftest, setSelftest] = useState<Selftest | null>(null);
   const [acceptance, setAcceptance] = useState<Acceptance | null>(null);
   const [acceptDate, setAcceptDate] = useState("");
@@ -184,10 +195,39 @@ export function SourcesPage({ data, restoreMsg, onRestore }: {
           <label className="ml-12">
             恢复备份：
             <input type="file" accept=".db" onChange={(e) => {
-              const f = e.target.files?.[0]; if (f) onRestore(f); }} />
+              const f = e.target.files?.[0];
+              // 清空 value，取消后重选同一文件也能再次触发。
+              e.target.value = "";
+              if (f) setPendingRestore(f);
+            }} />
           </label>
           {restoreMsg && <span className="muted ml-8">{restoreMsg}</span>}
         </div>
+        {pendingRestore && (
+          <div className="mt-8" role="alert">
+            <div>
+              待恢复文件：{pendingRestore.name} ·{" "}
+              {fmtBytes(pendingRestore.size)} · 修改于{" "}
+              {new Date(pendingRestore.lastModified).toLocaleString()}
+            </div>
+            <div className="muted">
+              尚未上传。后端暂无恢复预览接口，确认后才会提交并由
+              服务端校验完整性与表结构；校验通过将覆盖当前数据库
+              （笔记/设置/自选/事件）。取消则不做任何写入。
+            </div>
+            <button className="mt-8" disabled={restoring}
+              onClick={async () => {
+                setRestoring(true);
+                try { await onRestore(pendingRestore); }
+                finally {
+                  setRestoring(false);
+                  setPendingRestore(null);
+                }
+              }}>确认恢复</button>
+            <button className="ml-8" disabled={restoring}
+              onClick={() => setPendingRestore(null)}>取消</button>
+          </div>
+        )}
       </section>
     </>
   );

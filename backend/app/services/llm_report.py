@@ -457,6 +457,33 @@ def validate_llm_content(content, card):
     content = str(content)
     card = card or {}
     errors = []
+    # Conclusion consistency (2026-12-10): the LLM report shares the
+    # card's single conclusion. A red-line / observe-only / weak
+    # conclusion may not be upgraded by LLM prose into adding after
+    # confirmation etc.; contradiction falls back to the rule report.
+    # Explicitly negated mentions （不给左侧分批…) are not upgrades.
+    _conclusion = card_svc.shared_conclusion(card)
+    _code = _conclusion["code"]
+    if _code in ("red_avoid", "observe_only", "weak_avoid", "no_data"):
+        _banned = ["左侧分批", "右侧趋势跟随", "确认了再谈", "加不加",
+                   "加仓", "建仓", "买入", "抄底"]
+        if _code in ("red_avoid", "weak_avoid", "no_data"):
+            _banned += ["纳入观察", "加码"]
+        if _code in ("red_avoid", "no_data"):
+            _banned += ["轻仓", "回踩低吸"]
+        _cleaned = re.sub(
+            r"(?:不给|严禁|不得|不要|禁止|不)[^，。；\n]{0,4}?"
+            r"(?:左侧分批|右侧趋势跟随|确认了再谈|加不加|加仓|加码|"
+            r"纳入观察|轻仓|建仓|买入|抄底|回踩低吸)",
+            "", content)
+        for _phrase in _banned:
+            if _phrase in _cleaned:
+                errors.append(
+                    f"结论与共用结论矛盾:{_phrase}"
+                    f"（{_conclusion['verdict']}）")
+        if _code == "red_avoid" and "彻底回避" not in content:
+            errors.append(
+                f"结论缺失:未写明{_conclusion['verdict']}")
     evidence_ids = {f"f{int(str(e['id'])[1:])}"
                     for e in card.get("evidence") or []
                     if isinstance(e, dict)

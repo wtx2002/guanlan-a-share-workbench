@@ -5,7 +5,7 @@ import queue
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .. import database
 from ..services import acceptance as acceptance_svc
@@ -167,7 +167,46 @@ def evaluate_alerts():
 
 @router.get("/api/v1/system/selftest")
 def system_selftest():
-    return ops_svc.selftest(state)
+    # Diagnostics body unchanged, but a dead database is not a
+    # 200: Docker HEALTHCHECK / CI smoke use curl -f and must
+    # fail when the app is unusable. Other degradations (stale
+    # quotes off-hours, one source down, collector disabled in
+    # smoke) stay 200 so the sources page can show the detail.
+    result = ops_svc.selftest(state)
+    status = 200 if result["gate"]["ready"] else 503
+    return JSONResponse(result, status_code=status)
+
+
+@router.get("/api/v1/system/live")
+def system_live():
+    """Liveness only: the process answers. Touches no database,
+    so a dead DB never masquerades as a dead process (and vice
+    versa)."""
+    return {"ok": True, "live": True,
+            "collector_role": state.collector_role,
+            "collecting": bool(state.collecting)}
+
+
+@router.get("/api/v1/system/ready")
+def system_ready():
+    """Readiness: app usable (database ok). 503 blocks release /
+    marks the container unhealthy; quote freshness is reported
+    in the body but judged separately by /system/gate, so
+    off-hours stale quotes never flap the healthcheck."""
+    gate = ops_svc.release_gate(state)
+    body = {**gate, "ok": gate["ready"]}
+    return JSONResponse(body, status_code=200 if gate["ready"] else 503)
+
+
+@router.get("/api/v1/system/gate")
+def system_gate():
+    """Release gate: ready AND (fresh quotes when required).
+    503 when blocked; body names the blocking checks. Off-hours
+    / holidays do not require fresh quotes; an explicitly
+    disabled collector (CI smoke) waives freshness with the
+    waiver stated in the body."""
+    gate = ops_svc.release_gate(state)
+    return JSONResponse(gate, status_code=200 if gate["ok"] else 503)
 
 
 @router.get("/api/v1/system/acceptance")

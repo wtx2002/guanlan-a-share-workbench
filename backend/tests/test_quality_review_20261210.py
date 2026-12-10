@@ -542,6 +542,9 @@ def test_backup_restore_api_status_and_temp_cleanup(tmp_path, monkeypatch):
     assert set(glob.glob(pattern)) == before  # 临时文件回收
 
 
+# 子进程各自允许 300s（生成+恢复 256MiB），单测超时须覆盖两者，
+# 否则慢速 Windows CI 运行器上 pytest-timeout 的 120s 先杀测试。
+@pytest.mark.timeout(660)
 def test_large_backup_restore_memory_bounded():
     """256MiB 合成备份恢复，峰值内存增量 <128MiB。
 
@@ -618,7 +621,8 @@ print(f"DELTA_BYTES={after-before} TITLES={titles}")
         gen = subprocess.run(
             [sys.executable, "-c", gen_script,
              os.path.abspath(backend_dir), work],
-            capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True, encoding="utf-8",
+             errors="replace", timeout=300)
         assert gen.returncode == 0, gen.stderr[-2000:]
         gen_out = gen.stdout.strip()
         path = gen_out.split("PATH=")[1].split()[0]
@@ -626,7 +630,8 @@ print(f"DELTA_BYTES={after-before} TITLES={titles}")
         proc = subprocess.run(
             [sys.executable, "-c", restore_script,
              os.path.abspath(backend_dir), work, path],
-            capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True, encoding="utf-8",
+             errors="replace", timeout=300)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     assert proc.returncode == 0, proc.stderr[-2000:]

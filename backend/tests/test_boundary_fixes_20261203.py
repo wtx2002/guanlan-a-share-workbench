@@ -135,7 +135,8 @@ def test_default_entry_loads_same_time_baseline(tmp_path, monkeypatch):
     database.save_market_snapshot(
         "base-1202", "2026-12-02 15:00:00",
         [_stock(amount=6e8, quote_time="2026-12-02 15:00:00")],
-        sectors={}, snapshot={"ok": True, "snapshot_id": "base-1202"})
+        sectors={}, snapshot={"ok": True, "snapshot_id": "base-1202"},
+        collected_at="2026-12-02 15:00:00")
     monkeypatch.setattr(ai.news_src, "fetch_all_news",
                         lambda min_score=0: ([], {}))
     monkeypatch.setattr(

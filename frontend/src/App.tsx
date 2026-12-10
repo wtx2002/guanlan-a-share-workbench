@@ -45,6 +45,39 @@ const SectorBarChart = lazyPage(() => import("./charts"), "SectorBarChart");
 const KlineChart = lazyPage(() => import("./charts"), "KlineChart");
 const IntradayChart = lazyPage(() => import("./charts"), "IntradayChart");
 
+// SSE 缓存与轮询结果合并：先去重、按时间倒序、再截断。
+// 不能先拼缓存再 slice——缓存攒满 50 条旧推送时，断线期间
+// 轮询捞回的新消息会被排在 50 名之后直接截掉。
+export function mergeAnomalies(live: Anomaly[], polled: Anomaly[],
+                               limit = 50): Anomaly[] {
+  const seen = new Set<string>();
+  return [...live, ...polled]
+    .filter((a) => {
+      const key = `${a.code}|${a.kind}|${a.ts}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((x, y) => (y.ts ?? 0) - (x.ts ?? 0))
+    .slice(0, limit);
+}
+
+export function mergeNews(live: NewsItem[], polled: NewsItem[],
+                          limit = 50): NewsItem[] {
+  const seen = new Set<string>();
+  return [...live, ...polled]
+    .filter((n) => {
+      const key = n.hash ?? `${n.time}|${n.text}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    // time 后端已归一化为 "YYYY-MM-DD HH:MM:SS"，字典序即时间序；
+    // sort 稳定，同刻保持原有先后（推送在前）。
+    .sort((x, y) => (x.time < y.time ? 1 : x.time > y.time ? -1 : 0))
+    .slice(0, limit);
+}
+
 export default function App() {
   const [tab, setTab, routeSymbol, openStockRoute] = useHashRoute();
   const [sseLive, setSseLive] = useState(false);
@@ -348,11 +381,9 @@ export default function App() {
               <div className="card">
                 <h3>{downside ? "异动榜（含下跌）" : "上升异动榜（只报上升）"}</h3>
                 <table><tbody>
-                  {[...liveAnomalies, ...(anomalies.data?.items ?? [])]
-                    .filter((a, i, arr) => arr.findIndex(
-                      (x) => x.code === a.code && x.kind === a.kind
-                        && x.ts === a.ts) === i)
-                    .slice(0, 50).map((a: Anomaly, i: number) => (
+                  {mergeAnomalies(liveAnomalies,
+                      anomalies.data?.items ?? [])
+                    .map((a: Anomaly, i: number) => (
                     <tr key={i} onClick={() => a.code && openByCode(a.code)}
                       style={a.code ? { cursor: "pointer" } : undefined}>
                       <td><span className="tag">{KIND_LABEL[a.kind] ?? a.kind}</span>
@@ -383,11 +414,8 @@ export default function App() {
               </div>
               <div className="card">
                 <h3>利好新闻流（含公告/公司回复/传闻/舆情）</h3>
-                {[...liveNews, ...(events.data?.items ?? [])]
-                  .filter((n, i, arr) => arr.findIndex(
-                    (x) => (x.hash ?? `${x.time}|${x.text}`)
-                      === (n.hash ?? `${n.time}|${n.text}`)) === i)
-                  .slice(0, 50).map((n: NewsItem, i: number) => (
+                {mergeNews(liveNews, events.data?.items ?? [])
+                  .map((n: NewsItem, i: number) => (
                   <div className="news-item" key={i}>
                     <span className="muted">{n.time} · {SOURCE_LABEL[n.source] ?? n.source} · 分{n.score}</span>
                     {n.credibility && (

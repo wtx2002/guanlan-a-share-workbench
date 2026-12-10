@@ -11,6 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .. import database
+from . import snapshot as snap
 
 TZ = ZoneInfo("Asia/Shanghai")
 DIRECTIONS = ("down", "up")
@@ -19,7 +20,7 @@ _ALIASES = {"down": "down", "up": "up", "跌破": "down", "突破": "up",
 DISCLAIMER = "价格预警只提醒，不自动下单、不构成买卖指令。"
 MODES = ("touch", "cross")  # 触及 / 穿越
 _prev_price = {}  # code -> last evaluated price (for cross mode)
-MAX_QUOTE_AGE_S = 900
+MAX_QUOTE_AGE_S = snap.MAX_QUOTE_AGE_S
 
 
 def normalize_direction(value):
@@ -108,30 +109,42 @@ def remove(alert_id):
     return database.delete_price_alert(alert_id)
 
 
+def _fresh_price(stocks, code, now_dt):
+    """(price, quote_time_iso) only if THIS stock's own quote is
+    fresh; (None, None) for stale / no-time / future / explicitly
+    suspended quotes. The batch quote_time (newest quote in the
+    snapshot) never vouches for an individual stock."""
+    quote = (stocks or {}).get(code) or {}
+    if snap.quote_freshness(quote, now_dt) != "fresh":
+        return None, None
+    price = _price_of(stocks, code)
+    if price is None:
+        return None, None
+    qt = snap.parse_quote_time(quote.get("quote_time"))
+    return price, qt.isoformat() if qt else None
+
+
 def evaluate(stocks, now_ts=None, snapshot_id=None, quote_time=None):
     """判定未触发预警；只触发一次。返回本次新触发的预警列表。
 
-    Only the collector (fresh validated snapshot) should call this;
-    GET listing is read-only. Stale quote_time (>15min old) never
-    triggers. touch=触及价位，cross=从另一侧穿越价位。"""
+    Only the collector (validated snapshot) should call this; GET
+    listing is read-only. Freshness is per stock: a quote whose
+    own quote_time is stale (>15min), missing/unparseable, far in
+    the future, or explicitly suspended never triggers and never
+    updates the cross-mode baseline, however fresh the batch's
+    newest quote (`quote_time`, kept only as an extra whole-batch
+    stale guard) is. touch=触及价位，cross=从另一侧穿越价位。"""
     now_ts = int(now_ts or time.time())
+    now_dt = datetime.fromtimestamp(now_ts, TZ)
     if quote_time:
-        try:
-            qt = datetime.strptime(str(quote_time)[:19],
-                                   "%Y-%m-%dT%H:%M:%S").replace(tzinfo=TZ)
-        except ValueError:
-            try:
-                qt = datetime.strptime(str(quote_time)[:19],
-                                       "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
-            except ValueError:
-                qt = None
+        qt = snap.parse_quote_time(quote_time)
         if qt and now_ts - qt.timestamp() > MAX_QUOTE_AGE_S:
             return []
     triggered = []
     for row in database.list_price_alerts(include_triggered=False):
         if not row["active"]:
             continue
-        price = _price_of(stocks, row["code"])
+        price, stock_quote_time = _fresh_price(stocks, row["code"], now_dt)
         if price is None:
             continue
         prev = _prev_price.get(row["code"])
@@ -145,15 +158,17 @@ def evaluate(stocks, now_ts=None, snapshot_id=None, quote_time=None):
                    else price >= row["price"])
         if hit and database.mark_alert_triggered(
                 row["id"], now_ts, price, snapshot_id=snapshot_id,
-                quote_time=quote_time):
+                quote_time=stock_quote_time):
             row = {**row, "triggered_at": now_ts,
                    "triggered_price": price,
                    "triggered_snapshot_id": snapshot_id,
-                   "triggered_quote_time": quote_time}
+                   "triggered_quote_time": stock_quote_time}
             triggered.append(serialize(row, price))
+    # Cross baseline moves only on a fresh quote for that stock;
+    # a stale/no-time round leaves the previous baseline intact.
     for code in {r["code"] for r in
                  database.list_price_alerts(include_triggered=False)}:
-        price = _price_of(stocks, code)
+        price, _ = _fresh_price(stocks, code, now_dt)
         if price is not None:
             _prev_price[code] = price
     return triggered

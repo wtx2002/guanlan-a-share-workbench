@@ -83,7 +83,109 @@ def _fmt_amount(value):
         return "无数据"
 
 
-def build_payload(state, kind, now=None):
+def _default_news_status(state, news, now):
+    """News status when no pre-freeze refresh ran (postclose or a
+    direct build_payload call). An empty list here is explicitly
+    NOT 'no new messages': without a fetch attempt the two cannot
+    be told apart (2026-12-10 review)."""
+    recorded = getattr(state, "news_status", None)
+    if isinstance(recorded, dict) and recorded.get("state"):
+        return dict(recorded)
+    return {
+        "state": "not_refreshed" if news else "unknown_empty",
+        "label": ("未在冻结前补采（沿用内存快讯）" if news else
+                  "快讯为空且未补采，无法判定是没新消息还是抓取失败"),
+        "refresh_attempted": False,
+        "count": len(news),
+        "news_updated_at": getattr(state, "news_updated_at", None),
+        "checked_at": now.isoformat(timespec="seconds"),
+        "errors": {},
+    }
+
+
+def _refresh_news(state, now, news_fetcher=None):
+    """One pre-freeze news fetch for the preopen briefing.
+
+    Merges fetched items into state.news (first-seen stamped and
+    persisted like the collector loop) and returns a status dict
+    distinguishing ok / no_new_messages / partial_fetch_failed /
+    fetch_failed. A failed fetch keeps the previous items and is
+    never reported as 'no new messages'."""
+    fetcher = news_fetcher
+    if fetcher is None:
+        from ..sources.news import fetch_all_news
+        fetcher = fetch_all_news
+    checked_at = now.isoformat(timespec="seconds")
+    try:
+        items, errors = fetcher()
+    except Exception as e:  # fetch failure != no news
+        logger.warning("preopen news refresh failed", exc_info=True)
+        return {"state": "fetch_failed",
+                "label": "新闻补采失败（不能判定没新消息）",
+                "refresh_attempted": True, "count": len(state.news),
+                "new_count": 0, "checked_at": checked_at,
+                "news_updated_at": getattr(
+                    state, "news_updated_at", None),
+                "errors": {"all": f"{type(e).__name__}: {e}"}}
+    items = list(items or [])
+    errors = dict(errors or {})
+    # Mirror the collector: every channel down (>=9 errors, no
+    # items) is a fetch failure; partial errors with no items
+    # cannot prove there was no news either.
+    if not items and len(errors) >= 9:
+        return {"state": "fetch_failed",
+                "label": "新闻补采失败（全部渠道不可用，"
+                         "不能判定没新消息）",
+                "refresh_attempted": True, "count": len(state.news),
+                "new_count": 0, "checked_at": checked_at,
+                "news_updated_at": getattr(
+                    state, "news_updated_at", None),
+                "errors": errors}
+    if not items and errors:
+        return {"state": "partial_fetch_failed",
+                "label": "新闻补采部分渠道失败且无新条目，"
+                         "不确定是否没新消息",
+                "refresh_attempted": True, "count": len(state.news),
+                "new_count": 0, "checked_at": checked_at,
+                "news_updated_at": getattr(
+                    state, "news_updated_at", None),
+                "errors": errors}
+    now_ts = int(now.timestamp())
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    fetched = []
+    for raw in items:
+        item = dict(raw)
+        item["first_seen_at"] = (
+            database.news_first_seen(item.get("hash"))
+            or item.get("first_seen_at") or now_str)
+        database.save_news(now_ts, item)
+        fetched.append(item)
+    with state.lock:
+        def key(n):
+            return n.get("hash") or (n.get("time"), n.get("text"))
+        known = {key(n) for n in state.news}
+        fresh = [n for n in fetched if key(n) not in known]
+        merged = fresh + list(state.news)
+        merged.sort(key=lambda n: n.get("time", ""), reverse=True)
+        state.news = merged[:100]
+        state.news_updated_at = now.isoformat(timespec="seconds")
+        count = len(state.news)
+    if not items:
+        state_name, label = "no_new_messages", \
+            "新闻补采成功，没新消息"
+    elif errors:
+        state_name, label = "ok_partial", \
+            "新闻补采成功（部分渠道失败）"
+    else:
+        state_name, label = "ok", "新闻补采成功"
+    return {"state": state_name, "label": label,
+            "refresh_attempted": True, "count": count,
+            "new_count": len(fresh), "checked_at": checked_at,
+            "news_updated_at": state.news_updated_at,
+            "errors": errors}
+
+
+def build_payload(state, kind, now=None, news_status=None):
     """Snapshot payload from live state + DB. Read-only."""
     now = now or datetime.now(TZ)
     with state.lock:
@@ -114,6 +216,13 @@ def build_payload(state, kind, now=None):
         risk_notes.append("指数无数据（采集未就绪）")
     if not summary.get("valid_count"):
         risk_notes.append("全市场宽度无数据（非交易时段或采集未就绪）")
+    if news_status is None:
+        news_status = _default_news_status(state, news, now)
+    if news_status.get("state") in ("fetch_failed",
+                                    "partial_fetch_failed",
+                                    "unknown_empty"):
+        risk_notes.append(
+            f"快讯状态：{news_status.get('label')}")
     return {
         "kind": kind, "label": LABELS.get(kind, kind),
         "date": now.date().isoformat(),
@@ -123,12 +232,14 @@ def build_payload(state, kind, now=None):
         "watchlist": watchlist,
         "anomalies": anomalies,
         "news": [{"time": n.get("time"), "text": n.get("text"),
+                  "first_seen_at": n.get("first_seen_at") or "",
                   "source": n.get("source"),
                   "credibility": n.get("credibility"),
                   "label": ("传闻未证实"
                             if n.get("credibility")
                             == "rumor_unverified" else None)}
                  for n in news],
+        "news_status": news_status,
         "risk_notes": risk_notes,
         "basis": "免费公开源快照；传闻未证实、澄清不作利好；"
                  "资金/量价为统计推断非真实账户",
@@ -160,6 +271,9 @@ def render_text(payload):
             f"{w['name'] or w['code']} "
             + (f"{w['pct']}%" if w.get("pct") is not None
                else "无实时行情") for w in watch))
+    news_status = payload.get("news_status") or {}
+    if news_status.get("label"):
+        lines.append(f"快讯状态：{news_status['label']}")
     for n in (payload.get("news") or [])[:5]:
         tag = f"[{n['label']}]" if n.get("label") else ""
         lines.append(f"快讯{tag}：{str(n.get('text') or '')[:80]}")
@@ -171,13 +285,22 @@ def render_text(payload):
     return "\n".join(lines)
 
 
-def generate(state, kind, now=None, push=True):
+def generate(state, kind, now=None, push=True, news_fetcher=None):
     """Build, lock (store+hash) and optionally push one briefing.
 
-    Returns the stored record, or None when today's briefing of
-    this kind already exists (idempotent scheduler)."""
+    The preopen briefing refreshes news once before freezing, so
+    its locked payload distinguishes 'no new messages' from a
+    fetch failure. Returns the stored record, or None when
+    today's briefing of this kind already exists (idempotent
+    scheduler; no refresh is attempted then)."""
     now = now or datetime.now(TZ)
-    payload = build_payload(state, kind, now=now)
+    if database.get_briefing_by_day(
+            now.date().isoformat(), kind) is not None:
+        return None
+    news_status = (_refresh_news(state, now, news_fetcher)
+                   if kind == "preopen" else None)
+    payload = build_payload(state, kind, now=now,
+                            news_status=news_status)
     digest = content_hash(payload)
     row_id = database.save_briefing(
         payload["date"], kind, payload["generated_at"], payload,
@@ -194,12 +317,13 @@ def generate(state, kind, now=None, push=True):
     return record
 
 
-def run_due(state, now=None):
+def run_due(state, now=None, news_fetcher=None):
     """Generate every due briefing; failures never propagate."""
     out = []
     for kind in due_kinds(now):
         try:
-            record = generate(state, kind, now=now)
+            record = generate(state, kind, now=now,
+                              news_fetcher=news_fetcher)
             if record:
                 out.append(record)
         except Exception:
