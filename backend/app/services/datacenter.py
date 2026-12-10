@@ -35,6 +35,7 @@ _board_cache = {"at": 0.0, "mapping": {}, "report_date": None, "error": None}
 _fin_cache = {}
 BOARD_TTL = 7 * 86400
 FIN_TTL = 3600
+FIN_CACHE_MAX_ENTRIES = 64  # 批量财报缓存容量上限
 
 
 def fetch_report(report, filt="", sort="", sort_type=1, page=1,
@@ -191,6 +192,7 @@ def financial_summaries(codes, as_of=None, with_balance=False):
     with _lock:
         hit = _fin_cache.get(key)
         if hit and time.time() - hit[0] < FIN_TTL:
+            _fin_cache[key] = _fin_cache.pop(key)  # 最近使用
             return hit[1], {**hit[2], "cached": True}
     summaries, errors = {}, []
     since = ((date.fromisoformat(str(as_of)[:10]) if as_of
@@ -268,7 +270,10 @@ def financial_summaries(codes, as_of=None, with_balance=False):
             "found": len(summaries), "errors": errors,
             "as_of": str(as_of)[:10] if as_of else None}
     with _lock:
+        _fin_cache.pop(key, None)
         _fin_cache[key] = (time.time(), summaries, meta)
+        while len(_fin_cache) > FIN_CACHE_MAX_ENTRIES:
+            _fin_cache.pop(next(iter(_fin_cache)))
     return summaries, meta
 
 

@@ -53,23 +53,32 @@ def selftest(state, now_ts=None):
         checks.append({"name": "database", "ok": False,
                        "detail": f"{type(e).__name__}: {e}", "counts": {}})
 
-    updated_ts = _parse_iso(state.updated_at)
-    if updated_ts is None:
+    # 新鲜度看源报价时间，不看本地采集时间：刚采集到昨天的
+    # 报价仍是陈旧行情。采集中缺源时间报未知，不假绿。
+    quote_ts = _parse_iso(getattr(state, "quote_time", None))
+    if quote_ts is None:
         checks.append({
             "name": "quotes_freshness", "ok": not state.collecting,
-            "detail": "无行情快照" + ("" if state.collecting
-                                      else "（非采集时段，正常）"),
-            "age_secs": None, "stock_count": len(state.stocks)})
+            "detail": ("源报价时间未知（空缺），新鲜度无法确认"
+                       if state.collecting else
+                       "无行情快照（非采集时段，正常）"),
+            "age_secs": None, "stock_count": len(state.stocks),
+            "quote_time": getattr(state, "quote_time", None),
+            "collected_at": getattr(state, "collected_at", None)
+            or state.updated_at})
     else:
-        age = max(0, int(now_ts - updated_ts))
+        age = max(0, int(now_ts - quote_ts))
         fresh = age <= FRESH_SECS
         checks.append({
             "name": "quotes_freshness",
             "ok": fresh or not state.collecting,
-            "detail": f"最新行情 {age} 秒前 · {state.updated_at}"
+            "detail": f"源报价 {age} 秒前 · {state.quote_time}"
                       + ("" if fresh or state.collecting
                          else "（非采集时段，正常）"),
-            "age_secs": age, "stock_count": len(state.stocks)})
+            "age_secs": age, "stock_count": len(state.stocks),
+            "quote_time": state.quote_time,
+            "collected_at": getattr(state, "collected_at", None)
+            or state.updated_at})
 
     role = state.collector_role
     checks.append({

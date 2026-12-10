@@ -94,8 +94,32 @@ def summarize(date, rounds=None, interval_secs=None):
         same_session = (t1.hour < 12) == (t2.hour < 12)
         if same_session:
             gaps.append((t2 - t1).total_seconds())
-    completeness = (round(min(1.0, len(ok_rounds) / expected), 4)
+    # 完整度按交易时段内的成功时槽去重：同一时槽重复成功、
+    # 时段外轮次都不多算。收盘确认看源报价时间是否已到当日
+    # 15:00，15:00后请求到收盘前旧价不算取得收盘报价。
+    interval = int(interval_secs or config.MARKET_INTERVAL or 15)
+    covered_slots = set()
+    for r in ok_rounds:
+        started = _parse(r.get("started_at"))
+        if not started or started.date().isoformat() != date:
+            continue
+        seconds = (started.hour * 3600 + started.minute * 60
+                   + started.second)
+        for session, (start_s, end_s) in enumerate(
+                ((9 * 3600 + 1800, 11 * 3600 + 1800),
+                 (13 * 3600, 15 * 3600))):
+            offset = seconds - start_s
+            if 0 <= offset < end_s - start_s:
+                covered_slots.add(
+                    (session, int(offset // max(1, interval))))
+    completeness = (round(min(1.0, len(covered_slots) / expected), 4)
                     if expected else None)
+    close_quote_times = []
+    for r in ok_rounds:
+        qt = _parse(r.get("quote_time"))
+        if qt and qt.date().isoformat() == date and qt >= _at(15, 0):
+            close_quote_times.append(qt)
+    close_confirmed = bool(close_quote_times)
     # Resilience audit derived from recorded rounds: circuit-open
     # rejections, fallback use, failure streaks and fail->ok
     # self-healing recoveries (with time to recover).
@@ -147,6 +171,11 @@ def summarize(date, rounds=None, interval_secs=None):
         "success_rate": (round(len(ok_rounds) / len(rounds), 4)
                          if rounds else None),
         "completeness_rate": completeness,
+        "covered_slots": len(covered_slots),
+        "close_confirmed": close_confirmed,
+        "close_quote_time": (
+            max(close_quote_times).isoformat(timespec="seconds")
+            if close_quote_times else None),
         "paginated_fallback_count": len(fallbacks),
         "fallback_reasons": sorted({
             r.get("fallback_reason") for r in fallbacks
@@ -186,14 +215,16 @@ def summarize(date, rounds=None, interval_secs=None):
         "sample_progress": sample_progress(),
         "verdict": (
             "insufficient_data" if not rounds else
-            "complete_day" if completeness is not None
-            and completeness >= 0.95 and close_last else
+            "complete_day" if is_session and completeness is not None
+            and completeness >= 0.95 and close_confirmed else
             "partial_day"),
         "errors": [r.get("error") for r in failed
                    if r.get("error")][:20],
         "method": (
             "expected_rounds = 240 trading minutes / poll interval; "
-            "completeness = ok rounds / expected (capped at 1); "
+            "completeness = distinct successful in-session slots / "
+            "expected (capped at 1); complete_day also requires a "
+            "same-day source quote_time at/after 15:00; "
             "quote_lag = collected_at - quote_time of the validated "
             "snapshot; fallback = batch path failed/rejected and "
             "paginated listing used; lunch_resume = first ok round "
@@ -226,12 +257,13 @@ def sample_progress(target_days=20):
     """20+ trading-day accumulation progress; no weight tuning
     is advised before the target is reached."""
     counts = database.sample_progress()
-    days = min(counts["picks_snapshot_days"],
-               counts["sentiment_days"])
+    # 两表同日都有才算积累一天；各存一天但日期不同不算。
+    days = counts.get("overlap_days", 0)
     return {**counts, "target_days": target_days,
             "accumulated_days": days,
             "remaining_days": max(0, target_days - days),
             "ready_for_weight_review": days >= target_days,
-            "note": ("样本未满20个交易日，不调权"
+            "note": ("样本未满20个交易日，不调权；此数只说明"
+                     "榜单与情绪档案同日齐全，不说明收益已成熟"
                      if days < target_days else
                      "样本已满20个交易日，可复核调权（仍须看超额与覆盖）")}

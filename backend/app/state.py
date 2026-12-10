@@ -22,6 +22,8 @@ def apply_saved_summary(saved):
         return
     state.indices = saved.get("indices") or state.indices
     state.updated_at = saved.get("updated_at") or state.updated_at
+    state.quote_time = saved.get("quote_time") or state.quote_time
+    state.collected_at = saved.get("collected_at") or state.collected_at
     state.summary_override = {
         k: saved[k] for k in ("stock_count", "valid_count", "up", "down",
                               "flat", "total_amount", "median_pct",

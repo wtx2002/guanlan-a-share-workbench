@@ -39,31 +39,53 @@ def _ttm_eps(rows_by_period, report_date):
     return a + eps - p
 
 
+def _valid_day(value):
+    day = str(value or "")[:10]
+    try:
+        from datetime import date
+        date.fromisoformat(day)
+    except ValueError:
+        return None
+    return day if len(day) == 10 else None
+
+
 def percentile_series(bars, fin_rows):
-    """Pure core: bars [{date, raw_close|close}], fin_rows main-finance
+    """Pure core: bars [{date, raw_close}], fin_rows main-finance
     rows with REPORT_DATE/NOTICE_DATE/EPSJB/BPS. Returns PE/PB series
-    stats with sample counts and date range."""
-    fin = sorted(fin_rows or [],
-                 key=lambda r: str(r.get("NOTICE_DATE") or ""))
-    by_period = {str(r.get("REPORT_DATE") or "")[:10]: r for r in fin}
+    stats with sample counts and date range.
+
+    按披露日推进当时已知的财报：旧报告期后来更正，只更新该期，
+    不替换最新一期，也不回改更正披露前的历史估值。无有效披露日
+    的财报不计；只有前复权价、缺原始价的日子不计，不混价。"""
+    fin = []
+    for row in fin_rows or []:
+        notice = _valid_day(row.get("NOTICE_DATE"))
+        period = _valid_day(row.get("REPORT_DATE"))
+        if notice and period:
+            fin.append((notice, period, row))
+    fin.sort(key=lambda item: item[0])
+    known_by_period = {}
     pe_values, pb_values, pe_dates, pb_dates = [], [], [], []
     idx = 0
-    current = None
     for bar in sorted(bars or [], key=lambda b: str(b.get("date"))):
-        day = str(bar.get("date") or "")[:10]
-        while idx < len(fin) and str(
-                fin[idx].get("NOTICE_DATE") or "")[:10] <= day:
-            current = fin[idx]
+        day = _valid_day(bar.get("date"))
+        if not day:
+            continue
+        while idx < len(fin) and fin[idx][0] <= day:
+            known_by_period[fin[idx][1]] = fin[idx][2]
             idx += 1
-        price = _n(bar.get("raw_close") or bar.get("close"))
-        if not current or not price or price <= 0:
+        if not known_by_period:
+            continue
+        current_period = max(known_by_period)
+        current = known_by_period[current_period]
+        price = _n(bar.get("raw_close"))
+        if not price or price <= 0:
             continue
         bps = _n(current.get("BPS"))
         if bps and bps > 0:
             pb_values.append(price / bps)
             pb_dates.append(day)
-        ttm = _ttm_eps(by_period,
-                       str(current.get("REPORT_DATE") or "")[:10])
+        ttm = _ttm_eps(known_by_period, current_period)
         if ttm and ttm > 0:
             pe_values.append(price / ttm)
             pe_dates.append(day)

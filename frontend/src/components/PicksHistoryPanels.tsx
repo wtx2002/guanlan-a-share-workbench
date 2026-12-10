@@ -216,22 +216,28 @@ export function PicksHistoryPanels() {
               : <div className="muted">
                   样本不足，无结论（需每期限至少
                   {validation.min_cohorts} 个可用队列）</div>}
-            <table><thead><tr><th>期限</th><th>评分净超额</th>
-              <th>纯涨幅净超额</th><th>差(pp)</th><th>覆盖率</th>
+            <table><thead><tr><th>期限</th><th>评分净超额（配对）</th>
+              <th>纯涨幅净超额（配对）</th><th>差(pp)</th>
+              <th>配对天数</th><th>覆盖率</th>
               <th>基准收益</th></tr></thead>
               <tbody>
                 {HORIZONS.map((h) => {
                   const e = validation.horizons[h];
                   if (!e) return null;
+                  const paired = e.paired_cohorts;
                   return (
                     <tr key={h}><td>{h}日
                       {e.status !== "ok" ? "（样本不足）" : ""}</td>
-                      <td>{fmtPct(e.score.avg_net_relative_return_pct)}</td>
-                      <td>{fmtPct(
-                        e.pct_only.avg_net_relative_return_pct)}</td>
+                      <td>{fmtPct(paired
+                        ? paired.score_avg_net_relative_return_pct
+                        : e.score.avg_net_relative_return_pct)}</td>
+                      <td>{fmtPct(paired
+                        ? paired.pct_only_avg_net_relative_return_pct
+                        : e.pct_only.avg_net_relative_return_pct)}</td>
                       <td>{e.score_minus_pct_net_relative_pp == null
                         ? "缺失"
                         : e.score_minus_pct_net_relative_pp}</td>
+                      <td>{paired ? paired.days : "缺失"}</td>
                       <td>{e.score.coverage == null ? "缺失"
                         : `${(e.score.coverage * 100).toFixed(0)}%`}</td>
                       <td>{fmtPct(e.score.benchmark_return_pct)}</td>

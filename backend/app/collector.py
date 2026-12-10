@@ -435,6 +435,8 @@ class Collector:
                 logger.warning("sentiment record failed", exc_info=True)
         database.save_state("market_summary", {
             **summary, "updated_at": self.state.updated_at,
+            "quote_time": self.state.quote_time,
+            "collected_at": self.state.collected_at,
             "indices": indices})
         # 历史回放落库：校验通过并已发布后节流保存（约每分钟一份）。
         if not stale_quote_day:

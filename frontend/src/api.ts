@@ -470,6 +470,10 @@ export interface ScoreValidation {
   limitations: string[];
   horizons: Record<string, { horizon_days: number; status: string;
     score: ScoreValidationSide; pct_only: ScoreValidationSide;
+    paired_cohorts?: { days: number; dates: string[];
+      score_avg_net_relative_return_pct: number | null;
+      pct_only_avg_net_relative_return_pct: number | null;
+      score_minus_pct_net_relative_pp: number | null };
     score_minus_pct_net_relative_pp: number | null }>;
 }
 export interface Selftest {
@@ -495,7 +499,8 @@ export interface Acceptance {
     note: string };
   verdict?: string;
   sample_progress?: { picks_snapshot_days: number;
-    sentiment_days: number; closed_positions: number;
+    sentiment_days: number; overlap_days?: number;
+    closed_positions: number;
     target_days: number; accumulated_days: number;
     remaining_days: number; ready_for_weight_review: boolean;
     note: string };

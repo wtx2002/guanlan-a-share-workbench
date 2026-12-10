@@ -377,6 +377,10 @@ def test_discipline_trailing_lock(tmp_path):
 
 # ---- API ----
 def test_gaps_api(monkeypatch, tmp_path):
+    # TestClient 启动走 lifespan，会按 config.DB_PATH 初始化；
+    # 必须让真正启动的应用也用 tmp_path，否则重复运行会读到
+    # 固定测试库里的旧自选，结果不稳定。
+    monkeypatch.setattr(main.config, "DB_PATH", str(tmp_path / "t.db"))
     database.init_db(str(tmp_path / "t.db"))
     monkeypatch.setattr(main.state, "stocks", {"000001": _stock()})
     monkeypatch.setattr(main.state, "sectors", {})

@@ -43,6 +43,9 @@ REPORT_HEADERS = {
 _holder_cache = {}
 _report_cache = {}
 _lock = threading.Lock()
+_inflight = {}
+_cache_stats = {"hits": 0, "coalesced": 0, "builds": 0}
+CACHE_MAX_ENTRIES = 256
 
 
 def _now():
@@ -162,21 +165,67 @@ def _fetch_holder(code, fetcher):
     return parse_holder_rows(rows, source=source)
 
 
-def _cached(cache, code, ttl, build):
-    with _lock:
-        hit = cache.get(code)
-    if hit and time.time() - hit[0] < ttl:
-        return {**hit[1], "cached": True}
+def _cached(cache, code, ttl, build, max_entries=CACHE_MAX_ENTRIES):
+    """同键并发只构建一次，其余等待共享结果；不同键仍并发。
+
+    构建失败时等待者一并释放：有过期缓存就带陈旧标签返回，
+    没有就把同一异常抛给每个等待者。缓存有容量上限，超限
+    淘汰最久未用的条目。"""
+    flight_key = (id(cache), code)
+    while True:
+        with _lock:
+            hit = cache.get(code)
+            if hit and time.time() - hit[0] < ttl:
+                cache[code] = cache.pop(code)  # 最近使用
+                _cache_stats["hits"] += 1
+                return {**hit[1], "cached": True}
+            flight = _inflight.get(flight_key)
+            if flight is None:
+                flight = {"event": threading.Event(),
+                          "data": None, "error": None}
+                _inflight[flight_key] = flight
+                _cache_stats["builds"] += 1
+                break
+            _cache_stats["coalesced"] += 1
+        flight["event"].wait()
+        if flight["data"] is not None:
+            return {**flight["data"], "cached": True}
+        if hit:
+            e = flight["error"]
+            return {**hit[1], "cached": True, "stale": True,
+                    "error": f"{type(e).__name__}: {e}"[:200]}
+        if flight["error"] is not None:
+            raise flight["error"]
+        # 构建者异常退出但没留结果时重试成为构建者，不死等。
     try:
         data = build()
     except Exception as e:  # noqa: BLE001 - labelled degradation
+        flight["error"] = e
         if hit:
             return {**hit[1], "cached": True, "stale": True,
                     "error": f"{type(e).__name__}: {e}"[:200]}
         raise
+    else:
+        flight["data"] = data
+        with _lock:
+            cache.pop(code, None)
+            cache[code] = (time.time(), data)
+            while len(cache) > max(1, int(max_entries)):
+                cache.pop(next(iter(cache)))
+        return data
+    finally:
+        with _lock:
+            if _inflight.get(flight_key) is flight:
+                del _inflight[flight_key]
+        flight["event"].set()
+
+
+def cache_stats():
     with _lock:
-        cache[code] = (time.time(), data)
-    return data
+        return {**_cache_stats,
+                "holder_entries": len(_holder_cache),
+                "report_entries": len(_report_cache),
+                "max_entries": CACHE_MAX_ENTRIES}
 
 
 def get_holder(code, fetcher=None):
@@ -298,3 +347,5 @@ def reset_caches_for_tests():
     with _lock:
         _holder_cache.clear()
         _report_cache.clear()
+        _inflight.clear()
+        _cache_stats.update(hits=0, coalesced=0, builds=0)

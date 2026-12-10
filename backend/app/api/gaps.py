@@ -54,20 +54,46 @@ def get_limit_review():
 @router.get("/api/v1/anomalies/reason-cards")
 def get_reason_cards(date_str: str = Query("", alias="date"),
                      code: str = "", limit: int = Query(50, ge=1, le=200)):
-    day = date_str or datetime.now(TZ).date().isoformat()
+    today = datetime.now(TZ).date()
+    if date_str:
+        try:
+            day_date = date.fromisoformat(date_str)
+        except ValueError:
+            raise HTTPException(
+                422, "日期格式不对，应为 YYYY-MM-DD") from None
+        if day_date.isoformat() != date_str:
+            raise HTTPException(422, "日期格式不对，应为 YYYY-MM-DD")
+    else:
+        day_date = today
+    day = day_date.isoformat()
+    is_today = day_date == today
     anomalies = database.anomaly_history(date=day, code=code, limit=1000)
-    if not anomalies:
+    if not anomalies and is_today:
+        # 实时内存只属于今天；历史无记录就明示空缺，不拿今天的
+        # 异动冒充历史日。
         with state.lock:
-            anomalies = [a for a in state.anomalies
-                         if not code or a.get("code") == code]
-    since = int((datetime.fromisoformat(day).replace(tzinfo=TZ)
-                 - timedelta(hours=72)).timestamp())
-    news = database.news_since(since)
-    if not news:
+            live = list(state.anomalies)
+        anomalies = [a for a in database.filter_day_anomalies(
+            live, day=day_date)
+            if not code or a.get("code") == code]
+    day_start = datetime(day_date.year, day_date.month, day_date.day,
+                         tzinfo=TZ)
+    # 证据窗为异动前48小时至后2小时；先限首次可见窗口再截取。
+    since = int((day_start - timedelta(hours=48)).timestamp())
+    until = int((day_start + timedelta(days=1, hours=2)).timestamp())
+    news = database.news_since(since, until=until)
+    if not news and is_today:
         with state.lock:
             news = list(state.news)
-    if anomalies:
+    if anomalies and is_today:
         board_map, meta = datacenter.board_mapping()
+    elif anomalies:
+        # 没有历史板块映射存档，不拿当前映射和当前板块行情
+        # 给历史日归因。
+        board_map, meta = {}, {
+            "ok": False, "skipped": True,
+            "error": "历史日无板块映射存档，未使用当前映射",
+            "source": "东方财富预约披露表 BOARD_NAME"}
     else:
         # No cards to attribute: fetching the full board mapping
         # (cold ~13s, 6k rows) would be pure waste. Label the skip
@@ -77,7 +103,8 @@ def get_reason_cards(date_str: str = Query("", alias="date"),
             "error": "无异动记录，未取板块映射",
             "source": "东方财富预约披露表 BOARD_NAME"}
     result = anomaly_reasons.build_cards(
-        anomalies[:1000], news, sectors=_sectors(),
+        anomalies[:1000], news,
+        sectors=_sectors() if is_today else {},
         board_map=board_map if meta.get("ok") else {})
     result["cards"] = result["cards"][:limit]
     result["date"] = day

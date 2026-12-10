@@ -154,6 +154,7 @@ def test_selftest_structure(tmp_path):
     state.collecting = True
     state.collector_role = "collector"
     state.updated_at = datetime.now(TZ).isoformat()
+    state.quote_time = state.updated_at  # 新鲜度看源报价时间
     r = ops_svc.selftest(state)
     checks = {c["name"]: c for c in r["checks"]}
     assert set(checks) == {"database", "quotes_freshness", "collector",

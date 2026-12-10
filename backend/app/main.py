@@ -28,7 +28,9 @@ async def lifespan(_app):
     # Alembic on a fresh DB can kill one of them (observed 2026-12-03).
     _init_lock = CollectorLock(config.DB_PATH + ".init.lock")
     try:
-        _init_lock.acquire(blocking=True, timeout=60)
+        if not _init_lock.acquire(blocking=True, timeout=60):
+            # 取锁超时绝不继续写库迁移，宁可启动失败。
+            raise RuntimeError("数据库初始化锁等待超时，未执行迁移")
         database.init_db(config.DB_PATH)
     finally:
         _init_lock.release()

@@ -46,6 +46,7 @@ URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _cache = {}
 _lock = threading.Lock()
 CACHE_TTL = 3600
+CACHE_MAX_ENTRIES = 128  # 财报组合缓存容量上限，超限淘汰最久未用
 
 
 def _fetch(report, code, columns, page_size=9):
@@ -616,6 +617,8 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
     now = time.time()
     with _lock:
         hit = _cache.get(cache_key)
+        if hit and not force and now - hit[0] < CACHE_TTL:
+            _cache[cache_key] = _cache.pop(cache_key)  # 最近使用
     if hit and not force and now - hit[0] < CACHE_TTL:
         # Deep-copy under no lock afterwards: concurrent callers
         # must not pop each other's _rows (diagnosis race).
@@ -708,5 +711,8 @@ def get_financial_check(code, quote=None, force=False, as_of=None):
     _with_wiring(result, result["checks"])
     result["_rows"] = rows
     with _lock:
+        _cache.pop(cache_key, None)
         _cache[cache_key] = (now, result)
+        while len(_cache) > CACHE_MAX_ENTRIES:
+            _cache.pop(next(iter(_cache)))
     return {k: v for k, v in result.items() if k != "_rows"}

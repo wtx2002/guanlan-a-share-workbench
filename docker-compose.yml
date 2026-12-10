@@ -13,7 +13,8 @@ services:
     container_name: guanlan-workbench
     restart: unless-stopped
     ports:
-      - "${GUANLAN_HOST_PORT:-8000}:8000"
+      # 默认只绑本机；局域网访问须显式设 GUANLAN_HOST_BIND=0.0.0.0
+      - "${GUANLAN_HOST_BIND:-127.0.0.1}:${GUANLAN_HOST_PORT:-8000}:8000"
     environment:
       TZ: Asia/Shanghai
       GUANLAN_DB: /data/guanlan.db

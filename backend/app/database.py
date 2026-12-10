@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -1253,9 +1254,29 @@ def _restore_max_bytes(max_bytes=None):
     return int(app_config.RESTORE_MAX_BYTES)
 
 
-def export_backup_bytes():
-    """Consistent online backup of the live DB as bytes."""
-    fd, tmp = tempfile.mkstemp(suffix=".db")
+
+def make_restore_temp(prefix="guanlan-restore-"):
+    """备份临时文件放在现库同目录：大备份不挤系统临时目录
+    （可能是小 tmpfs），且与数据卷同盘。返回 (fd, path)。"""
+    directory = (os.path.dirname(os.path.abspath(_db_path))
+                 if _db_path else None)
+    return tempfile.mkstemp(prefix=prefix, suffix=".db", dir=directory)
+
+
+def unlink_db_temp(path):
+    """删除临时库及其 wal/shm/journal 副文件。"""
+    for candidate in (path, path + "-wal", path + "-shm",
+                      path + "-journal"):
+        if os.path.exists(candidate):
+            os.unlink(candidate)
+
+
+def export_backup_file():
+    """Consistent online backup written to a temp file.
+
+    返回临时文件路径，调用方读完后负责删除。大备份不整文件
+    读进内存，下载时按块输出。"""
+    fd, tmp = make_restore_temp(prefix="guanlan-backup-")
     os.close(fd)
     try:
         with _lock:
@@ -1264,77 +1285,96 @@ def export_backup_bytes():
                 _db().backup(dest)
             finally:
                 dest.close()
+    except Exception:
+        unlink_db_temp(tmp)
+        raise
+    return tmp
+
+
+def export_backup_bytes():
+    """Consistent online backup of the live DB as bytes.
+
+    兼容旧调用；大备份请走 export_backup_file 分块下载。"""
+    tmp = export_backup_file()
+    try:
         with open(tmp, "rb") as f:
             return f.read()
     finally:
-        os.unlink(tmp)
+        unlink_db_temp(tmp)
 
 
-def validate_backup_bytes(data, max_bytes=None):
-    """Return table set if data is a healthy guanlan DB, else raise.
+def validate_backup_file(path, max_bytes=None):
+    """Return table set if the file is a healthy guanlan DB.
 
-    Phase 3 hardening: size cap before touching disk, the untrusted
-    file is opened read-only with trusted_schema=OFF (so crafted
-    schema SQL cannot run functions during inspection), and any
-    trigger/view/virtual-table in the file is rejected outright --
-    a genuine guanlan backup contains none, and a trigger would
-    otherwise execute inside the live DB after restore."""
+    按路径校验，不整文件读进内存。不可信文件只读打开且
+    trusted_schema=OFF，触发器/视图/虚拟表一律拒绝——真备份
+    里没有这些，触发器会在恢复后在现库里执行。"""
     cap = _restore_max_bytes(max_bytes)
-    if cap > 0 and len(data) > cap:
+    size = os.path.getsize(path)
+    if cap > 0 and size > cap:
         raise ValueError(
-            f"backup too large: {len(data)} bytes > cap {cap}")
-    if not data.startswith(b"SQLite format 3\x00"):
+            f"backup too large: {size} bytes > cap {cap}")
+    with open(path, "rb") as f:
+        header = f.read(16)
+    if header != b"SQLite format 3\x00":
         raise ValueError("not a SQLite database file")
-    fd, tmp = tempfile.mkstemp(suffix=".db")
+    uri = ("file:" + urllib.parse.quote(os.path.abspath(path))
+           + "?mode=ro")
+    conn = sqlite3.connect(uri, uri=True)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        uri = ("file:" + urllib.parse.quote(os.path.abspath(tmp))
-               + "?mode=ro")
-        conn = sqlite3.connect(uri, uri=True)
-        try:
-            conn.execute("PRAGMA trusted_schema=OFF")
-            conn.execute("PRAGMA query_only=ON")
-            bad = conn.execute(
-                "SELECT type,name FROM sqlite_master"
-                " WHERE type IN ('trigger','view')"
-                " OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
-            ).fetchall()
-            if bad:
-                raise ValueError(
-                    "backup contains forbidden schema objects: "
-                    + ", ".join(f"{k}:{n}" for k, n in bad))
-            ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
-            if ok != "ok":
-                raise ValueError(f"integrity_check failed: {ok}")
-            tables = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-        finally:
-            conn.close()
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        bad = conn.execute(
+            "SELECT type,name FROM sqlite_master"
+            " WHERE type IN ('trigger','view')"
+            " OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
+        ).fetchall()
+        if bad:
+            raise ValueError(
+                "backup contains forbidden schema objects: "
+                + ", ".join(f"{k}:{n}" for k, n in bad))
+        ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if ok != "ok":
+            raise ValueError(f"integrity_check failed: {ok}")
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
-        os.unlink(tmp)
+        conn.close()
     missing = REQUIRED_TABLES - tables
     if missing:
         raise ValueError(f"missing tables: {sorted(missing)}")
     return tables
 
 
-def restore_backup_bytes(data, max_bytes=None):
-    """PR4 restore: validate + migrate a temp copy first, snapshot a
-    rollback copy of the live DB, then swap under lock. Any failure
-    before the swap leaves the current DB untouched. Oversize
-    uploads are rejected before any disk write (Phase 3)."""
-    validate_backup_bytes(data, max_bytes=max_bytes)
-    fd, tmp = tempfile.mkstemp(suffix=".db")
-    rollback_path = None
+def validate_backup_bytes(data, max_bytes=None):
+    """兼容旧调用的 bytes 版校验；大文件请走 validate_backup_file。"""
+    cap = _restore_max_bytes(max_bytes)
+    if cap > 0 and len(data) > cap:
+        raise ValueError(
+            f"backup too large: {len(data)} bytes > cap {cap}")
+    fd, tmp = make_restore_temp()
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+        return validate_backup_file(tmp, max_bytes=0)
+    finally:
+        unlink_db_temp(tmp)
+
+
+def restore_backup_file(path, max_bytes=None):
+    """按路径恢复：先校验，再按块复制到临时文件迁移并复验，
+    留回滚副本后在锁内交换。交换前任何失败都不动现库，
+    临时文件一律回收。原文件不被修改。"""
+    validate_backup_file(path, max_bytes=max_bytes)
+    fd, tmp = make_restore_temp()
+    rollback_path = None
+    try:
+        with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+            shutil.copyfileobj(src, out, length=1024 * 1024)
         run_migrations(tmp)  # migrate temp copy, not the live DB
-        with open(tmp, "rb") as f:  # closed handle: Windows unlink
-            # Internal migrated copy: already size-capped on entry;
-            # migrations may add index pages past the upload cap.
-            validate_backup_bytes(f.read(), max_bytes=0)
+        # Internal migrated copy: already size-capped on entry;
+        # migrations may add index pages past the upload cap.
+        validate_backup_file(tmp, max_bytes=0)
         with _lock:
             # Rollback snapshot of current DB before swapping.
             if _db_path:
@@ -1358,9 +1398,23 @@ def restore_backup_bytes(data, max_bytes=None):
         logger.warning("restore failed, live DB preserved", exc_info=True)
         raise
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        unlink_db_temp(tmp)
     return {"rollback_path": rollback_path}
+
+
+def restore_backup_bytes(data, max_bytes=None):
+    """兼容旧调用的 bytes 版恢复；大文件请走 restore_backup_file。"""
+    cap = _restore_max_bytes(max_bytes)
+    if cap > 0 and len(data) > cap:
+        raise ValueError(
+            f"backup too large: {len(data)} bytes > cap {cap}")
+    fd, tmp = make_restore_temp()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return restore_backup_file(tmp, max_bytes=0)
+    finally:
+        unlink_db_temp(tmp)
 
 
 # ---- knowledge-base book imports (versioned index + citations) ----
@@ -1673,8 +1727,15 @@ def sample_progress():
             "SELECT COUNT(*) FROM positions"
             " WHERE COALESCE(status,'open')='closed'"
         ).fetchone()[0]
+        overlap = _rdb().execute(
+            "SELECT COUNT(*) FROM"
+            " (SELECT DISTINCT date FROM picks_snapshots) p"
+            " JOIN (SELECT DISTINCT date FROM sentiment_daily) s"
+            " ON s.date = p.date"
+        ).fetchone()[0]
     return {"picks_snapshot_days": picks,
             "sentiment_days": sentiment,
+            "overlap_days": overlap,
             "closed_positions": closed}
 
 
@@ -1999,13 +2060,21 @@ def latest_sentiment_row():
     return rows[-1] if rows else None
 
 
-def news_since(ts, limit=3000):
-    """Persisted news first seen at/after ts, newest first."""
+def news_since(ts, limit=3000, until=None):
+    """Persisted news first seen in [ts, until), newest first.
+
+    until 给定时先限首次可见窗口再截取，查询日之后的新闻
+    不会挤掉当天证据。"""
+    clause = " AND ts<?" if until is not None else ""
+    params = [int(ts)]
+    if until is not None:
+        params.append(int(until))
+    params.append(max(1, min(int(limit), 10000)))
     with _read_guard():
         rows = _rdb().execute(
-            "SELECT payload FROM news_events WHERE ts>=?"
-            " ORDER BY ts DESC LIMIT ?",
-            (int(ts), max(1, min(int(limit), 10000)))).fetchall()
+            "SELECT payload FROM news_events WHERE ts>=?" + clause
+            + " ORDER BY ts DESC LIMIT ?",
+            params).fetchall()
     out = []
     for (payload,) in rows:
         try:

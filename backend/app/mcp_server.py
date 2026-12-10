@@ -106,7 +106,9 @@ def _init_db_locked():
         return
     init_lock = CollectorLock(config.DB_PATH + ".init.lock")
     try:
-        init_lock.acquire(blocking=True, timeout=60)
+        if not init_lock.acquire(blocking=True, timeout=60):
+            # 取锁超时绝不继续写库迁移；未标记已初始化，可重试。
+            raise RuntimeError("数据库初始化锁等待超时，未执行迁移")
         database.init_db(config.DB_PATH)
         _db_initialized = True
     finally:

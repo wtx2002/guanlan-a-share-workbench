@@ -77,42 +77,45 @@ def evaluate(board="short", date_from="", date_to="",
                 rows = [by_code[c]["horizons"][str(h)]
                         for c in codes if c in by_code]
                 ok = [r for r in rows if r["status"] == "ok"]
-                if ok:
-                    agg[h][strategy].append({
-                        "date": date,
-                        "count_ok": len(ok),
-                        "count_total": len(codes),
-                        "avg_return_pct": round(
-                            sum(r["return_pct"] for r in ok)
-                            / len(ok), 4),
-                        "avg_relative_return_pct": round(
-                            sum(r["relative_return_pct"] for r in ok)
-                            / len(ok), 4),
-                        "benchmark_return_pct": round(
-                            sum(r["benchmark_return_pct"] for r in ok)
-                            / len(ok), 4),
-                    })
+                # 无收益的候选也进覆盖率分母；该日无可用收益时
+                # 均值为空缺，不整日消失。
+                agg[h][strategy].append({
+                    "date": date,
+                    "count_ok": len(ok),
+                    "count_total": len(codes),
+                    "avg_return_pct": (round(
+                        sum(r["return_pct"] for r in ok) / len(ok), 4)
+                        if ok else None),
+                    "avg_relative_return_pct": (round(
+                        sum(r["relative_return_pct"] for r in ok)
+                        / len(ok), 4) if ok else None),
+                    "benchmark_return_pct": (round(
+                        sum(r["benchmark_return_pct"] for r in ok)
+                        / len(ok), 4) if ok else None),
+                })
 
     horizons = {}
     for h in picks_history.PERFORMANCE_HORIZONS:
         entry = {"horizon_days": h}
         for strategy in ("score", "pct_only"):
             rows = agg[h][strategy]
+            ok_rows = [r for r in rows
+                       if r["avg_return_pct"] is not None]
             total = sum(r["count_total"] for r in rows)
             ok_count = sum(r["count_ok"] for r in rows)
-            if rows:
-                gross = round(sum(r["avg_return_pct"] for r in rows)
-                              / len(rows), 4)
+            if ok_rows:
+                gross = round(sum(r["avg_return_pct"] for r in ok_rows)
+                              / len(ok_rows), 4)
                 rel = round(
-                    sum(r["avg_relative_return_pct"] for r in rows)
-                    / len(rows), 4)
+                    sum(r["avg_relative_return_pct"] for r in ok_rows)
+                    / len(ok_rows), 4)
                 bench = round(
-                    sum(r["benchmark_return_pct"] for r in rows)
-                    / len(rows), 4)
+                    sum(r["benchmark_return_pct"] for r in ok_rows)
+                    / len(ok_rows), 4)
             else:
                 gross = rel = bench = None
             entry[strategy] = {
-                "cohorts": len(rows),
+                "cohorts": len(ok_rows),
                 "coverage": (round(ok_count / total, 4)
                              if total else None),
                 "count_ok": ok_count, "count_total": total,
@@ -126,14 +129,35 @@ def evaluate(board="short", date_from="", date_to="",
                     if rel is not None else None),
                 "benchmark_return_pct": bench,
             }
-        score_rel = entry["score"]["avg_net_relative_return_pct"]
-        pct_rel = entry["pct_only"]["avg_net_relative_return_pct"]
-        entry["score_minus_pct_net_relative_pp"] = (
-            round(score_rel - pct_rel, 4)
-            if score_rel is not None and pct_rel is not None else None)
+        # 差值只在两组同日都有收益的日子配对计算；不同日期的
+        # 均值相减不成立。独立组均值仍保留展示。
+        score_by_date = {r["date"]: r for r in agg[h]["score"]
+                         if r["avg_relative_return_pct"] is not None}
+        pct_by_date = {r["date"]: r for r in agg[h]["pct_only"]
+                       if r["avg_relative_return_pct"] is not None}
+        paired_dates = sorted(set(score_by_date) & set(pct_by_date))
+        if paired_dates:
+            paired_score = round(
+                sum(score_by_date[d]["avg_relative_return_pct"]
+                    for d in paired_dates) / len(paired_dates)
+                - cost_pct, 4)
+            paired_pct = round(
+                sum(pct_by_date[d]["avg_relative_return_pct"]
+                    for d in paired_dates) / len(paired_dates)
+                - cost_pct, 4)
+            paired_diff = round(paired_score - paired_pct, 4)
+        else:
+            paired_score = paired_pct = paired_diff = None
+        entry["paired_cohorts"] = {
+            "days": len(paired_dates),
+            "dates": paired_dates,
+            "score_avg_net_relative_return_pct": paired_score,
+            "pct_only_avg_net_relative_return_pct": paired_pct,
+            "score_minus_pct_net_relative_pp": paired_diff,
+        }
+        entry["score_minus_pct_net_relative_pp"] = paired_diff
         entry["status"] = (
-            "ok" if entry["score"]["cohorts"] >= min_cohorts
-            and entry["pct_only"]["cohorts"] >= min_cohorts
+            "ok" if len(paired_dates) >= min_cohorts
             else "insufficient_data")
         horizons[str(h)] = entry
 
@@ -146,11 +170,12 @@ def evaluate(board="short", date_from="", date_to="",
             e = horizons[str(h)]
             if e["status"] != "ok":
                 continue
-            diff = e["score_minus_pct_net_relative_pp"]
+            paired = e["paired_cohorts"]
+            diff = paired["score_minus_pct_net_relative_pp"]
             parts.append(
-                f"{h}日：评分组合净超额"
-                f"{e['score']['avg_net_relative_return_pct']}pp，"
-                f"只按涨幅{e['pct_only']['avg_net_relative_return_pct']}"
+                f"{h}日（同日配对{paired['days']}天）：评分组合净超额"
+                f"{paired['score_avg_net_relative_return_pct']}pp，"
+                f"只按涨幅{paired['pct_only_avg_net_relative_return_pct']}"
                 f"pp，差{diff}pp")
         conclusion = ("样本外对照（同池、同成本）："
                       + "；".join(parts)
@@ -170,12 +195,19 @@ def evaluate(board="short", date_from="", date_to="",
         "benchmark_symbol": benchmark_symbol,
         "sample_progress": {
             "cohort_days": len(cohorts),
+            "paired_days_by_horizon": {
+                str(h): horizons[str(h)]["paired_cohorts"]["days"]
+                for h in picks_history.PERFORMANCE_HORIZONS},
             "target_days": int(min_cohorts),
-            "remaining_days": max(0, int(min_cohorts) - len(cohorts)),
-            "ready_for_weight_review": len(cohorts) >= int(min_cohorts),
-            "note": ("样本未满20个交易日，不下调权结论"
-                     if len(cohorts) < int(min_cohorts) else
-                     "样本已满20个交易日，可复核结论")},
+            "remaining_days": max(
+                0, int(min_cohorts) - max(
+                    (horizons[str(h)]["paired_cohorts"]["days"]
+                     for h in picks_history.PERFORMANCE_HORIZONS),
+                    default=0)),
+            "ready_for_weight_review": sufficient,
+            "note": ("样本未满20个可比交易日，不下调权结论"
+                     if not sufficient else
+                     "样本已满20个可比交易日，可复核结论")},
         "status": "ok" if sufficient else "insufficient_data",
         "horizons": horizons,
         "conclusion": conclusion,

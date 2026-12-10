@@ -104,7 +104,9 @@ def build_cards(anomalies, news_items, sectors=None, board_map=None,
         labels = {e["label"] for e in direct_ev}
         has_clarify = "澄清否认" in labels
         has_rumor = "传闻未证实" in labels
-        has_catalyst = bool(labels - {"传闻未证实", "澄清否认", "舆情"})
+        # 未标注来源只展示，不升级为明确催化；只有明确类别才算。
+        catalyst_labels = {"官方公告", "公司口径", "利好催化"}
+        has_catalyst = bool(labels & catalyst_labels)
         if has_clarify:
             conclusion, detail = (
                 "存在澄清否认",
@@ -114,7 +116,7 @@ def build_cards(anomalies, news_items, sectors=None, board_map=None,
             # worded as known beforehand (no lookahead in wording).
             known_before = any(
                 e["relation"] == "异动前已知" for e in direct_ev
-                if e["label"] not in ("传闻未证实", "澄清否认", "舆情"))
+                if e["label"] in catalyst_labels)
             conclusion, detail = (
                 "有明确催化",
                 "异动前窗内有公告/公司口径/媒体催化证据（见出处与可信度）"

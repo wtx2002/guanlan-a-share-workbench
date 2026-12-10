@@ -5,7 +5,7 @@ import queue
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from .. import database
 from ..services import acceptance as acceptance_svc
@@ -208,38 +208,62 @@ def push_digest(minutes: int = Query(30, ge=5, le=240),
 
 @router.get("/api/v1/system/backup")
 def backup():
+    import os
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    data = database.export_backup_bytes()
+    path = database.export_backup_file()
     # Filename stamp in Asia/Shanghai regardless of host timezone
     # (Docker/UTC hosts otherwise name backups 8h behind local time).
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime(
         "%Y%m%d-%H%M%S")
-    return Response(data, media_type="application/octet-stream", headers={
-        "Content-Disposition":
-            f'attachment; filename="guanlan-backup-{stamp}.db"'})
+
+    def chunks():
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            database.unlink_db_temp(path)
+
+    return StreamingResponse(
+        chunks(), media_type="application/octet-stream", headers={
+            "Content-Disposition":
+                f'attachment; filename="guanlan-backup-{stamp}.db"',
+            "Content-Length": str(os.path.getsize(path))})
 
 
 @router.post("/api/v1/system/restore")
 async def restore(request: Request):
-    # Stream with a hard cap: never buffer an unbounded upload
-    # (Phase 3; GUANLAN_RESTORE_MAX_BYTES, default 1 GiB).
+    # 按块写临时文件并设硬上限，大备份不整文件进内存
+    # (GUANLAN_RESTORE_MAX_BYTES, default 1 GiB)。
+    import os
+
     from .. import config as app_config
     cap = int(app_config.RESTORE_MAX_BYTES)
-    chunks, total = [], 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if cap > 0 and total > cap:
-            raise HTTPException(
-                413, f"backup too large: exceeds cap {cap} bytes")
-        chunks.append(chunk)
-    data = b"".join(chunks)
-    if not data:
-        raise HTTPException(400, "empty upload")
+    fd, tmp = database.make_restore_temp()
+    total = 0
     try:
-        database.restore_backup_bytes(data)
-    except ValueError as e:
-        raise HTTPException(400, f"invalid backup: {e}") from e
+        with os.fdopen(fd, "wb") as out:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if cap > 0 and total > cap:
+                    raise HTTPException(
+                        413,
+                        f"backup too large: exceeds cap {cap} bytes")
+                out.write(chunk)
+        if not total:
+            raise HTTPException(400, "empty upload")
+        try:
+            database.restore_backup_file(tmp)
+        except ValueError as e:
+            if "too large" in str(e):
+                raise HTTPException(413, str(e)) from e
+            raise HTTPException(400, f"invalid backup: {e}") from e
+    finally:
+        database.unlink_db_temp(tmp)
     # Reload caches/cooldowns from restored DB.
     from ..state import collector
     try:
