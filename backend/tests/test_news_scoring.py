@@ -176,20 +176,27 @@ def test_cctv_policy_jsonp_dedupe_and_fields(monkeypatch):
 
 
 def test_local_policy_rss_region_filter_and_fields(monkeypatch):
-    rss = """<?xml version="1.0" encoding="UTF-8"?>
+    # 夹具日期相对现在生成：写死日期会在 3 天新鲜度过滤窗
+    # 过后整条被滤掉，测试随日期失效。
+    from datetime import datetime, timedelta
+    from email.utils import format_datetime
+    from zoneinfo import ZoneInfo
+    when = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(hours=1)
+    pub = format_datetime(when)
+    rss = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel>
 <item><title>广东出台人工智能产业补贴政策</title>
 <link>https://www.chinanews.com.cn/cj/2026/12-07/1001.shtml</link>
 <description>中新网广州12月7日电 广东省发布算力产业规划，支持企业投资。</description>
-<pubDate>Mon, 7 Dec 2026 11:00:00 +0800</pubDate></item>
+<pubDate>{pub}</pubDate></item>
 <item><title>某地发生交通事故</title>
 <link>https://www.chinanews.com.cn/sh/2026/12-07/1002.shtml</link>
 <description>中新网成都12月7日电 一辆汽车发生追尾。</description>
-<pubDate>Mon, 7 Dec 2026 10:00:00 +0800</pubDate></item>
+<pubDate>{pub}</pubDate></item>
 <item><title>国际油价上涨</title>
 <link>https://www.chinanews.com.cn/gj/2026/12-07/1003.shtml</link>
 <description>国际市场能源价格走高。</description>
-<pubDate>Mon, 7 Dec 2026 09:00:00 +0800</pubDate></item>
+<pubDate>{pub}</pubDate></item>
 </channel></rss>"""
     monkeypatch.setattr(news_mod, "_fetch",
                         lambda url, **kw: rss)
@@ -200,4 +207,4 @@ def test_local_policy_rss_region_filter_and_fields(monkeypatch):
     assert items[0]["region"] == "广州"
     assert items[0]["title"] == "广东出台人工智能产业补贴政策"
     assert items[0]["url"].endswith("1001.shtml")
-    assert items[0]["time"] == "2026-12-07 11:00:00"
+    assert items[0]["time"] == when.strftime("%Y-%m-%d %H:%M:%S")

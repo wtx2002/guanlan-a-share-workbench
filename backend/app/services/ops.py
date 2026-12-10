@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .. import database, resilience
 from . import alerts as alert_svc
 from . import knowledge as kb
+from . import trading_calendar
 
 TZ = ZoneInfo("Asia/Shanghai")
 FRESH_SECS = 180
@@ -54,13 +55,21 @@ def selftest(state, now_ts=None):
                        "detail": f"{type(e).__name__}: {e}", "counts": {}})
 
     # 新鲜度看源报价时间，不看本地采集时间：刚采集到昨天的
-    # 报价仍是陈旧行情。采集中缺源时间报未知，不假绿。
+    # 报价仍是陈旧行情。是否应有新鲜报价按交易时段判定，
+    # 不能看本 worker 是否采集——只读 worker 盘中拿到昨天
+    # 的报价同样是采集停摆/源数据陈旧，不能假绿。
+    now_dt = datetime.fromtimestamp(now_ts, TZ)
+    secs = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    in_window = (trading_calendar.is_trading_day(now_dt)
+                 and (9 * 3600 + 1800 <= secs <= 11 * 3600 + 1920
+                      or 13 * 3600 <= secs <= 15 * 3600 + 120))
+    expect_fresh = bool(state.collecting or in_window)
     quote_ts = _parse_iso(getattr(state, "quote_time", None))
     if quote_ts is None:
         checks.append({
-            "name": "quotes_freshness", "ok": not state.collecting,
+            "name": "quotes_freshness", "ok": not expect_fresh,
             "detail": ("源报价时间未知（空缺），新鲜度无法确认"
-                       if state.collecting else
+                       if expect_fresh else
                        "无行情快照（非采集时段，正常）"),
             "age_secs": None, "stock_count": len(state.stocks),
             "quote_time": getattr(state, "quote_time", None),
@@ -71,9 +80,9 @@ def selftest(state, now_ts=None):
         fresh = age <= FRESH_SECS
         checks.append({
             "name": "quotes_freshness",
-            "ok": fresh or not state.collecting,
+            "ok": fresh or not expect_fresh,
             "detail": f"源报价 {age} 秒前 · {state.quote_time}"
-                      + ("" if fresh or state.collecting
+                      + ("" if fresh or expect_fresh
                          else "（非采集时段，正常）"),
             "age_secs": age, "stock_count": len(state.stocks),
             "quote_time": state.quote_time,

@@ -37,6 +37,30 @@ describe("usePoll 慢请求不叠发", () => {
     unmount();
   });
 
+  it("卡住超时后重试成功，不叠发", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const fn = () => {
+      calls += 1;
+      return calls === 1
+        ? new Promise<string>(() => undefined)  // 卡住
+        : Promise.resolve("ok");
+    };
+    const { result, unmount } = renderHook(
+      () => usePoll(fn, 100, [], true, 200));
+    expect(calls).toBe(1);
+    await act(async () => { vi.advanceTimersByTime(199); });
+    expect(calls).toBe(1);
+    // 超时结束本轮，隔一个周期重试并成功。
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(result.current.error).toContain("超时");
+    await act(async () => { vi.advanceTimersByTime(100); });
+    expect(calls).toBe(2);
+    expect(result.current.data).toBe("ok");
+    expect(result.current.error).toBe("");
+    unmount();
+  });
+
   it("卸载后不更新状态", async () => {
     vi.useFakeTimers();
     let resolveFn: (v: string) => void = () => undefined;

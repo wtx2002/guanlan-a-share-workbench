@@ -99,6 +99,23 @@ describe("competitor gap pages", () => {
     }} />);
     expect(html).toContain("估值相对坐标");
     expect(html).toContain("历史分位");
+    // 末日无效：当前列显示原因，不拿历史最后值冒充当前。
+    const stale = renderToString(<ValuationView data={{
+      code: "600519", basis: "按披露日对齐",
+      history: { pe: { status: "current_unavailable", current: null,
+          current_detail: "2025-04-02当前值无数据：最新日TTM每股收益缺失或非正",
+          percentile_pct: null,
+          detail: "历史分布截至2025-04-01，不冒充当前值",
+          median: 10, samples: 72,
+          from: "2025-01-20", to: "2025-04-01" },
+        pb: { status: "ok", current: 2, percentile_pct: 50,
+          median: 2, samples: 73,
+          from: "2025-01-20", to: "2025-04-02" } },
+      industry: { status: "no_data" },
+      errors: [],
+    }} />);
+    expect(stale).toContain("当前值无数据");
+    expect(stale).toContain("截至2025-04-01");
   });
 
   it("hash routes for new tabs", () => {

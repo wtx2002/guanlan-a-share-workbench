@@ -290,9 +290,11 @@ def test_selftest_uses_source_quote_time(tmp_path):
     check = {c["name"]: c for c in result["checks"]}["quotes_freshness"]
     assert check["ok"] is False
     assert "未知" in check["detail"]
-    # 非采集时段保留待机语义。
+    # 非采集时段（午休）保留待机语义；盘中只读 worker
+    # 拿到旧报价不再假绿，见复审反例测试。
     state.collecting = False
-    result = ops.selftest(state, now_ts=now.timestamp())
+    lunch = datetime(2026, 12, 10, 12, 0, tzinfo=TZ)
+    result = ops.selftest(state, now_ts=lunch.timestamp())
     check = {c["name"]: c for c in result["checks"]}["quotes_freshness"]
     assert check["ok"] is True
 
@@ -541,9 +543,14 @@ def test_backup_restore_api_status_and_temp_cleanup(tmp_path, monkeypatch):
 
 
 def test_large_backup_restore_memory_bounded():
-    """256MiB 合成备份恢复，子进程测峰值内存增量 <128MiB。"""
-    script = r"""
-import os, resource, sqlite3, sys
+    """256MiB 合成备份恢复，峰值内存增量 <128MiB。
+
+    生成夹具与测量恢复分两个进程（同进程先生成大库会抬高
+    历时峰值、掩盖恢复增长）；恢复进程从空闲峰值计量。
+    Windows 无 resource 模块，取进程工作集峰值；Linux 取
+    ru_maxrss（KB），macOS 为字节，统一换算字节。"""
+    gen_script = r"""
+import os, sqlite3, sys
 sys.path.insert(0, sys.argv[1])
 os.environ["GUANLAN_NO_COLLECT"] = "1"
 from app import database
@@ -555,15 +562,49 @@ conn.execute("CREATE TABLE big_blob (x BLOB)")
 conn.execute("INSERT INTO big_blob VALUES (zeroblob(256*1024*1024))")
 conn.commit(); conn.close()
 path = database.export_backup_file()
-size = os.path.getsize(path)
+print(f"PATH={path} SIZE={os.path.getsize(path)}")
+"""
+    restore_script = r"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["GUANLAN_NO_COLLECT"] = "1"
+from app import database
+work, path = sys.argv[2], sys.argv[3]
+
+def peak_bytes():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t)]
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(PMC)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        ok = ctypes.windll.psapi.GetProcessMemoryInfo(
+            handle, ctypes.byref(pmc), pmc.cb)
+        if not ok:
+            raise OSError("GetProcessMemoryInfo failed")
+        return int(pmc.PeakWorkingSetSize)
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak if sys.platform == "darwin" else peak * 1024)
+
 database.init_db(os.path.join(work, "live.db"))
 database.add_note(2, "live", "body", [])
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+before = peak_bytes()
 database.restore_backup_file(path)
-after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+after = peak_bytes()
 titles = [n["title"] for n in database.list_notes()]
-os.unlink(path)
-print(f"SIZE={size} DELTA_KB={after-before} TITLES={titles}")
+print(f"DELTA_BYTES={after-before} TITLES={titles}")
 """
     backend_dir = os.path.join(os.path.dirname(__file__), "..")
     # 256MiB 合成库不能放 /tmp（可能是小 tmpfs），放主盘临时目录，
@@ -574,16 +615,23 @@ print(f"SIZE={size} DELTA_KB={after-before} TITLES={titles}")
         prefix=".tmp-large-backup-",
         dir=os.path.abspath(os.path.join(backend_dir, "..")))
     try:
+        gen = subprocess.run(
+            [sys.executable, "-c", gen_script,
+             os.path.abspath(backend_dir), work],
+            capture_output=True, text=True, timeout=300)
+        assert gen.returncode == 0, gen.stderr[-2000:]
+        gen_out = gen.stdout.strip()
+        path = gen_out.split("PATH=")[1].split()[0]
+        size = int(gen_out.split("SIZE=")[1].split()[0])
         proc = subprocess.run(
-            [sys.executable, "-c", script, os.path.abspath(backend_dir),
-             work],
+            [sys.executable, "-c", restore_script,
+             os.path.abspath(backend_dir), work, path],
             capture_output=True, text=True, timeout=300)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     assert proc.returncode == 0, proc.stderr[-2000:]
     out = proc.stdout.strip()
-    size = int(out.split("SIZE=")[1].split()[0])
-    delta_kb = int(out.split("DELTA_KB=")[1].split()[0])
+    delta = int(out.split("DELTA_BYTES=")[1].split()[0])
     assert size >= 256 * 1024 * 1024
     assert "big-backup" in out
-    assert delta_kb < 128 * 1024, out
+    assert delta < 128 * 1024 * 1024, out

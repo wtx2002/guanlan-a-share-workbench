@@ -5,7 +5,7 @@ import queue
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from .. import database
 from ..services import acceptance as acceptance_svc
@@ -206,9 +206,20 @@ def push_digest(minutes: int = Query(30, ge=5, le=240),
 
 # ---- online backup / restore ----
 
+class _BackupFileResponse(FileResponse):
+    """快照文件所有权归响应整个生命周期：未发送首块就断开、
+    中途断开、正常完成，三种情况都清理临时快照。只靠分块
+    生成器的 finally 时，生成器未开始就会遗留文件。"""
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            database.unlink_db_temp(self.path)
+
+
 @router.get("/api/v1/system/backup")
 def backup():
-    import os
     from datetime import datetime
     from zoneinfo import ZoneInfo
     path = database.export_backup_file()
@@ -216,23 +227,9 @@ def backup():
     # (Docker/UTC hosts otherwise name backups 8h behind local time).
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime(
         "%Y%m%d-%H%M%S")
-
-    def chunks():
-        try:
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
-        finally:
-            database.unlink_db_temp(path)
-
-    return StreamingResponse(
-        chunks(), media_type="application/octet-stream", headers={
-            "Content-Disposition":
-                f'attachment; filename="guanlan-backup-{stamp}.db"',
-            "Content-Length": str(os.path.getsize(path))})
+    return _BackupFileResponse(
+        path, media_type="application/octet-stream",
+        filename=f"guanlan-backup-{stamp}.db")
 
 
 @router.post("/api/v1/system/restore")
@@ -257,13 +254,21 @@ async def restore(request: Request):
         if not total:
             raise HTTPException(400, "empty upload")
         try:
-            database.restore_backup_file(tmp)
+            # 校验/迁移/复制是同步阻塞 I/O：转到工作线程，
+            # 不占用事件循环（单 worker 的 SSE/其他请求不受
+            # 大备份恢复阻塞）；恢复本身仍串行、保留回滚。
+            await asyncio.to_thread(_restore_and_reload, tmp)
         except ValueError as e:
             if "too large" in str(e):
                 raise HTTPException(413, str(e)) from e
             raise HTTPException(400, f"invalid backup: {e}") from e
     finally:
         database.unlink_db_temp(tmp)
+    return {"ok": True, "settings": get_settings()}
+
+
+def _restore_and_reload(tmp):
+    database.restore_backup_file(tmp)
     # Reload caches/cooldowns from restored DB.
     from ..state import collector
     try:
@@ -274,7 +279,6 @@ async def restore(request: Request):
         state.anomalies = database.recent("anomaly_events", 100)
         state.news = sorted(database.recent("news_events", 100),
                             key=lambda n: n.get("time", ""), reverse=True)
-    return {"ok": True, "settings": get_settings()}
 
 
 # ---- chart data: minute breadth history + daily K ----

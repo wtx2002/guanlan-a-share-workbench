@@ -329,10 +329,15 @@ export function ValuationView({ data }: { data: GapRecord }) {
   const industry = rec(data.industry);
   const row = (label: string, v: unknown) => {
     const r = rec(v);
+    // 当前值只认后端 latest 日判定：末日无效时 current 为空，
+    // 显示原因，历史分布标注截至日期，不冒充当前。
     return (
       <tr><td>{label}</td>
-        <td>{r.status === "ok" ? num(r.current) : "无数据"}</td>
-        <td>{r.status === "ok" ? `${num(r.percentile_pct, 1)}%` : String(r.detail ?? "无数据")}</td>
+        <td>{typeof r.current === "number" ? num(r.current)
+          : String(r.current_detail ?? r.detail ?? "无数据")}</td>
+        <td>{typeof r.percentile_pct === "number"
+          ? `${num(r.percentile_pct, 1)}%`
+          : String(r.detail ?? "无数据")}</td>
         <td>{num(r.median)}</td>
         <td>{String(r.samples ?? 0)}日 {String(r.from ?? "")}至{String(r.to ?? "")}</td>
       </tr>);

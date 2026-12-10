@@ -29,10 +29,26 @@ export interface Overview {
   total_amount: number; median_pct: number; limit_up: number;
 }
 
+export const GET_TIMEOUT_MS = 20000;
+
 async function get<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path} -> ${r.status}`);
-  return r.json() as Promise<T>;
+  // 读取请求带可取消超时：长时间无响应不能拖住轮询订阅，
+  // 超时后由 usePoll 排下一轮重试，不并发叠发。
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), GET_TIMEOUT_MS);
+  try {
+    const r = await fetch(path, { signal: ctrl.signal });
+    if (!r.ok) throw new Error(`${path} -> ${r.status}`);
+    return await r.json() as T;
+  } catch (e) {
+    if (ctrl.signal.aborted) {
+      throw new Error(`${path} -> 超时（${GET_TIMEOUT_MS / 1000}秒无响应）`,
+        { cause: e });
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const api = {
@@ -292,7 +308,8 @@ export const api3 = {
       `/api/v1/stock/${code}/kline?count=${count}`),
   restore: async (file: File) => {
     const r = await fetch("/api/v1/system/restore", {
-      method: "POST", body: await file.arrayBuffer(),
+      // 直接传 File，不先 arrayBuffer() 整文件进浏览器内存。
+      method: "POST", body: file,
       headers: { "Content-Type": "application/octet-stream" },
     });
     if (!r.ok) throw new Error(`restore -> ${r.status}: ${await r.text()}`);

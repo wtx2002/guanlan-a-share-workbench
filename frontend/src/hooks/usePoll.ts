@@ -16,7 +16,8 @@ export function effectiveInterval(ms: number, enabled: boolean,
  *  becomes visible again (且当前无在途请求).
  *  SSE fallback on read-only workers. */
 export function usePoll<T>(fn: () => Promise<T>, ms: number,
-                           deps: unknown[] = [], enabled = true) {
+                           deps: unknown[] = [], enabled = true,
+                           timeoutMs = 25000) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const fnRef = useRef(fn);
@@ -26,6 +27,7 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number,
     let alive = true;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
       if (!alive) return;
       const visible = typeof document === "undefined"
@@ -36,10 +38,19 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number,
     const load = () => {
       if (!alive || inFlight) return;
       inFlight = true;
-      fnRef.current()
+      // 卡住超时后结束本轮并排下一轮重试；迟到响应被 race
+      // 丢弃。读取 API 自带更短的 AbortController 超时，
+      // 底层请求先被取消，不恢复到并发叠发。
+      const timed = new Promise<T>((resolve, reject) => {
+        timeoutTimer = setTimeout(
+          () => reject(new Error("轮询请求超时")), timeoutMs);
+        fnRef.current().then(resolve, reject);
+      });
+      timed
         .then((d) => { if (alive) { setData(d); setError(""); } })
         .catch((e) => { if (alive) setError(String(e)); })
         .finally(() => {
+          if (timeoutTimer) clearTimeout(timeoutTimer);
           inFlight = false;
           schedule();
         });
@@ -55,9 +66,10 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number,
     return () => {
       alive = false;
       if (timer) clearTimeout(timer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ms, enabled, ...deps]);
+  }, [ms, enabled, timeoutMs, ...deps]);
   return { data, error };
 }

@@ -12,7 +12,6 @@ import contextlib
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import tempfile
 import threading
@@ -1303,6 +1302,19 @@ def export_backup_bytes():
         unlink_db_temp(tmp)
 
 
+def _backup_content_error(exc):
+    """SQLite 内容损坏 -> ValueError（接口 400）；磁盘/权限等
+    服务端问题原样抛出（接口 500），不一概捕获。"""
+    msg = str(exc).lower()
+    server_markers = ("disk", "permission", "unable to open",
+                      "readonly", "read-only", "no space",
+                      "i/o error", "locked", "busy")
+    if isinstance(exc, sqlite3.OperationalError) and any(
+            m in msg for m in server_markers):
+        return exc
+    return ValueError(f"corrupt backup: {exc}")
+
+
 def validate_backup_file(path, max_bytes=None):
     """Return table set if the file is a healthy guanlan DB.
 
@@ -1324,20 +1336,24 @@ def validate_backup_file(path, max_bytes=None):
     try:
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("PRAGMA query_only=ON")
-        bad = conn.execute(
-            "SELECT type,name FROM sqlite_master"
-            " WHERE type IN ('trigger','view')"
-            " OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
-        ).fetchall()
-        if bad:
-            raise ValueError(
-                "backup contains forbidden schema objects: "
-                + ", ".join(f"{k}:{n}" for k, n in bad))
-        ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
-        if ok != "ok":
-            raise ValueError(f"integrity_check failed: {ok}")
-        tables = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
+        try:
+            bad = conn.execute(
+                "SELECT type,name FROM sqlite_master"
+                " WHERE type IN ('trigger','view')"
+                " OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
+            ).fetchall()
+            if bad:
+                raise ValueError(
+                    "backup contains forbidden schema objects: "
+                    + ", ".join(f"{k}:{n}" for k, n in bad))
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            ok = row[0] if row else "no result"
+            if ok != "ok":
+                raise ValueError(f"integrity_check failed: {ok}")
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        except sqlite3.DatabaseError as exc:
+            raise _backup_content_error(exc) from exc
     finally:
         conn.close()
     missing = REQUIRED_TABLES - tables
@@ -1362,15 +1378,30 @@ def validate_backup_bytes(data, max_bytes=None):
 
 
 def restore_backup_file(path, max_bytes=None):
-    """按路径恢复：先校验，再按块复制到临时文件迁移并复验，
-    留回滚副本后在锁内交换。交换前任何失败都不动现库，
-    临时文件一律回收。原文件不被修改。"""
+    """按路径恢复：先校验，再用 SQLite Backup API 把源的逻辑
+    快照复制到临时文件（源仍有 WAL 时已提交记录也在快照里，
+    只复制主文件会静默丢 WAL 中的记录），迁移并复验，留
+    回滚副本后在锁内交换。交换前任何失败都不动现库，临时
+    文件一律回收。原文件不被修改。"""
     validate_backup_file(path, max_bytes=max_bytes)
     fd, tmp = make_restore_temp()
     rollback_path = None
     try:
-        with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
-            shutil.copyfileobj(src, out, length=1024 * 1024)
+        os.close(fd)
+        src = sqlite3.connect(
+            "file:" + urllib.parse.quote(os.path.abspath(path))
+            + "?mode=ro", uri=True)
+        try:
+            src.execute("PRAGMA trusted_schema=OFF")
+            dest = sqlite3.connect(tmp)
+            try:
+                src.backup(dest)
+            finally:
+                dest.close()
+        except sqlite3.DatabaseError as exc:
+            raise _backup_content_error(exc) from exc
+        finally:
+            src.close()
         run_migrations(tmp)  # migrate temp copy, not the live DB
         # Internal migrated copy: already size-capped on entry;
         # migrations may add index pages past the upload cap.

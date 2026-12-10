@@ -22,8 +22,12 @@ def apply_saved_summary(saved):
         return
     state.indices = saved.get("indices") or state.indices
     state.updated_at = saved.get("updated_at") or state.updated_at
-    state.quote_time = saved.get("quote_time") or state.quote_time
-    state.collected_at = saved.get("collected_at") or state.collected_at
+    # 摘要显式带 quote_time/collected_at（含 None）时以摘要为准，
+    # 不能用 or 把旧时间留下冒充当前源报价时间。
+    if "quote_time" in saved:
+        state.quote_time = saved.get("quote_time")
+    if "collected_at" in saved:
+        state.collected_at = saved.get("collected_at")
     state.summary_override = {
         k: saved[k] for k in ("stock_count", "valid_count", "up", "down",
                               "flat", "total_amount", "median_pct",

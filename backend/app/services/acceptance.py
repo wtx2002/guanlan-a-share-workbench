@@ -13,6 +13,7 @@ was run. A date with no rounds is insufficient_data.
 """
 import hashlib
 import json
+import math
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -45,7 +46,11 @@ def _percentile(values, pct):
 
 def expected_rounds(interval_secs=None):
     interval = int(interval_secs or config.MARKET_INTERVAL or 15)
-    return int(TRADING_MINUTES * 60 / interval)
+    # 上午、下午各 120 分钟分别向上取整：7 分钟间隔每段
+    # ceil(7200/420)=18 槽、全天 36 槽，不能先合并再截断成 34。
+    per_session = math.ceil((TRADING_MINUTES // 2) * 60
+                            / max(1, interval))
+    return per_session * 2
 
 
 def summarize(date, rounds=None, interval_secs=None):
@@ -112,12 +117,23 @@ def summarize(date, rounds=None, interval_secs=None):
             if 0 <= offset < end_s - start_s:
                 covered_slots.add(
                     (session, int(offset // max(1, interval))))
-    completeness = (round(min(1.0, len(covered_slots) / expected), 4)
-                    if expected else None)
+    completeness_raw = (min(1.0, len(covered_slots) / expected)
+                        if expected else None)
+    completeness = (round(completeness_raw, 4)
+                    if completeness_raw is not None else None)
     close_quote_times = []
     for r in ok_rounds:
         qt = _parse(r.get("quote_time"))
-        if qt and qt.date().isoformat() == date and qt >= _at(15, 0):
+        # 实际观测时刻（完成/采集/开始，交易所时区）也须已到
+        # 15:00：源时钟快几秒、收盘前就报 15:00 的报价，是
+        # 尚未观测到的收盘，不能确认完整日。
+        observed = (_parse(r.get("finished_at"))
+                    or _parse(r.get("collected_at"))
+                    or _parse(r.get("started_at")))
+        if (qt and observed
+                and qt.date().isoformat() == date and qt >= _at(15, 0)
+                and observed.date().isoformat() == date
+                and observed >= _at(15, 0)):
             close_quote_times.append(qt)
     close_confirmed = bool(close_quote_times)
     # Resilience audit derived from recorded rounds: circuit-open
@@ -215,16 +231,20 @@ def summarize(date, rounds=None, interval_secs=None):
         "sample_progress": sample_progress(),
         "verdict": (
             "insufficient_data" if not rounds else
-            "complete_day" if is_session and completeness is not None
-            and completeness >= 0.95 and close_confirmed else
+            "complete_day" if is_session
+            and completeness_raw is not None
+            and completeness_raw >= 0.95 and close_confirmed else
             "partial_day"),
         "errors": [r.get("error") for r in failed
                    if r.get("error")][:20],
         "method": (
-            "expected_rounds = 240 trading minutes / poll interval; "
+            "expected_rounds = ceil(120 trading minutes / poll "
+            "interval) x 2 sessions; "
             "completeness = distinct successful in-session slots / "
             "expected (capped at 1); complete_day also requires a "
-            "same-day source quote_time at/after 15:00; "
+            "same-day source quote_time at/after 15:00 actually "
+            "observed at/after 15:00 (Asia/Shanghai); verdict "
+            "uses the unrounded completeness ratio; "
             "quote_lag = collected_at - quote_time of the validated "
             "snapshot; fallback = batch path failed/rejected and "
             "paginated listing used; lunch_resume = first ok round "
