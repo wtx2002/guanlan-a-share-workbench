@@ -5,7 +5,7 @@
 # 改依赖时三处一起改并重新生成锁文件，勿只改一处。
 [project]
 name = "guanlan-backend"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",
